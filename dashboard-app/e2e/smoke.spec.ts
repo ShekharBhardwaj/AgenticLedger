@@ -276,6 +276,21 @@ test("a run with no prices has no dollar total on the timeline", async ({ page }
   await expect(strip).not.toContainText("$");
 });
 
+test("a local refusal without a stored price contributes zero, not an unknown charge", async ({ page }) => {
+  await page.route("**/api/runs/old-batch/calls", async (route) => {
+    const response = await route.fetch();
+    const calls = await response.json();
+    calls[0].cost_usd = null;
+    calls[2].cost_usd = null; // Historical blocked rows have no usage or price.
+    await route.fulfill({ response, json: calls });
+  });
+  await page.goto("/app#/runs/old-batch");
+  const strip = page.locator(".runstrip");
+  await expect(strip.locator(".timeline-summary")).toContainText("$0.0012 known · 1 unpriced call excluded");
+  await expect(strip.locator(".kind-call.blocked")).toContainText("$0.0000");
+  await expect(strip.locator(".kind-call").first()).toContainText("Unknown cost");
+});
+
 test("unknown prices remain explicit in the new metrics and chart", async ({ page }) => {
   await page.route("**/session/smoke-loop-s1", async (route) => {
     const response = await route.fetch();

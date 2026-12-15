@@ -31,14 +31,21 @@ function flagNames(call: RunCall): string[] {
   }
 }
 
+// The ledger declines wall calls before forwarding. Their stored cost
+// can be null even though no provider could have charged for them.
+function recordedCost(call: RunCall) {
+  return call.cost_usd ?? (call.wall ? 0 : null);
+}
+
 // A recorded zero is a price. A missing price makes the sum a subtotal,
 // and a group with no prices has no dollar amount to show.
 function summarizeCost(calls: RunCall[]) {
   let subtotal = 0;
   let unpriced = 0;
-  for (const { cost_usd } of calls) {
-    if (cost_usd == null) unpriced++;
-    else subtotal += cost_usd;
+  for (const call of calls) {
+    const cost = recordedCost(call);
+    if (cost == null) unpriced++;
+    else subtotal += cost;
   }
   return { cost: unpriced === calls.length ? null : subtotal, unpriced };
 }
@@ -106,9 +113,10 @@ export default function RunStrip({ run, calls, onOpenSession, anatomyOpen, onTog
         });
       }
       for (const c of members) {
+        const cost = recordedCost(c);
         rows.push({
           key: c.action_id, kind: "call", name: c.model_id || "model call", depth,
-          start: startOf(c), end: endOf(c), cost: c.cost_usd, unpriced: c.cost_usd == null ? 1 : 0,
+          start: startOf(c), end: endOf(c), cost, unpriced: cost == null ? 1 : 0,
           tokens: (c.tokens_in ?? 0) + (c.tokens_out ?? 0), children: 0, call: c,
         });
       }
