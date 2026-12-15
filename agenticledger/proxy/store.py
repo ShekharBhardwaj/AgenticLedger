@@ -19,7 +19,7 @@ import json
 import time
 import uuid
 from abc import ABC, abstractmethod
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from .normalize import CanonicalRequest, CanonicalResponse
 
@@ -76,6 +76,47 @@ _RUN_AGGREGATE_COLUMNS = _RUN_AGGREGATE_COLUMNS_BASE.format(
     models_agg="GROUP_CONCAT(DISTINCT model_id)")
 _RUN_AGGREGATE_COLUMNS_PG = _RUN_AGGREGATE_COLUMNS_BASE.format(
     models_agg="STRING_AGG(DISTINCT model_id, ',')")
+
+
+def _search_sql(*, pg: bool, filtered: bool, label_scopes: set[str]) -> str:
+    """Ordinary search returns calls directly. For filtered searches stream
+    just the metadata needed to decide which calls to load. A scoped label
+    lookup needs the parent row's filing keys as in list_runs/list_sessions:
+    a visible call can belong to a run in a different project."""
+    columns = "c.*"
+    joins = ""
+    if filtered:
+        columns = "c.action_id, c.agent_name, c.model_id, c.session_id, c.run_id, c.app_id"
+        if "run" in label_scopes:
+            columns += ", r.run_app_id"
+            joins += """
+                LEFT JOIN (SELECT run_id, MAX(app_id) AS run_app_id
+                           FROM llm_calls WHERE run_id IS NOT NULL GROUP BY run_id) r
+                  ON r.run_id = c.run_id"""
+        if "session" in label_scopes:
+            columns += ", s.session_app_id, s.session_run_id"
+            joins += """
+                LEFT JOIN (SELECT session_id, MAX(app_id) AS session_app_id,
+                                  MAX(run_id) AS session_run_id
+                           FROM llm_calls WHERE session_id IS NOT NULL GROUP BY session_id) s
+                  ON s.session_id = c.session_id"""
+    fields = ["messages::text" if pg else "messages", "content", "system_prompt",
+              "agent_name", "user_id"]
+    op = "ILIKE $1" if pg else "LIKE ?1"
+    where = " OR ".join(f"c.{field} {op}" for field in fields)
+    sql = f"SELECT {columns} FROM llm_calls c {joins} WHERE {where} ORDER BY c.timestamp DESC"
+    return sql if filtered else sql + (" LIMIT $2" if pg else " LIMIT ?2")
+
+
+async def _matching_ids(cursor, matches, limit: int) -> list[str]:
+    ids = []
+    async for row in cursor:
+        if matches(dict(row)):
+            ids.append(row["action_id"])
+            if len(ids) >= limit:
+                break
+    return ids
+
 
 # Per-iteration projection for the Loop Lens iteration ribbon.
 _ITERATION_AGGREGATE_COLUMNS = """
@@ -311,7 +352,10 @@ class Store(ABC):
         call_count 0 and an event_count."""
 
     @abstractmethod
-    async def search(self, query: str, limit: int = 50) -> list[dict[str, Any]]: ...
+    async def search(self, query: str, limit: int = 50, *,
+                     matches: Optional[Callable[[dict], bool]] = None,
+                     label_scopes: Optional[set[str]] = None) -> list[dict[str, Any]]:
+        """Apply any scope and field predicate before limiting full-text hits."""
 
     @abstractmethod
     async def get_session_cost(self, session_id: str) -> float: ...
@@ -1034,17 +1078,18 @@ class _SqliteStore(Store):
             rows = await cur.fetchall()
         return [_event_only_session_row(dict(r)) for r in rows]
 
-    async def search(self, query: str, limit: int = 50) -> list[dict[str, Any]]:
-        pattern = f"%{query}%"
-        async with self._db.execute(
-            """
-            SELECT * FROM llm_calls
-            WHERE messages LIKE ? OR content LIKE ? OR system_prompt LIKE ?
-               OR agent_name LIKE ? OR user_id LIKE ?
-            ORDER BY timestamp DESC LIMIT ?
-            """,
-            (pattern, pattern, pattern, pattern, pattern, limit),
-        ) as cur:
+    async def search(self, query: str, limit: int = 50, *, matches=None, label_scopes=None):
+        sql = _search_sql(pg=False, filtered=matches is not None, label_scopes=label_scopes or set())
+        params = (f"%{query}%", limit)
+        if matches is not None:
+            async with self._db.execute(sql, params[:1]) as cur:
+                ids = await _matching_ids(cur, matches, limit)
+            if not ids:
+                return []
+            sql = ("SELECT * FROM llm_calls WHERE action_id IN ("
+                   + ",".join("?" for _ in ids) + ") ORDER BY timestamp DESC")
+            params = tuple(ids)
+        async with self._db.execute(sql, params) as cur:
             rows = await cur.fetchall()
         return [_sqlite_row(r) for r in rows]
 
@@ -2227,18 +2272,18 @@ class _PostgresStore(Store):
             )
         return [_event_only_session_row(_pg_plain(r)) for r in rows]
 
-    async def search(self, query: str, limit: int = 50) -> list[dict[str, Any]]:
+    async def search(self, query: str, limit: int = 50, *, matches=None, label_scopes=None):
+        sql = _search_sql(pg=True, filtered=matches is not None, label_scopes=label_scopes or set())
         pattern = f"%{query}%"
         async with self._pool.acquire() as conn:
-            rows = await conn.fetch(
-                """
-                SELECT * FROM llm_calls
-                WHERE messages::text ILIKE $1 OR content ILIKE $1
-                   OR system_prompt ILIKE $1 OR agent_name ILIKE $1 OR user_id ILIKE $1
-                ORDER BY timestamp DESC LIMIT $2
-                """,
-                pattern, limit,
-            )
+            if matches is None:
+                rows = await conn.fetch(sql, pattern, limit)
+            else:
+                async with conn.transaction():
+                    ids = await _matching_ids(conn.cursor(sql, pattern), matches, limit)
+                    rows = await conn.fetch(
+                        "SELECT * FROM llm_calls WHERE action_id = ANY($1::text[]) "
+                        "ORDER BY timestamp DESC", ids)
         return [_pg_row(r) for r in rows]
 
     async def get_session_cost(self, session_id: str) -> float:

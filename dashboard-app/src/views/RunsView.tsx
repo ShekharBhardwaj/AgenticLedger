@@ -6,6 +6,7 @@ import { plural,
  listProjects,
 } from "../api";
 import { LoopAnatomy } from "../Anatomy";
+import RunStrip from "../RunStrip";
 import CompareView from "./CompareView";
 import { LabelEditor, matchesFilter, PinButton, pinnedFirst, ProjectFilter, TimeSortToggle, timeSorted } from "./LabelBits";
 import { setLabel } from "../api";
@@ -130,6 +131,9 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
   const [detail, setDetail] = useState<Run | null>(null);
   const [iterations, setIterations] = useState<Iteration[]>([]);
   const [anatomy, setAnatomy] = useState<RunCall[]>([]);
+  // The anatomy stage is the run strip's play mode: closed until played.
+  const [anatomyOpen, setAnatomyOpen] = useState(false);
+  useEffect(() => { setAnatomyOpen(false); }, [selected]);
   const [flags, setFlags] = useState<FlaggedCall[]>([]);
   // Premium spec 7.1: Overview | Activity | Cache, with What-if/Replay as
   // secondary tools rather than permanently expanded panels.
@@ -276,6 +280,9 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
   // The list in its rendered order — the phone's prev/next arrows walk
   // exactly what the eye saw, pins and sort direction included.
   const ordered = pinnedFirst(timeSorted(runs.filter((r) => matchesFilter(r, projectFilter)), oldestFirst));
+  // The costliest loaded run sets the scale for the thin cost bar every
+  // card wears, so the eye finds the money without reading numbers.
+  const maxCardCost = Math.max(...ordered.map((r) => r.total_cost_usd || 0), 0);
   const changeFilter = (f: string) => {
     filterRef.current = f; pageLimit.current = PAGE; setProjectFilter(f); refresh();
   };
@@ -381,6 +388,12 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
                 </span>
               )}
             </div>
+            {maxCardCost > 0 && r.total_cost_usd > 0 && (
+              <span className="card-costbar" aria-hidden="true"
+                    title={`${fmtUsd(r.total_cost_usd)} of ${fmtUsd(maxCardCost)}, the costliest loaded run`}>
+                <i style={{ width: `${Math.max((r.total_cost_usd / maxCardCost) * 100, 2)}%` }} />
+              </span>
+            )}
           </div>
         ))}
         {older > 0 && (
@@ -496,6 +509,22 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
                   {attention.length === 0
                     ? <div className="landing-quiet">No recorded concerns in this scope.</div>
                     : attention.map((r) => attentionRow(r, plural(r.flagged_calls, "flagged call")))}
+
+                  {(() => {
+                    // Where the money went, from the runs already loaded:
+                    // no extra request, and each bar opens its run.
+                    const top = [...runs].filter((r) => matchesFilter(r, projectFilter) && r.total_cost_usd > 0)
+                      .sort((a, b) => b.total_cost_usd - a.total_cost_usd).slice(0, 8);
+                    return top.length >= 2 ? (
+                      <CostChart title="Where the money went · loaded runs" unit="Run"
+                                 points={top.map((r) => ({
+                                   id: r.run_id, label: r.label || r.run_id, cost: r.total_cost_usd,
+                                   detail: plural(r.call_count, "call"),
+                                   tone: r.flagged_calls ? "flagged" : undefined,
+                                   onOpen: () => setSelected(r.run_id),
+                                 }))} />
+                    ) : null;
+                  })()}
 
                   {blocked.length > 0 && (
                     <>
@@ -683,6 +712,17 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
                 What-if / Replay {showTools ? "▴" : "▾"}
               </button>
             </div>
+
+            {subview === "overview" && anatomy.length > 0 && (
+              <>
+                <RunStrip run={detail} calls={anatomy} onOpenSession={onOpenSession}
+                          anatomyOpen={anatomyOpen} onToggleAnatomy={() => setAnatomyOpen((v) => !v)} />
+                {anatomyOpen && (
+                  <LoopAnatomy lanes={[{ id: detail.run_id, run: detail, calls: anatomy }]}
+                               onOpenSession={onOpenSession} autoplay />
+                )}
+              </>
+            )}
 
             {(() => {
               const burn = detail.burn_last_hour_usd ?? 0;
@@ -898,9 +938,6 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
 
             {subview === "overview" && iterations.length > 0 && (
               <>
-                <div className="section-title">Anatomy</div>
-                <LoopAnatomy lanes={[{ id: detail.run_id, run: detail, calls: anatomy }]} onOpenSession={onOpenSession} />
-
                 <div className="run-overview-grid">
                   <CostChart title="Cost per iteration" unit="Iteration" points={iterations.map((it) => ({
                     id: String(it.iteration), label: it.iteration == null ? "—" : String(it.iteration),

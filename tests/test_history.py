@@ -10,12 +10,14 @@ import pytest
 from .conftest import openai_response
 
 
-def _capture(client, session, run_id=None, model="gpt-4o", agent=None):
+def _capture(client, session, run_id=None, model="gpt-4o", agent=None, app=None):
     headers = {"x-agenticledger-session-id": session}
     if run_id:
         headers["x-agenticledger-run-id"] = run_id
     if agent:
         headers["x-agenticledger-agent-name"] = agent
+    if app:
+        headers["x-agenticledger-app-id"] = app
     assert client.post("/v1/chat/completions",
                        json={"model": model, "messages": [{"role": "user", "content": "hi"}]},
                        headers=headers).status_code == 200
@@ -93,6 +95,41 @@ def test_sessions_page_and_filter(history):
     planner = history.get("/api/sessions?q=planner").json()
     assert sorted(s["session_id"] for s in planner) == ["s-0", "s-1", "s-2"]
     assert history.get("/api/sessions?model=gpt").headers["x-total-count"] == "4"
+
+
+def test_call_search_applies_all_fields_before_limiting(history):
+    history.put("/api/labels/run/run-1", json={"name": "Nightly Build"})
+    history.put("/api/labels/session/s-1", json={"name": "Investigate Regression"})
+    # Put the desired call beyond both the normal 50 results and a cursor batch.
+    for i in range(66):
+        _capture(history, f"newer-{i}", run_id="run-recent", agent="other")
+    plain = history.get("/api/search?q=hello").json()
+    assert len(plain) == 50 and all(row["session_id"].startswith("newer-") for row in plain)
+    query = {"q": "hello", "agent": "lAnn", "model": "SONNET", "project": "lPh",
+             "run": "nightly", "trace": "gress", "session": "S-1"}
+    hits = history.get("/api/search", params=query).json()
+    assert [r["session_id"] for r in hits] == ["s-1"]
+    assert hits[0]["messages"][0]["content"] == "hi"
+    for field in query:
+        assert history.get("/api/search", params={**query, field: "missing"}).json() == [], field
+    assert history.get("/api/search", params={"q": "hello", "model": "%"}).json() == []
+    assert history.get("/api/search?agent=planner").json() == []
+
+
+def test_call_search_respects_project_filing_precedence(history):
+    _capture(history, "bound", run_id="run-1", app="worker")
+    history.post("/api/projects", json={"name": "App work", "app_id": "worker"})
+
+    def search(project):
+        rows = history.get("/api/search", params={"q": "hello", "project": project,
+                                                  "run": "Run-1"}).json()
+        return [r["session_id"] for r in rows]
+
+    assert search("alpha") == ["s-1"]
+    assert search("app") == ["bound"]
+    history.put("/api/labels/session/bound", json={"project": "Hand filed"})
+    assert search("app") == []
+    assert search("Hand") == ["bound"]
 
 
 def test_bad_paging_and_filters_are_400_with_the_reason(history):

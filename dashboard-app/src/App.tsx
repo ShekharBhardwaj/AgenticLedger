@@ -6,6 +6,7 @@ import SessionsView from "./views/SessionsView";
 import SettingsView from "./views/SettingsView";
 import { Icon } from "./LedgerVisuals";
 import { StopBanner } from "./StopControls";
+import CommandPalette from "./CommandPalette";
 
 type Tab = "runs" | "sessions" | "reports" | "settings";
 
@@ -347,6 +348,19 @@ export default function App() {
     navigate({ tab: "sessions", sessionId, callId: callId ?? undefined }, false);
   };
 
+  // One bar over everything: Cmd+K or Ctrl+K from anywhere.
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
   return (
     <>
       <a href="#main-content" className="skip-link">Skip to content</a>
@@ -376,6 +390,12 @@ export default function App() {
           </button>
         </nav>
         <span className="spacer" />
+        <button className="palette-open" onClick={() => setPaletteOpen(true)}
+                title="Search runs, traces, agents, and inside every call"
+                aria-label="Search the ledger">
+          <span className="palette-open-text">Search</span>
+          <kbd>{navigator.platform.includes("Mac") ? "⌘K" : "Ctrl K"}</kbd>
+        </button>
         <AboutMenu version={version} />
         <button
           className={`key-btn ${tab === "settings" ? "set" : ""}`}
@@ -406,7 +426,11 @@ export default function App() {
                       onSelectedChange={onSessionSelected} onCallFocused={onCallFocused} />
       )}
       </main>
-
+      {paletteOpen && <CommandPalette onClose={() => setPaletteOpen(false)}
+                      onGoTab={(t) => setTab(t as Tab)}
+                      onOpenRun={openRun}
+                      onOpenTrace={openSession}
+                      onOpenCall={(sid, aid) => navigate({ tab: "sessions", sessionId: sid, callId: aid })} />}
     </>
   );
 }

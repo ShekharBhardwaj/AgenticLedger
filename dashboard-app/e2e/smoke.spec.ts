@@ -68,6 +68,9 @@ test("Compare runs mounts with named A and B columns", async ({ page }) => {
 test("a run's overview replays its anatomy", async ({ page }) => {
   await page.goto("/app");
   await page.locator(".sidebar .card").filter({ hasText: "Smoke loop" }).click();
+  // The run strip is the hero; the anatomy stage is its play mode.
+  await expect(page.locator(".runstrip .timeline-row").first()).toHaveClass(/kind-root/);
+  await page.getByRole("button", { name: /Play anatomy/ }).click();
   const lane = page.locator(".anat-lane");
   await expect(lane).toHaveCount(1);
   await expect(lane.locator(".anat-shape")).toContainText("3 conversations");
@@ -154,6 +157,13 @@ test("the Timeline joins proxied calls and hook events into one tree", async ({ 
   // the denied run shows as denied; the sub-agent folds
   await expect(rows.filter({ hasText: "denied" })).toHaveCount(1);
   await expect(rows.filter({ has: page.locator(".g-agent") })).toHaveCount(1);
+  // "Open this call" leaves the Timeline for the call's full record,
+  // expanded, without needing a page load.
+  await rows.filter({ hasText: "claude" }).first().locator(".timeline-name").click();
+  await page.getByRole("link", { name: "Open this call" }).click();
+  await expect(page).toHaveURL(/#\/traces\/smoke-loop-s3\/calls\//);
+  await expect(page.getByRole("tab", { name: "Overview" })).toHaveAttribute("aria-selected", "true");
+  await page.getByRole("tab", { name: /^Timeline/ }).click();
   await page.locator(".timeline-row.kind-turn .timeline-caret").click();
   await expect(rows).toHaveCount(2);                  // the root and the folded turn
   await page.locator(".timeline-row.kind-root .timeline-caret").click();
@@ -169,6 +179,101 @@ test("the Timeline joins proxied calls and hook events into one tree", async ({ 
   await page.goto("/app#/traces/smoke-loop-s1");
   await expect(page.getByRole("tab", { name: "Calls", exact: true })).toBeVisible();
   await expect(page.getByRole("tab", { name: /^Timeline \(2\)/ })).toBeVisible();
+});
+
+test("the command palette searches the whole ledger and jumps", async ({ page }) => {
+  await page.goto("/app");
+  await page.keyboard.press("ControlOrMeta+k");
+  const input = page.getByRole("textbox", { name: "Search the ledger" });
+  await expect(input).toBeFocused();
+  await input.fill("smoke-loop-s1");
+  await expect(page.locator(".palette-item").filter({ hasText: "smoke-loop-s1" }).first()).toBeVisible();
+  await input.press("Enter");
+  await expect(page).toHaveURL(/#\/traces\/smoke-loop-s1$/);
+  // Esc closes it without leaving a trace of state behind.
+  await page.keyboard.press("ControlOrMeta+k");
+  await expect(input).toHaveValue("");
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".palette")).toHaveCount(0);
+});
+
+test("the palette finds older runs and traces across multiple history pages", async ({ page }) => {
+  await page.goto("/app");
+  await expect(page.locator(".sidebar .card").first()).toBeVisible();
+  for (const kind of ["runs", "sessions"]) {
+    await page.route(`**/api/${kind}?*`, async (route) => {
+      const params = new URL(route.request().url()).searchParams;
+      const offset = Number(params.get("offset"));
+      const limit = Number(params.get("limit"));
+      const total = 602;
+      const rows = Array.from({ length: Math.min(limit, total - offset) }, (_, i) => {
+        const id = i + offset === total - 1 ? "archived" : String(i + offset);
+        return kind === "runs" ? { run_id: `run-${id}`, call_count: 1 }
+          : { session_id: `trace-${id}`, agent_name: `agent-${id}` };
+      });
+      await route.fulfill({ json: rows, headers: { "X-Total-Count": String(total) } });
+    });
+  }
+  await page.keyboard.press("ControlOrMeta+k");
+  await page.getByRole("textbox", { name: "Search the ledger" }).fill("archived");
+  for (const name of ["run-archived", "trace-archived", "agent-archived"]) {
+    await expect(page.locator(".palette-text", { hasText: name })).toBeVisible();
+  }
+});
+
+test("the palette applies changing field filters to call text before jumping", async ({ page, request }) => {
+  await page.goto("/app#/traces");
+  await page.getByRole("textbox", { name: "Search captured calls" }).fill("old-batch");
+  await expect(page.locator(".main .section-title")).toContainText("search results");
+  await page.keyboard.press("ControlOrMeta+k");
+  const input = page.getByRole("textbox", { name: "Search the ledger" });
+  const query = "model:sonnet agent:claude run:smoke step";
+  const matches = page.getByRole("dialog", { name: "Search the ledger" }).getByRole("option");
+  await input.fill(`${query} trace:loop-s3`);
+  await expect(matches).toHaveCount(3);
+  await input.fill(`${query} trace:loop-s1`);
+  await expect(matches).toHaveCount(2);
+  await expect(matches.first()).toContainText("smoke-loop step 1");
+  await input.fill(`${query} trace:loop-s1 project:missing`);
+  await expect(page.locator(".palette-empty")).toHaveText("No matches.");
+  await input.fill(`${query} session:loop-s2`);
+  await expect(matches).toHaveCount(2);
+  const calls = await (await request.get("/session/smoke-loop-s2")).json();
+  await input.press("Enter");
+  await expect(page).toHaveURL(new RegExp(`#/traces/smoke-loop-s2/calls/${calls[1].action_id}$`));
+  await expect(page.locator(".call-card.focused .call-row")).toHaveAttribute("aria-expanded", "true");
+});
+
+test("the run timeline distinguishes unpriced calls, subtotals, and real zeroes", async ({ page }) => {
+  await page.route("**/api/runs/smoke-loop/calls", async (route) => {
+    const response = await route.fetch();
+    const calls = await response.json();
+    calls[0].cost_usd = null;
+    calls[2].cost_usd = 0;
+    await route.fulfill({ response, json: calls });
+  });
+  await page.goto("/app#/runs/smoke-loop");
+  const strip = page.locator(".runstrip");
+  await expect(strip.locator(".timeline-summary")).toContainText("$0.0060 known · 1 unpriced call excluded");
+  await expect(strip.locator(".kind-root")).toContainText("$0.0060 + 1 unpriced");
+  await expect(strip.locator(".kind-turn").first()).toContainText("$0.0012 + 1 unpriced");
+  await expect(strip.locator(".kind-call").first()).toContainText("Unknown cost");
+  await expect(strip.locator(".kind-call").nth(2)).toContainText("$0.0000");
+});
+
+test("a run with no prices has no dollar total on the timeline", async ({ page }) => {
+  await page.route("**/api/runs/smoke-loop/calls", async (route) => {
+    const response = await route.fetch();
+    const calls = await response.json();
+    for (const call of calls) call.cost_usd = null;
+    await route.fulfill({ response, json: calls });
+  });
+  await page.goto("/app#/runs/smoke-loop");
+  const strip = page.locator(".runstrip");
+  await expect(strip.locator(".timeline-summary")).toContainText("Unknown cost · 7 unpriced calls");
+  await expect(strip.locator(".kind-root")).toContainText("Unknown cost");
+  await expect(strip.locator(".kind-turn").first()).toContainText("Unknown cost");
+  await expect(strip).not.toContainText("$");
 });
 
 test("unknown prices remain explicit in the new metrics and chart", async ({ page }) => {
@@ -376,6 +481,8 @@ for (const width of [320, 390, 768]) {
     await page.setViewportSize({ width, height: 844 });
     await page.goto("/app#/runs/smoke-loop");
     await expect(page.locator(".run-title")).toBeVisible();
+    await expect(page.locator(".runstrip .timeline-track").first()).toBeInViewport();
+    await expect(page.locator(".runstrip .kind-call .timeline-stat").first()).toBeInViewport();
     await expect(page.getByRole("button", { name: "Dashboard access key" })).toBeInViewport();
     await page.getByRole("button", { name: "Dashboard access key" }).click();
     await expect(page.locator(".key-pop")).toBeInViewport();

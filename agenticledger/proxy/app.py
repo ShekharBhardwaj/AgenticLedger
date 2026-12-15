@@ -1564,8 +1564,38 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         def keep(self, rows: list) -> list:
             return rows if self.unscoped else [r for r in rows if self.allows_row(r)]
 
-    async def _scope_for(request: Request, principal: Principal) -> "_Scope":
-        if principal.projects is None:
+        def matches_call(self, row: dict, filters: dict[str, str]) -> bool:
+            project = self.project_of(row)
+            if not self.allows_project(project):
+                return False
+
+            def contains(key, *values):
+                return key not in filters or any(
+                    filters[key] in (value or "").casefold() for value in values)
+
+            if not (contains("agent", row["agent_name"]) and contains("model", row["model_id"])
+                    and contains("project", project)):
+                return False
+            # The call exposes its IDs. Only consult the corresponding names
+            # when the run or trace itself is also visible in the sidebar.
+            rid, sid = row["run_id"], row["session_id"]
+            if not contains("run", rid):
+                if not self.unscoped and not self.allows_row(
+                        {"run_id": rid, "app_id": row["run_app_id"]}):
+                    return False
+                if not contains("run", self._runs.get(rid, {}).get("name")):
+                    return False
+            if contains("trace", sid) and contains("session", sid):
+                return True
+            if not self.unscoped and not self.allows_row({
+                "session_id": sid, "app_id": row["session_app_id"], "run_id": row["session_run_id"],
+            }):
+                return False
+            name = self._sessions.get(sid, {}).get("name")
+            return contains("trace", sid, name) and contains("session", sid, name)
+
+    async def _scope_for(request: Request, principal: Principal, *, with_labels=False) -> "_Scope":
+        if principal.projects is None and not with_labels:
             return _Scope(None, {}, {}, {})
         store = request.app.state.store
         return _Scope(principal.projects, await store.get_labels("session"),
@@ -3461,13 +3491,27 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
 
     @app.get("/api/search")
     async def api_search(request: Request, q: str = "") -> JSONResponse:
+        """Newest 50 matching calls. Optional field filters are literal,
+        case-insensitive substrings applied together before the result cap."""
         principal = await _require(request, ROLE_VIEWER)
         if not q.strip():
             return JSONResponse([])
-        scope = await _scope_for(request, principal)
-        results = scope.keep(await request.app.state.store.search(q.strip()))
+        filters = {key: value.casefold()
+                   for key in ("agent", "model", "project", "run", "trace", "session")
+                   if (value := request.query_params.get(key, "").strip())}
+        label_scopes = {"session" if key == "trace" else key
+                        for key in ("run", "trace", "session") if key in filters}
+        scope = await _scope_for(request, principal,
+                                 with_labels=bool(label_scopes) or "project" in filters)
+        store = request.app.state.store
+        if scope.unscoped and not filters:
+            results = await store.search(q.strip())
+        else:
+            results = await store.search(
+                q.strip(), matches=lambda row: scope.matches_call(row, filters),
+                label_scopes=set() if scope.unscoped else label_scopes)
         await _audit(principal, request, "search", q.strip()[:200])
-        return JSONResponse(results)
+        return JSONResponse(scope.keep(results))
 
     @app.get("/explain/{action_id}")
     async def explain(action_id: str, request: Request) -> JSONResponse:

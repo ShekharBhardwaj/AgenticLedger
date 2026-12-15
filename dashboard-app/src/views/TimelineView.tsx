@@ -39,8 +39,9 @@ const fmtClock = (iso: string | null) => {
   return d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 };
 
-export default function TimelineView({ steps, summary, sessionId, rootName }: {
+export default function TimelineView({ steps, summary, sessionId, rootName, onOpenCall }: {
   steps: Step[]; summary: StepSummary; sessionId: string; rootName?: string;
+  onOpenCall?: (actionId: string) => void;
 }) {
   const [open, setOpen] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
@@ -195,7 +196,9 @@ export default function TimelineView({ steps, summary, sessionId, rootName }: {
                   {s.input && <><div className="muted">input</div><pre className="activity-pre">{s.input}</pre></>}
                   {s.output && <><div className="muted">output</div><pre className="activity-pre">{s.output}</pre></>}
                   {s.kind === "call" && !isRoot && (
-                    <a className="link-btn" href={`#/traces/${encodeURIComponent(sessionId)}/calls/${encodeURIComponent(s.id)}`}>
+                    <a className="link-btn"
+                       href={`#/traces/${encodeURIComponent(sessionId)}/calls/${encodeURIComponent(s.id)}`}
+                       onClick={onOpenCall ? (e) => { e.preventDefault(); onOpenCall(s.id); } : undefined}>
                       Open this call
                     </a>
                   )}

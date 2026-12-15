@@ -147,6 +147,27 @@ def test_calls_search_and_mcp_follow_the_scope(world):
     assert "No results" in mcp("search", query="beta secret")["result"]["content"][0]["text"]
 
 
+def test_search_filters_do_not_reveal_a_hidden_parent_label(world):
+    client, idp_client, _ = world
+    sign_in(client, idp_client, "alice")
+    same = {"sec-fetch-site": "same-origin"}
+    # The trace belongs to alpha, but its parent run still belongs to beta.
+    for target, name, project in (("run/run-beta", "Private title", "beta"),
+                                  ("session/s-beta", "Shared trace", "alpha"),
+                                  ("run/run-alpha", "Visible title", "alpha")):
+        assert client.put(f"/api/labels/{target}", json={"name": name, "project": project},
+                          headers=same).status_code == 200
+    assert len(client.get("/api/search?q=secret&run=private").json()) == 1
+    client.cookies.clear()
+    client = _erin(world)
+    assert client.get("/api/search?q=secret&run=private").json() == []
+    assert client.get("/api/search?q=secret&project=beta").json() == []
+    hits = client.get("/api/search?q=secret&run=beta&trace=shared").json()
+    assert [r["session_id"] for r in hits] == ["s-beta"]
+    hits = client.get("/api/search?q=secret&run=visible&session=s-alpha").json()
+    assert [r["session_id"] for r in hits] == ["s-alpha"]
+
+
 def test_reports_count_only_the_scope(world):
     client = _erin(world)
     report = client.get("/api/reports?days=1").json()

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Search the dashboard with **⌘K** or **Ctrl+K**. The palette follows
+  history pages for runs and traces. Call searches support combined agent,
+  model, project, run and trace filters before the result limit.
+- Inspect a run on a collapsible timeline and play its anatomy on demand.
+  The timeline distinguishes unknown costs from recorded zeroes and labels
+  partial totals. Run cards and a spending chart compare loaded runs.
+- Open a model call from the trace timeline directly in its expanded card.
+
 ## [0.16.0] - 2026-10-31
 
 ### Added

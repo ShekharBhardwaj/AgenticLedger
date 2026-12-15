@@ -59,7 +59,7 @@ export function CostChart({ title, points, unit }: { title: string; points: Cost
         </div>
       </div>
     </div>
-    <div className="chart-caption">{plural(points.length, unit.toLowerCase())} · {points.some((p) => p.onOpen) ? "Select a bar to inspect its session" : "In recorded order"}</div>
+    <div className="chart-caption">{plural(points.length, unit.toLowerCase())} · {points.some((p) => p.onOpen) ? `Select a bar to open its ${unit === "Run" ? "run" : "session"}` : "In recorded order"}</div>
   </section>;
 }
 
@@ -86,9 +86,23 @@ export function RunTimeline({ run, flags, onOpenSession }: {
 }) {
   const recent = [...flags].sort((a, b) => +new Date(a.timestamp) - +new Date(b.timestamp)).slice(-3);
   const lastCallShown = recent.some((flag) => +new Date(flag.timestamp) === +new Date(run.last_call_at));
+  // "While you were away." is only true after a real absence; a run that
+  // just finished gets the plain name.
+  const awayHours = (Date.now() - +new Date(run.last_call_at)) / 3_600_000;
+  const headline = awayHours >= 8 ? "While you were away." : "Run history.";
+  // A quiet run earns one sentence, not a card of ceremony: the list
+  // below only exists when there are flags worth listing.
+  if (flags.length === 0) {
+    return <section className="run-timeline quiet" aria-label="Recorded run timeline">
+      <div className="panel-heading"><h3><Icon name="activity" /> Loop Lens</h3><span className="eyebrow">Run history</span></div>
+      <p className="timeline-quiet">
+        {plural(run.call_count, "call")} between {fmtTime(run.started_at)} and {fmtTime(run.last_call_at)}, nothing flagged.
+      </p>
+    </section>;
+  }
   return <section className="run-timeline" aria-label="Recorded run timeline">
     <div className="panel-heading"><h3><Icon name="activity" /> Loop Lens</h3><span className="eyebrow">Run history</span></div>
-    <div className="timeline-intro"><h3>While you were away.</h3><p>Recorded activity, at a glance.</p></div>
+    <div className="timeline-intro"><h3>{headline}</h3><p>Recorded activity, at a glance.</p></div>
     <ol className="timeline-events">
       <li><span className="timeline-mark"><Icon name="activity" size={14} /></span>
         <div><strong>First recorded call</strong><time>{fmtTime(run.started_at)}</time>

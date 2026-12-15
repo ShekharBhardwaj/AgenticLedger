@@ -534,6 +534,14 @@ export default function SessionsView({ focusSession, focusCall, onOpenRun, onSel
     return () => { alive = false; };
   }, [selected]);
 
+  // A call named in the address (a deep link, a palette jump, or the
+  // Timeline's own "Open this call") shows as its expanded card: the
+  // view follows the URL instead of staying wherever it was.
+  useEffect(() => {
+    if (focusSession) setQuery("");
+    if (focusCall) setMode("overview");
+  }, [focusSession, focusCall]);
+
   // A trace the proxy saw no calls for (hooks behind a gateway) opens on
   // its Timeline, the only view with something to show; a trace with no
   // steps at all leaves the Timeline again once the fetch has settled.
@@ -546,12 +554,13 @@ export default function SessionsView({ focusSession, focusCall, onOpenRun, onSel
 
   useEffect(() => {
     if (!query.trim()) { setResults(null); setSearchError(null); return; }
+    const controller = new AbortController();
     const t = window.setTimeout(() => {
-      get<Call[]>(`/api/search?q=${encodeURIComponent(query.trim())}`)
-        .then((v) => { setResults(v); setSearchError(null); })
-        .catch((e) => { setResults(null); setSearchError(String(e?.message || e)); });
+      get<Call[]>(`/api/search?q=${encodeURIComponent(query.trim())}`, controller.signal)
+        .then((v) => { if (!controller.signal.aborted) { setResults(v); setSearchError(null); } })
+        .catch((e) => { if (!controller.signal.aborted) { setResults(null); setSearchError(String(e?.message || e)); } });
     }, 300);
-    return () => window.clearTimeout(t);
+    return () => { window.clearTimeout(t); controller.abort(); };
   }, [query]);
 
   const shown = results ?? calls;
@@ -815,7 +824,8 @@ export default function SessionsView({ focusSession, focusCall, onOpenRun, onSel
           <div className="empty muted">Loading the trace…</div>
         ) : results === null && selected && mode === "timeline" && trace ? (
           <TimelineView steps={trace.steps} summary={trace.summary} sessionId={selected}
-                        rootName={sessions.find((s) => s.session_id === selected)?.label ?? selected} />
+                        rootName={sessions.find((s) => s.session_id === selected)?.label ?? selected}
+                        onOpenCall={(aid) => { setMode("overview"); onCallFocused?.(selected, aid); }} />
         ) : shown.length === 0 ? (
           <div className="empty">
             {results !== null ? "No matches."

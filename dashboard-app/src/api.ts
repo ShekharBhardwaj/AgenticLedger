@@ -234,8 +234,8 @@ export async function shareQr(which: "wifi" | "tunnel"): Promise<string> {
   return resp.text();
 }
 
-export async function get<T>(path: string): Promise<T> {
-  const resp = await fetch(path, { headers: headers() });
+export async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
+  const resp = await fetch(path, { headers: headers(), signal });
   if (!resp.ok) {
     const data = await resp.json().catch(() => ({}));
     const msg = (data as { error?: string; detail?: string }).error
@@ -249,8 +249,8 @@ export async function get<T>(path: string): Promise<T> {
 /** A list page with its total (#122): the array the endpoint has always
  *  returned, plus the X-Total-Count header so the sidebar can say how much
  *  older history is waiting behind Load older. */
-export async function getPage<T>(path: string): Promise<{ items: T[]; total: number }> {
-  const resp = await fetch(path, { headers: headers() });
+export async function getPage<T>(path: string, signal?: AbortSignal): Promise<{ items: T[]; total: number }> {
+  const resp = await fetch(path, { headers: headers(), signal });
   if (!resp.ok) {
     const data = await resp.json().catch(() => ({}));
     const msg = (data as { error?: string; detail?: string }).error
@@ -592,6 +592,7 @@ export interface Session {
 export interface Call {
   action_id: string;
   session_id: string | null;
+  user_id: string | null;
   timestamp: string;
   model_id: string;
   provider: string;
