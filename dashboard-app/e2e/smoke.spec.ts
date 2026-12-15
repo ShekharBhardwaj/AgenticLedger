@@ -183,6 +183,8 @@ test("the Timeline joins proxied calls and hook events into one tree", async ({ 
 
 test("the command palette searches the whole ledger and jumps", async ({ page }) => {
   await page.goto("/app");
+  // page.goto can finish before React installs the global key handler.
+  await expect(page.locator(".sidebar .card").first()).toBeVisible();
   await page.keyboard.press("ControlOrMeta+k");
   const input = page.getByRole("textbox", { name: "Search the ledger" });
   await expect(input).toBeFocused();
