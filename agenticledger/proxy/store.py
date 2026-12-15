@@ -118,8 +118,52 @@ async def _matching_ids(cursor, matches, limit: int) -> list[str]:
     return ids
 
 
+# An HTTP 200 stream may have failed after its headers. Mirror stream.call_failed
+# for both backends, including a budget warning preceding the stream error.
+_ERROR_COUNT_SQL = """SUM(CASE WHEN
+    error_detail LIKE 'stream!_error:%' ESCAPE '!'
+    OR error_detail LIKE 'budget!_warning:%; stream!_error:%' ESCAPE '!'
+    OR (status_code != 200 AND (error_detail IS NULL OR (
+        error_detail NOT LIKE 'blocked:%' AND error_detail NOT LIKE 'transient:%'
+        AND error_detail NOT LIKE 'probe:%')))
+    THEN 1 ELSE 0 END)"""
+
+
+# All filing keys, with no history display limit. Include traces captured
+# entirely via hooks or telemetry, even when there were no model calls.
+_SESSION_FILING_KEYS = """
+    SELECT session_id, MAX(app_id) AS app_id, MAX(run_id) AS run_id
+    FROM (
+        SELECT session_id, app_id, run_id FROM llm_calls
+        UNION ALL SELECT session_id, NULL, NULL FROM agent_events
+        UNION ALL SELECT session_id, NULL, NULL FROM tool_executions
+    ) records
+    WHERE session_id IS NOT NULL GROUP BY session_id
+"""
+
+
+def _record_deletes(*, user: bool, pg: bool) -> dict[str, str]:
+    """Statements in dependency order. Only action links establish
+    ownership of a tool execution when several users share a session."""
+    if user:
+        param = "$1" if pg else "?1"
+        actions = f"SELECT action_id FROM llm_calls WHERE user_id = {param}"
+        return {
+            "tools_deleted": f"DELETE FROM tool_executions WHERE issued_by_action_id IN ({actions}) "
+                             f"OR resolved_by_action_id IN ({actions})",
+            "calls_deleted": f"DELETE FROM llm_calls WHERE user_id = {param}",
+        }
+    # A single array parameter keeps large purges below DB parameter limits.
+    match = "session_id = ANY($1::text[])" if pg else "session_id IN (SELECT value FROM json_each(?))"
+    return {
+        "tools_deleted": f"DELETE FROM tool_executions WHERE {match}",
+        "events_deleted": f"DELETE FROM agent_events WHERE {match}",
+        "calls_deleted": f"DELETE FROM llm_calls WHERE {match}",
+    }
+
+
 # Per-iteration projection for the Loop Lens iteration ribbon.
-_ITERATION_AGGREGATE_COLUMNS = """
+_ITERATION_AGGREGATE_COLUMNS = f"""
                 iteration,
                 COUNT(*)                      AS call_count,
                 COUNT(DISTINCT session_id)    AS session_count,
@@ -130,9 +174,7 @@ _ITERATION_AGGREGATE_COLUMNS = """
                 SUM(COALESCE(tokens_out, 0))  AS tokens_out,
                 SUM(COALESCE(cache_read_tokens, 0)) AS cache_read_tokens,
                 SUM(CASE WHEN loop_flags LIKE '%repeat_tool_call%' OR loop_flags LIKE '%step_budget_exceeded%' THEN 1 ELSE 0 END) AS flagged_calls,
-                SUM(CASE WHEN status_code != 200
-                         AND (error_detail IS NULL OR (error_detail NOT LIKE 'blocked:%' AND error_detail NOT LIKE 'transient:%' AND error_detail NOT LIKE 'probe:%'))
-                         THEN 1 ELSE 0 END)   AS error_calls,
+                {_ERROR_COUNT_SQL}   AS error_calls,
                 SUM(CASE WHEN error_detail LIKE 'blocked:%'
                          THEN 1 ELSE 0 END)   AS blocked_calls,
                 MAX(session_id)               AS session_id
@@ -236,6 +278,53 @@ def _policy_columns(policy: Optional[dict]) -> tuple[Optional[str], ...]:
             value = ",".join(str(v).strip() for v in value if str(v).strip())
         out.append(value or None)
     return tuple(out)
+
+
+# A batch owns no extra copies of prompts, tool arguments or responses.
+# Removing a call also removes its report entry (including during retention).
+_REPLAY_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS replay_steps (
+        job_id TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        ref_id TEXT NOT NULL,
+        model TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        replay_session_id TEXT NOT NULL,
+        started_at DOUBLE PRECISION NOT NULL,
+        position_in_job INTEGER NOT NULL,
+        original_action_id TEXT NOT NULL REFERENCES llm_calls(action_id) ON DELETE CASCADE,
+        replay_action_id TEXT REFERENCES llm_calls(action_id) ON DELETE CASCADE,
+        status TEXT NOT NULL DEFAULT 'pending',
+        PRIMARY KEY (job_id, position_in_job)
+    )""",
+    "CREATE INDEX IF NOT EXISTS replay_source_idx ON replay_steps (scope, ref_id)",
+    "CREATE INDEX IF NOT EXISTS replay_session_idx ON replay_steps (replay_session_id)",
+    "CREATE INDEX IF NOT EXISTS replay_original_idx ON replay_steps (original_action_id)",
+    "CREATE INDEX IF NOT EXISTS replay_result_idx ON replay_steps (replay_action_id)",
+)
+_REPLAY_FIELDS = ("job_id", "scope", "ref_id", "model", "provider", "replay_session_id", "started_at")
+_REPLAY_INSERT = ("INSERT INTO replay_steps (" + ", ".join(_REPLAY_FIELDS) +
+                  ", position_in_job, original_action_id) VALUES ")
+_REPLAY_DETAIL = ("SELECT original_action_id, replay_action_id, status FROM replay_steps "
+                  "WHERE job_id = ")
+
+
+def _replay_rows(job, calls):
+    header = tuple(job[k] for k in _REPLAY_FIELDS)
+    return [(*header, i, call["action_id"]) for i, call in enumerate(calls)]
+
+
+def _replay_list(filters, *, pg):
+    fields = ", ".join(_REPLAY_FIELDS)
+    sql = f"SELECT {fields}, COUNT(*) AS total FROM replay_steps"
+    params, clauses = [], []
+    for name in ("job_id", "scope", "ref_id", "replay_session_id"):
+        if filters.get(name):
+            params.append(filters[name])
+            clauses.append(name + " = " + (f"${len(params)}" if pg else "?"))
+    if clauses:
+        sql += " WHERE " + " AND ".join(clauses)
+    return sql + f" GROUP BY {fields} ORDER BY started_at", params
 
 
 class Store(ABC):
@@ -393,6 +482,18 @@ class Store(ABC):
         ...
 
     @abstractmethod
+    async def start_replay(self, job: dict, calls: list[dict]) -> None: ...
+
+    @abstractmethod
+    async def record_replay(self, job_id: str, position: int, step: dict) -> None: ...
+
+    @abstractmethod
+    async def list_replays(self, **filters: str) -> list[dict]: ...
+
+    @abstractmethod
+    async def replay_steps(self, job_id: str) -> list[dict]: ...
+
+    @abstractmethod
     async def set_label(self, scope: str, ref_id: str,
                         name: Optional[str] = None,
                         pinned: Optional[bool] = None,
@@ -504,9 +605,19 @@ class Store(ABC):
         ...
 
     @abstractmethod
+    async def session_filing_keys(self) -> list[dict[str, Any]]:
+        """Session, app and run IDs for complete project membership resolution."""
+
+    @abstractmethod
+    async def _delete_records(self, target: str | list[str], *, user: bool) -> dict[str, int]:
+        """Erase a user's calls or the supplied sessions atomically."""
+
+    async def delete_sessions(self, session_ids: list[str]) -> dict[str, int]:
+        return await self._delete_records(session_ids, user=False)
+
     async def delete_session(self, session_id: str) -> int:
-        """Delete all calls for a session. Returns number of rows deleted."""
-        ...
+        """Delete a session's records and return its call count."""
+        return (await self.delete_sessions([session_id]))["calls_deleted"]
 
     @abstractmethod
     async def ping(self) -> None:
@@ -547,10 +658,12 @@ class Store(ABC):
         """Delete calls older than cutoff_ts (unix seconds). Returns rows deleted."""
         ...
 
-    @abstractmethod
+    async def delete_user_records(self, user_id: str) -> dict[str, int]:
+        return await self._delete_records(user_id, user=True)
+
     async def delete_user(self, user_id: str) -> int:
-        """Right-to-erasure: delete all calls for a user_id. Returns rows deleted."""
-        ...
+        """Erase the user's calls and linked tools. Return the call count."""
+        return (await self.delete_user_records(user_id))["calls_deleted"]
 
     # ── Audit log ────────────────────────────────────────────────────────────
 
@@ -678,6 +791,7 @@ class _SqliteStore(Store):
         path = dsn.split("sqlite:///", 1)[1] or ":memory:"
         db = await aiosqlite.connect(path)
         db.row_factory = aiosqlite.Row
+        await db.execute("PRAGMA foreign_keys = ON")
         await db.execute("""
             CREATE TABLE IF NOT EXISTS llm_calls (
                 action_id   TEXT PRIMARY KEY,
@@ -878,6 +992,8 @@ class _SqliteStore(Store):
         for col in ("icon", "color"):
             with contextlib.suppress(Exception):
                 await db.execute(f"ALTER TABLE labels ADD COLUMN {col} TEXT")
+        for statement in _REPLAY_SCHEMA:
+            await db.execute(statement)
         await db.commit()
         return cls(db)
 
@@ -1026,7 +1142,7 @@ class _SqliteStore(Store):
 
     async def list_sessions(self, limit: int = 50) -> list[dict[str, Any]]:
         async with self._db.execute(
-            """
+            f"""
             SELECT
                 session_id,
                 COUNT(*)         AS call_count,
@@ -1043,9 +1159,7 @@ class _SqliteStore(Store):
                 MAX(team)        AS team,
                 MAX(app_id)      AS app_id,
                 MAX(run_id)      AS run_id,
-                SUM(CASE WHEN status_code IS NOT NULL AND status_code != 200
-                         AND (error_detail IS NULL OR (error_detail NOT LIKE 'blocked:%' AND error_detail NOT LIKE 'transient:%' AND error_detail NOT LIKE 'probe:%'))
-                         THEN 1 ELSE 0 END) AS error_count,
+                {_ERROR_COUNT_SQL} AS error_count,
                 SUM(CASE WHEN error_detail LIKE 'blocked:%'
                          THEN 1 ELSE 0 END) AS blocked_count
             FROM llm_calls
@@ -1149,13 +1263,11 @@ class _SqliteStore(Store):
 
     async def get_session_totals(self, since_ts: float) -> list[dict[str, Any]]:
         async with self._db.execute(
-            """
+            f"""
             SELECT session_id, MAX(app_id) AS app_id, MAX(run_id) AS run_id,
                    COUNT(*) AS call_count,
                    SUM(COALESCE(cost_usd, 0)) AS cost_usd,
-                   SUM(CASE WHEN status_code IS NOT NULL AND status_code != 200
-                            AND (error_detail IS NULL OR (error_detail NOT LIKE 'blocked:%' AND error_detail NOT LIKE 'transient:%' AND error_detail NOT LIKE 'probe:%'))
-                            THEN 1 ELSE 0 END) AS error_count,
+                   {_ERROR_COUNT_SQL} AS error_count,
                    SUM(CASE WHEN error_detail LIKE 'blocked:%'
                             THEN 1 ELSE 0 END) AS blocked_count
             FROM llm_calls
@@ -1191,6 +1303,29 @@ class _SqliteStore(Store):
         ) as cur:
             rows = await cur.fetchall()
         return [_sqlite_row(r) for r in rows]
+
+    async def start_replay(self, job, calls):
+        await self._db.executemany(
+            _REPLAY_INSERT + "(?,?,?,?,?,?,?,?,?)", _replay_rows(job, calls))
+        await self._db.commit()
+
+    async def record_replay(self, job_id, position, step):
+        await self._db.execute(
+            "UPDATE replay_steps SET status = ?, replay_action_id = ? "
+            "WHERE job_id = ? AND position_in_job = ?",
+            (step["status"], step.get("replay_action_id"), job_id, position))
+        await self._db.commit()
+
+    async def list_replays(self, **filters):
+        sql, params = _replay_list(filters, pg=False)
+        async with self._db.execute(sql, params) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def replay_steps(self, job_id):
+        async with self._db.execute(
+            _REPLAY_DETAIL + "? ORDER BY position_in_job", (job_id,)
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
 
     async def set_label(self, scope, ref_id, name=None, pinned=None, project=None,
                         budget_usd=None, icon=None, color=None):
@@ -1389,7 +1524,7 @@ class _SqliteStore(Store):
                 SUM(COALESCE(tokens_out, 0))         AS tokens_out,
                 SUM(COALESCE(cache_read_tokens, 0))  AS cache_read_tokens,
                 SUM(COALESCE(cache_write_tokens, 0)) AS cache_write_tokens,
-                SUM(CASE WHEN status_code != 200 AND (error_detail IS NULL OR (error_detail NOT LIKE 'blocked:%' AND error_detail NOT LIKE 'transient:%' AND error_detail NOT LIKE 'probe:%')) THEN 1 ELSE 0 END) AS error_calls,
+                {_ERROR_COUNT_SQL} AS error_calls,
                 SUM(CASE WHEN error_detail LIKE 'blocked:%' THEN 1 ELSE 0 END) AS blocked_calls
             FROM llm_calls WHERE timestamp >= ?{scope}
             GROUP BY day ORDER BY day
@@ -1408,7 +1543,7 @@ class _SqliteStore(Store):
                 SUM(COALESCE(tokens_out, 0))         AS tokens_out,
                 SUM(COALESCE(cache_read_tokens, 0))  AS cache_read_tokens,
                 SUM(COALESCE(cache_write_tokens, 0)) AS cache_write_tokens,
-                SUM(CASE WHEN status_code != 200 AND (error_detail IS NULL OR (error_detail NOT LIKE 'blocked:%' AND error_detail NOT LIKE 'transient:%' AND error_detail NOT LIKE 'probe:%')) THEN 1 ELSE 0 END) AS error_calls,
+                {_ERROR_COUNT_SQL} AS error_calls,
                 SUM(CASE WHEN error_detail LIKE 'blocked:%' THEN 1 ELSE 0 END) AS blocked_calls
             FROM llm_calls WHERE timestamp >= ?{scope}
             GROUP BY model_id, provider ORDER BY cost_usd DESC
@@ -1423,7 +1558,7 @@ class _SqliteStore(Store):
                 COUNT(*)                               AS call_count,
                 SUM(COALESCE(cost_usd, 0))             AS cost_usd,
                 COUNT(DISTINCT session_id)             AS session_count,
-                SUM(CASE WHEN status_code != 200 AND (error_detail IS NULL OR (error_detail NOT LIKE 'blocked:%' AND error_detail NOT LIKE 'transient:%' AND error_detail NOT LIKE 'probe:%')) THEN 1 ELSE 0 END) AS error_calls,
+                {_ERROR_COUNT_SQL} AS error_calls,
                 SUM(CASE WHEN error_detail LIKE 'blocked:%' THEN 1 ELSE 0 END) AS blocked_calls
             FROM llm_calls WHERE timestamp >= ?{scope}
             GROUP BY COALESCE(agent_name, '(unattributed)') ORDER BY cost_usd DESC
@@ -1451,9 +1586,7 @@ class _SqliteStore(Store):
             SELECT team, COUNT(*) AS call_count,
                    SUM(COALESCE(cost_usd, 0)) AS cost_usd,
                    COUNT(DISTINCT session_id) AS session_count,
-                   SUM(CASE WHEN status_code IS NOT NULL AND status_code != 200
-                            AND (error_detail IS NULL OR (error_detail NOT LIKE 'blocked:%' AND error_detail NOT LIKE 'transient:%' AND error_detail NOT LIKE 'probe:%'))
-                            THEN 1 ELSE 0 END) AS error_count,
+                   {_ERROR_COUNT_SQL} AS error_count,
                    SUM(CASE WHEN error_detail LIKE 'blocked:%'
                             THEN 1 ELSE 0 END) AS blocked_count
             FROM llm_calls WHERE timestamp >= ?{scope} AND team IS NOT NULL
@@ -1464,17 +1597,29 @@ class _SqliteStore(Store):
             teams = [dict(r) for r in await cur.fetchall()]
         return {"daily": daily, "models": models, "agents": agents, "teams": teams}
 
-    async def delete_session(self, session_id: str) -> int:
-        async with self._db.execute(
-            "DELETE FROM llm_calls WHERE session_id = ?", (session_id,)
-        ) as cur:
-            deleted = cur.rowcount
-        # Everything filed under the session goes with it: the agent's own
-        # record and the derived tool executions, not only the model calls.
-        await self._db.execute("DELETE FROM agent_events WHERE session_id = ?", (session_id,))
-        await self._db.execute("DELETE FROM tool_executions WHERE session_id = ?", (session_id,))
-        await self._db.commit()
-        return deleted
+    async def session_filing_keys(self) -> list[dict[str, Any]]:
+        async with self._db.execute(_SESSION_FILING_KEYS) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def _delete_records(self, target: str | list[str], *, user: bool) -> dict[str, int]:
+        params = (target if user else json.dumps(target),)
+        statements = _record_deletes(user=user, pg=False)
+
+        # This connection is shared with the capture worker. Queue the whole
+        # savepoint in one aiosqlite operation so another task's commit cannot
+        # split the delete, or be rolled back along with a failed delete.
+        def erase():
+            conn = self._db._conn
+            conn.execute("SAVEPOINT erase_records")
+            try:
+                return {key: conn.execute(sql, params).rowcount for key, sql in statements.items()}
+            except Exception:
+                conn.execute("ROLLBACK TO erase_records")
+                raise
+            finally:
+                conn.execute("RELEASE erase_records")
+
+        return await self._db._execute(erase)
 
     async def save_agent_events(self, events: list[dict[str, Any]]) -> None:
         if not events:
@@ -1557,14 +1702,6 @@ class _SqliteStore(Store):
         # Retention bounds the whole record, not only the model calls.
         await self._db.execute("DELETE FROM agent_events WHERE timestamp < ?", (cutoff_ts,))
         await self._db.execute("DELETE FROM tool_executions WHERE timestamp < ?", (cutoff_ts,))
-        await self._db.commit()
-        return deleted
-
-    async def delete_user(self, user_id: str) -> int:
-        async with self._db.execute(
-            "DELETE FROM llm_calls WHERE user_id = ?", (user_id,)
-        ) as cur:
-            deleted = cur.rowcount
         await self._db.commit()
         return deleted
 
@@ -1879,7 +2016,13 @@ class _PostgresStore(Store):
             # the fail-open save path), and SQLite's REAL is float8 while
             # Postgres reads REAL as float4, which quietly shaved cost
             # precision. Both migrations are no-ops when already applied.
-            await conn.execute("ALTER TABLE llm_calls ALTER COLUMN action_id TYPE TEXT")
+            if await conn.fetchval(
+                "SELECT data_type FROM information_schema.columns "
+                "WHERE table_name = 'llm_calls' AND column_name = 'action_id'"
+            ) != "text":
+                await conn.execute("ALTER TABLE llm_calls ALTER COLUMN action_id TYPE TEXT")
+            for statement in _REPLAY_SCHEMA:
+                await conn.execute(statement)
             await conn.execute("ALTER TABLE llm_calls ALTER COLUMN latency_ms TYPE DOUBLE PRECISION")
             for col, col_type in _MIGRATION_COLUMNS:
                 pg_type = ("JSONB" if col in ("tool_results",)
@@ -2221,7 +2364,7 @@ class _PostgresStore(Store):
     async def list_sessions(self, limit: int = 50) -> list[dict[str, Any]]:
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
-                """
+                f"""
                 SELECT
                     session_id::text,
                     COUNT(*)                    AS call_count,
@@ -2238,9 +2381,7 @@ class _PostgresStore(Store):
                     MAX(team)                   AS team,
                     MAX(app_id)                 AS app_id,
                     MAX(run_id)                 AS run_id,
-                    SUM(CASE WHEN status_code IS NOT NULL AND status_code != 200
-                             AND (error_detail IS NULL OR (error_detail NOT LIKE 'blocked:%' AND error_detail NOT LIKE 'transient:%' AND error_detail NOT LIKE 'probe:%'))
-                             THEN 1 ELSE 0 END) AS error_count,
+                    {_ERROR_COUNT_SQL} AS error_count,
                     SUM(CASE WHEN error_detail LIKE 'blocked:%'
                              THEN 1 ELSE 0 END) AS blocked_count
                 FROM llm_calls
@@ -2343,7 +2484,7 @@ class _PostgresStore(Store):
                        cache_read_tokens, cache_write_tokens, cost_usd, status_code
                 FROM llm_calls WHERE {scope} = $1
                 """,
-                value if scope != "action_id" else __import__("uuid").UUID(value),
+                value,
             )
         return [_pg_plain(r) for r in rows]
 
@@ -2352,13 +2493,11 @@ class _PostgresStore(Store):
         since = _dt.datetime.fromtimestamp(since_ts, tz=_dt.timezone.utc)
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
-                """
+                f"""
                 SELECT session_id::text, MAX(app_id) AS app_id,
                        MAX(run_id) AS run_id, COUNT(*) AS call_count,
                        SUM(COALESCE(cost_usd, 0)) AS cost_usd,
-                       SUM(CASE WHEN status_code IS NOT NULL AND status_code != 200
-                                AND (error_detail IS NULL OR (error_detail NOT LIKE 'blocked:%' AND error_detail NOT LIKE 'transient:%' AND error_detail NOT LIKE 'probe:%'))
-                                THEN 1 ELSE 0 END) AS error_count,
+                       {_ERROR_COUNT_SQL} AS error_count,
                        SUM(CASE WHEN error_detail LIKE 'blocked:%'
                                 THEN 1 ELSE 0 END) AS blocked_count
                 FROM llm_calls
@@ -2395,6 +2534,24 @@ class _PostgresStore(Store):
                 "SELECT * FROM llm_calls WHERE run_id = $1 ORDER BY timestamp ASC",
                 run_id)
         return [_pg_row(r) for r in rows]
+
+    async def start_replay(self, job, calls):
+        await self._pool.executemany(
+            _REPLAY_INSERT + "($1,$2,$3,$4,$5,$6,$7,$8,$9)", _replay_rows(job, calls))
+
+    async def record_replay(self, job_id, position, step):
+        await self._pool.execute(
+            "UPDATE replay_steps SET status = $1, replay_action_id = $2 "
+            "WHERE job_id = $3 AND position_in_job = $4",
+            step["status"], step.get("replay_action_id"), job_id, position)
+
+    async def list_replays(self, **filters):
+        sql, params = _replay_list(filters, pg=True)
+        return [dict(r) for r in await self._pool.fetch(sql, *params)]
+
+    async def replay_steps(self, job_id):
+        return [dict(r) for r in await self._pool.fetch(
+            _REPLAY_DETAIL + "$1 ORDER BY position_in_job", job_id)]
 
     async def set_label(self, scope, ref_id, name=None, pinned=None, project=None,
                         budget_usd=None, icon=None, color=None):
@@ -2589,7 +2746,7 @@ class _PostgresStore(Store):
                     SUM(COALESCE(tokens_out, 0))         AS tokens_out,
                     SUM(COALESCE(cache_read_tokens, 0))  AS cache_read_tokens,
                     SUM(COALESCE(cache_write_tokens, 0)) AS cache_write_tokens,
-                    SUM(CASE WHEN status_code != 200 AND (error_detail IS NULL OR (error_detail NOT LIKE 'blocked:%' AND error_detail NOT LIKE 'transient:%' AND error_detail NOT LIKE 'probe:%')) THEN 1 ELSE 0 END) AS error_calls,
+                    {_ERROR_COUNT_SQL} AS error_calls,
                 SUM(CASE WHEN error_detail LIKE 'blocked:%' THEN 1 ELSE 0 END) AS blocked_calls
                 FROM llm_calls WHERE timestamp >= $1{scope}
                 GROUP BY day ORDER BY day
@@ -2607,7 +2764,7 @@ class _PostgresStore(Store):
                     SUM(COALESCE(tokens_out, 0))         AS tokens_out,
                     SUM(COALESCE(cache_read_tokens, 0))  AS cache_read_tokens,
                     SUM(COALESCE(cache_write_tokens, 0)) AS cache_write_tokens,
-                    SUM(CASE WHEN status_code != 200 AND (error_detail IS NULL OR (error_detail NOT LIKE 'blocked:%' AND error_detail NOT LIKE 'transient:%' AND error_detail NOT LIKE 'probe:%')) THEN 1 ELSE 0 END) AS error_calls,
+                    {_ERROR_COUNT_SQL} AS error_calls,
                 SUM(CASE WHEN error_detail LIKE 'blocked:%' THEN 1 ELSE 0 END) AS blocked_calls,
                     percentile_cont(0.50) WITHIN GROUP (ORDER BY latency_ms) FILTER (WHERE status_code = 200) AS p50_latency_ms,
                     percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms) FILTER (WHERE status_code = 200) AS p95_latency_ms,
@@ -2624,7 +2781,7 @@ class _PostgresStore(Store):
                     COUNT(*)                               AS call_count,
                     SUM(COALESCE(cost_usd, 0))             AS cost_usd,
                     COUNT(DISTINCT session_id)             AS session_count,
-                    SUM(CASE WHEN status_code != 200 AND (error_detail IS NULL OR (error_detail NOT LIKE 'blocked:%' AND error_detail NOT LIKE 'transient:%' AND error_detail NOT LIKE 'probe:%')) THEN 1 ELSE 0 END) AS error_calls,
+                    {_ERROR_COUNT_SQL} AS error_calls,
                 SUM(CASE WHEN error_detail LIKE 'blocked:%' THEN 1 ELSE 0 END) AS blocked_calls,
                     percentile_cont(0.50) WITHIN GROUP (ORDER BY latency_ms) FILTER (WHERE status_code = 200) AS p50_latency_ms,
                     percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms) FILTER (WHERE status_code = 200) AS p95_latency_ms,
@@ -2640,9 +2797,7 @@ class _PostgresStore(Store):
                 SELECT team, COUNT(*) AS call_count,
                        SUM(COALESCE(cost_usd, 0)) AS cost_usd,
                        COUNT(DISTINCT session_id) AS session_count,
-                       SUM(CASE WHEN status_code IS NOT NULL AND status_code != 200
-                                AND (error_detail IS NULL OR (error_detail NOT LIKE 'blocked:%' AND error_detail NOT LIKE 'transient:%' AND error_detail NOT LIKE 'probe:%'))
-                                THEN 1 ELSE 0 END) AS error_count,
+                       {_ERROR_COUNT_SQL} AS error_count,
                        SUM(CASE WHEN error_detail LIKE 'blocked:%'
                                 THEN 1 ELSE 0 END) AS blocked_count
                 FROM llm_calls WHERE timestamp >= $1{scope} AND team IS NOT NULL
@@ -2659,14 +2814,18 @@ class _PostgresStore(Store):
                         r[key] = round(float(r[key]), 1) if key.endswith("_ms") else float(r[key])
         return {"daily": daily, "models": models, "agents": agents, "teams": teams}
 
-    async def delete_session(self, session_id: str) -> int:
+    async def session_filing_keys(self) -> list[dict[str, Any]]:
         async with self._pool.acquire() as conn:
-            result = await conn.execute(
-                "DELETE FROM llm_calls WHERE session_id = $1", session_id
-            )
-            await conn.execute("DELETE FROM agent_events WHERE session_id = $1", session_id)
-            await conn.execute("DELETE FROM tool_executions WHERE session_id = $1", session_id)
-        return int(result.split()[-1])  # "DELETE N"
+            return [_pg_plain(r) for r in await conn.fetch(_SESSION_FILING_KEYS)]
+
+    async def _delete_records(self, target: str | list[str], *, user: bool) -> dict[str, int]:
+        statements = _record_deletes(user=user, pg=True)
+        counts = {}
+        async with self._pool.acquire() as conn, conn.transaction(isolation="repeatable_read"):
+            for key, sql in statements.items():
+                result = await conn.execute(sql, target)
+                counts[key] = int(result.split()[-1])  # "DELETE N"
+        return counts
 
     async def save_agent_events(self, events: list[dict[str, Any]]) -> None:
         if not events:
@@ -2747,13 +2906,6 @@ class _PostgresStore(Store):
             await conn.execute("DELETE FROM agent_events WHERE timestamp < to_timestamp($1)", cutoff_ts)
             # tool_executions keeps unix seconds (DOUBLE PRECISION), not TIMESTAMPTZ.
             await conn.execute("DELETE FROM tool_executions WHERE timestamp < $1", cutoff_ts)
-        return int(result.split()[-1])  # "DELETE N"
-
-    async def delete_user(self, user_id: str) -> int:
-        async with self._pool.acquire() as conn:
-            result = await conn.execute(
-                "DELETE FROM llm_calls WHERE user_id = $1", user_id
-            )
         return int(result.split()[-1])  # "DELETE N"
 
     async def upsert_person(self, issuer, subject, *, email, name, role, groups, projects, now):

@@ -8,11 +8,15 @@ enforcement (block + warn), and API-key auth.
 Each test builds a fresh proxy + mock upstream so cases stay isolated.
 """
 
+import gzip
+import zlib
+
 import httpx2 as httpx
+import pytest
 
 from agenticledger.proxy.ratelimit import RateLimitConfig
 
-from .conftest import openai_response
+from .conftest import openai_response, openai_sse, sse, stream_response
 
 # Common request body for a non-streaming chat completion.
 _CHAT_BODY = {"model": "gpt-4o", "messages": [{"role": "user", "content": "ping"}]}
@@ -346,29 +350,56 @@ def test_streaming_upstream_error_is_captured(proxy):
     assert "Overloaded" in session[0]["error_detail"]
 
 
-def test_streaming_mid_stream_error_event_recorded(proxy):
+@pytest.mark.parametrize("warning", [False, True])
+def test_streaming_mid_stream_error_event_recorded(proxy, warning):
     """A 200 stream that carries a provider error event is captured with the
     error surfaced in error_detail instead of posing as a clean call."""
-    from .conftest import sse, stream_response
-
     chunks = [
         {"type": "message_start", "message": {"usage": {"input_tokens": 3}}},
         {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}},
     ]
-    client = proxy(handler=lambda r: stream_response(sse(*chunks)))
+    client = proxy(handler=lambda r: stream_response(sse(*chunks)),
+                   budget_session=0 if warning else None, budget_action="warn")
 
-    resp = client.post(
-        "/v1/messages",
-        json={"model": "claude-sonnet-4", "stream": True,
-              "messages": [{"role": "user", "content": "hi"}]},
-        headers={"x-agenticledger-session-id": "s-mid-err"},
-    )
+    with client.websocket_connect("/ws") as ws:
+        resp = client.post(
+            "/v1/messages",
+            json={"model": "claude-sonnet-4", "stream": True,
+                  "messages": [{"role": "user", "content": "hi"}]},
+            headers={"x-agenticledger-session-id": "s-mid-err",
+                     "x-agenticledger-run-id": "r-mid-err", "x-agenticledger-iteration": "1"},
+        )
+        event = ws.receive_json()
     assert resp.status_code == 200
+    assert event["error"] is True and event["status_code"] == 200
+    assert event["budget_warning"] is warning
 
     session = client.get("/session/s-mid-err").json()
     assert len(session) == 1
     assert session[0]["status_code"] == 200
     assert "stream_error: Overloaded" in session[0]["error_detail"]
+    assert client.get("/api/sessions").json()[0]["error_count"] == 1
+    assert client.get("/api/runs/r-mid-err/iterations").json()[0]["error_calls"] == 1
+    assert client.get("/api/runs/r-mid-err/calls").json()[0]["stream_error"] is True
+    assert client.get("/api/traces/s-mid-err/steps").json()["steps"][0]["status"] == "error"
+    assert client.get("/api/reports").json()["totals"]["error_calls"] == 1
+    assert client.get("/export/s-mid-err").json()["session"]["error_count"] == 1
+
+
+def test_failed_response_with_null_usage_is_recorded(proxy):
+    wire = sse({"type": "response.failed", "response": {
+        "status": "failed", "output": [], "usage": None,
+        "error": {"message": "provider failed"},
+    }})
+    client = proxy(handler=lambda r: stream_response(wire))
+    resp = client.post("/v1/responses", json={"model": "gpt-4o", "input": "hi", "stream": True},
+                       headers={"x-agenticledger-session-id": "s-failed"})
+    assert resp.status_code == 200 and resp.content == wire
+    assert client.app.state.capture_dropped == 0
+    record = client.get("/session/s-failed").json()[0]
+    assert record["error_detail"] == "stream_error: provider failed"
+    assert record["stop_reason"] == "failed"
+    assert record["tokens_in"] is record["tokens_out"] is record["cost_usd"] is None
 
 
 def test_streaming_capture_includes_cache_tokens(proxy):
@@ -1166,6 +1197,25 @@ def test_proxy_owns_encoding_negotiation(proxy):
                 headers={"accept-encoding": "gzip, deflate, br, zstd"})
     sent = client.upstream.requests[-1]
     assert sent.headers["accept-encoding"] == "gzip, deflate"
+
+
+@pytest.mark.parametrize("encoding,compress", [("gzip", gzip.compress), ("deflate", zlib.compress)])
+@pytest.mark.parametrize("streaming", [False, True])
+def test_decoded_body_does_not_keep_compressed_length(proxy, encoding, compress, streaming):
+    raw = (openai_sse("Hello" * 20) if streaming
+           else httpx.Response(200, json=openai_response("Hello" * 100)).content)
+    compressed = compress(raw)
+    assert len(compressed) != len(raw)
+    headers = {"Content-Encoding": encoding, "Content-Length": str(len(compressed)),
+               "Content-Type": "text/event-stream" if streaming else "application/json"}
+    client = proxy(handler=lambda r: httpx.Response(200, content=compressed, headers=headers))
+    response = client.post("/v1/chat/completions", json={**_CHAT_BODY, "stream": streaming})
+    assert response.content == raw
+    assert "content-encoding" not in response.headers
+    if streaming:
+        assert "content-length" not in response.headers
+    else:
+        assert int(response.headers["content-length"]) == len(raw)
 
 
 def test_sessions_list_orders_by_last_activity(proxy):

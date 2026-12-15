@@ -22,6 +22,7 @@ from typing import Optional
 
 import httpx2 as httpx
 
+from . import config
 from .config import apply_config, find_config
 
 # Captured BEFORE any apply_config() runs: whether the USER's own shell
@@ -100,10 +101,17 @@ def _child_env() -> dict:
     """
     apply_config()  # the config file's db value, if any, is in os.environ now
     env = dict(os.environ)
+    # The child also reads TOML. Tell it which inherited values came from
+    # that file so a dashboard restart can change or remove them.
+    file_keys = config.applied_from_file.copy()
     if INSTANCE:
         # The proxy wears its name: /health reports it and the dashboard
         # shows it, so a scratch ledger can never impersonate the real one.
         env["AGENTICLEDGER_INSTANCE"] = INSTANCE
+        file_keys.difference_update({"AGENTICLEDGER_INSTANCE", "AGENTICLEDGER_DSN"})
+    elif not env.get("AGENTICLEDGER_DSN") or "AGENTICLEDGER_DSN" in file_keys:
+        env[config._SERVICE_DB] = f"sqlite:///{PID_FILE.parent / 'agenticledger.db'}"
+    env[config._FILE_KEYS] = " ".join(sorted(file_keys))
     if INSTANCE and not _EXPLICIT_DSN:
         # The config file describes THE everyday ledger; a named instance
         # inheriting its db would share one SQLite file between two writers.

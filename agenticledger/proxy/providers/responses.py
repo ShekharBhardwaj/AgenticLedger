@@ -63,7 +63,7 @@ class ResponsesProvider:
 
     def normalize_response(self, body: dict, latency_ms: float, model_id: str) -> CanonicalResponse:
         """Normalize OpenAI Responses API response format."""
-        output = body.get("output", [])
+        output = body.get("output") or []
         text: Optional[str] = None
         tool_calls: list[dict] = []
 
@@ -80,7 +80,8 @@ class ResponsesProvider:
                     "arguments": item.get("arguments"),
                 })
 
-        usage = body.get("usage", {})
+        # response.failed can explicitly return null before usage is known.
+        usage = body.get("usage") or {}
         tokens_in = usage.get("input_tokens")
         tokens_out = usage.get("output_tokens")
         cache_read = (usage.get("input_tokens_details") or {}).get("cached_tokens")

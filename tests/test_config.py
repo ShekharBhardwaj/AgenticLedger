@@ -6,6 +6,7 @@ import sys
 
 import pytest
 
+from agenticledger import config
 from agenticledger.config import (
     TEMPLATE,
     apply_config,
@@ -20,6 +21,9 @@ def _clean_env(monkeypatch, tmp_path):
     """Empty temp cwd, no AGENTICLEDGER_* before OR after — apply_config
     writes os.environ directly, so restore everything ourselves rather than
     relying on monkeypatch (which only tracks its own changes)."""
+    monkeypatch.setattr(config, "applied_from_file", set())
+    monkeypatch.setattr(config, "loaded_path", None)
+    monkeypatch.setattr(config, "load_attempted", False)
     saved = {k: v for k, v in os.environ.items() if k.startswith("AGENTICLEDGER_")}
     for name in saved:
         monkeypatch.delenv(name)
@@ -71,6 +75,59 @@ def test_environment_always_wins_over_the_file(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTICLEDGER_PORT", "9000")
     apply_config()
     assert os.environ["AGENTICLEDGER_PORT"] == "9000"
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_restart_refreshes_file_values_but_preserves_shell_overrides(tmp_path, monkeypatch, background):
+    from agenticledger import service
+    from agenticledger.proxy import app
+
+    def boot(env):
+        monkeypatch.setattr(os, "environ", dict(env))
+        config.applied_from_file.clear()
+        apply_config()
+
+    settings = tmp_path / "agenticledger.toml"
+    settings.write_text("[budgets]\ndaily = 25\nsession = 10\nuser = 15\n")
+    monkeypatch.setattr(os, "environ", dict(os.environ))
+    monkeypatch.setenv("AGENTICLEDGER_BUDGET_USER", "12")
+    monkeypatch.setattr(service, "PID_FILE", tmp_path / "proxy.pid")
+    monkeypatch.setattr(os, "execve", lambda exe, argv, env: boot(env))
+    boot(service._child_env() if background else os.environ)
+    assert config.applied_from_file == {"AGENTICLEDGER_BUDGET_DAILY", "AGENTICLEDGER_BUDGET_SESSION"}
+    settings.write_text('[proxy]\ndb = "sqlite:///custom.db"\n[budgets]\ndaily = 5\nuser = 2\n')
+    app._reexec()
+    assert os.environ["AGENTICLEDGER_BUDGET_DAILY"] == "5"
+    assert "AGENTICLEDGER_BUDGET_SESSION" not in os.environ
+    assert os.environ["AGENTICLEDGER_BUDGET_USER"] == "12"
+    assert os.environ["AGENTICLEDGER_DSN"] == "sqlite:///custom.db"
+    assert config.applied_from_file == {"AGENTICLEDGER_BUDGET_DAILY", "AGENTICLEDGER_DSN"}
+    settings.unlink()
+    app._reexec()
+    assert "AGENTICLEDGER_BUDGET_DAILY" not in os.environ
+    assert os.environ["AGENTICLEDGER_BUDGET_USER"] == "12"
+    if background:
+        assert os.environ["AGENTICLEDGER_DSN"] == f"sqlite:///{tmp_path / 'agenticledger.db'}"
+    else:
+        assert "AGENTICLEDGER_DSN" not in os.environ
+
+
+def test_restart_keeps_named_instance_database(tmp_path, monkeypatch):
+    from agenticledger import service
+
+    settings = tmp_path / "agenticledger.toml"
+    settings.write_text('[proxy]\ndb = "sqlite:///everyday.db"\n')
+    monkeypatch.setattr(os, "environ", dict(os.environ))
+    monkeypatch.setattr(service, "INSTANCE", "demo")
+    monkeypatch.setattr(service, "_EXPLICIT_DSN", None)
+    monkeypatch.setattr(service, "PID_FILE", tmp_path / "demo" / "proxy.pid")
+    monkeypatch.setattr(os, "environ", service._child_env())
+    config.applied_from_file.clear()
+    apply_config()
+    settings.write_text('[proxy]\ndb = "sqlite:///updated.db"\n')
+    assert config.restart_environment()["AGENTICLEDGER_DSN"] == (
+        f"sqlite:///{tmp_path / 'demo' / 'agenticledger.db'}"
+    )
 
 
 def test_unknown_and_non_ledger_keys_are_ignored(tmp_path):

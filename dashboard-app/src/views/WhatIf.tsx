@@ -1,12 +1,13 @@
 import { useState } from "react";
-import { fmtUsd, get } from "../api";
+import { fmtUsd, get, plural } from "../api";
 
 interface WhatIfResult {
   target_model: string;
   calls: number;
-  actual_cost_usd: number;
+  unpriced_calls: number;
+  actual_cost_usd: number | null;
   estimated_cost_usd: number;
-  delta_usd: number;
+  delta_usd: number | null;
   note: string;
 }
 
@@ -28,7 +29,7 @@ export default function WhatIf({ params }: { params: string }) {
       .finally(() => setBusy(false));
   };
 
-  const cheaper = result != null && result.delta_usd < 0;
+  const cheaper = result?.delta_usd != null && result.delta_usd < 0;
   return (
     <div className="whatif">
       <span className="muted">what if this ran on</span>
@@ -45,11 +46,17 @@ export default function WhatIf({ params }: { params: string }) {
       {result && (
         <span className="whatif-result" title={result.note}>
           <strong>{fmtUsd(result.estimated_cost_usd)}</strong>
-          <span className="muted"> instead of {fmtUsd(result.actual_cost_usd)} · </span>
-          <span style={{ color: cheaper ? "var(--green)" : "var(--red)" }}>
-            {cheaper ? "−" : "+"}{fmtUsd(Math.abs(result.delta_usd))}
-          </span>
-          <span className="muted"> · {result.calls} calls · estimate</span>
+          {result.delta_usd == null ? (
+            <span className="muted"> · No comparison available for {plural(result.unpriced_calls, "unpriced call")}</span>
+          ) : (
+            <>
+              <span className="muted"> instead of {fmtUsd(result.actual_cost_usd)} · </span>
+              <span style={{ color: cheaper ? "var(--green)" : "var(--red)" }}>
+                {cheaper ? "−" : "+"}{fmtUsd(Math.abs(result.delta_usd))}
+              </span>
+            </>
+          )}
+          <span className="muted"> · {plural(result.calls, "call")} · estimate</span>
         </span>
       )}
     </div>

@@ -34,6 +34,11 @@ logger = logging.getLogger("agenticledger.config")
 # come from?" instead of making the user guess.
 applied_from_file: set[str] = set()
 
+# Internal handoff from the background launcher to the proxy. Only variable
+# names travel here. A named instance pins its own DB independently of TOML.
+_FILE_KEYS = "_AGENTICLEDGER_FILE_KEYS"
+_SERVICE_DB = "_AGENTICLEDGER_DEFAULT_DSN"
+
 # What apply_config did in THIS process: whether it ran, and which file it
 # read. The settings page reports these instead of searching the disk again
 # at request time, so it names the file the proxy loaded at startup even if
@@ -261,15 +266,11 @@ def find_config(explicit: Optional[str] = None) -> Optional[Path]:
     return None
 
 
-def apply_config(explicit: Optional[str] = None) -> Optional[Path]:
-    """Load the config file (if any) into the environment via setdefault —
-    an env var that is already set always wins. Returns the path used."""
-    global load_attempted, loaded_path
-    path = find_config(explicit)
-    load_attempted = True
-    loaded_path = path
+def _file_values(path: Optional[Path]) -> dict[str, str]:
+    """Resolve file settings without mutating the running process."""
     if path is None:
-        return None
+        return {}
+    values: dict[str, str] = {}
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
     except Exception as exc:
@@ -290,10 +291,37 @@ def apply_config(explicit: Optional[str] = None) -> Optional[Path]:
                 continue
             if key.endswith("_file") or key.endswith("_FILE"):
                 value = str(Path(str(value)).expanduser())
-            if env_name not in os.environ:
-                os.environ[env_name] = _plain(value)
-                applied_from_file.add(env_name)
+            values.setdefault(env_name, _plain(value))
+    return values
+
+
+def apply_config(explicit: Optional[str] = None) -> Optional[Path]:
+    """Load the config file, preserving explicit environment overrides."""
+    global load_attempted, loaded_path
+    applied_from_file.update(os.environ.pop(_FILE_KEYS, "").split())
+    path = find_config(explicit)
+    load_attempted = True
+    loaded_path = path
+    for name, value in _file_values(path).items():
+        if name not in os.environ:
+            os.environ[name] = value
+            applied_from_file.add(name)
     return path
+
+
+def restart_environment() -> dict[str, str]:
+    """Rebuild file settings before exec, including those read during imports."""
+    env = {key: value for key, value in os.environ.items() if key not in applied_from_file}
+    # An ordinary background instance has a fallback DB, not a shell override.
+    if _SERVICE_DB in env:
+        env.pop("AGENTICLEDGER_DSN", None)
+    values = _file_values(find_config())
+    env[_FILE_KEYS] = " ".join(sorted(values.keys() - env.keys()))
+    for key, value in values.items():
+        env.setdefault(key, value)
+    if _SERVICE_DB in env:
+        env.setdefault("AGENTICLEDGER_DSN", env[_SERVICE_DB])
+    return env
 
 
 def _plain(value: Any) -> str:

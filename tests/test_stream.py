@@ -17,12 +17,23 @@ behavior described in the module docstring and the task spec:
 
 import json
 
+from agenticledger.proxy.normalize import normalize_response
 from agenticledger.proxy.pricing import compute_cost
 from agenticledger.proxy.stream import detect_stream_error, reconstruct_from_sse
 
-from .conftest import anthropic_sse, openai_sse, sse
+from .conftest import anthropic_sse, openai_response, openai_sse, sse
 
 # ── OpenAI SSE: content / usage / finish_reason / cost ───────────────────────
+
+def test_azure_stream_prices_the_model_even_if_the_usage_chunk_omits_it():
+    body = openai_response(model="gpt-4o-2024-08-06", prompt_tokens=1000, completion_tokens=100)
+    wire = sse({"model": body["model"], "choices": [{"delta": {"content": "hi"}}]},
+               {"choices": [], "usage": body["usage"]})
+    for model in ("prod-chat", "gpt-4o-mini"):
+        buffered = normalize_response(body, 10, model)
+        streamed = reconstruct_from_sse(wire, 10, model, path="openai/deployments/prod-chat/chat/completions")
+        assert buffered.cost_usd is not None and streamed.cost_usd == buffered.cost_usd
+
 
 def test_openai_content_deltas_concatenated():
     """Per-character OpenAI content deltas are joined into the final content."""

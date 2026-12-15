@@ -297,7 +297,9 @@ function CallCard({ call, num, onOpenSession, focused, onFocus }: {
   const blocked = call.error_detail?.startsWith("blocked:") ?? false;
   const transient = call.error_detail?.startsWith("transient:") ?? false;
   const probe = call.error_detail?.startsWith("probe:") ?? false;
-  const failed = !blocked && !transient && !probe && (call.status_code ?? 200) !== 200;
+  const streamFailed = call.error_detail?.startsWith("stream_error:") ||
+    (call.error_detail?.startsWith("budget_warning:") && call.error_detail.includes("; stream_error:"));
+  const failed = streamFailed || (!blocked && !transient && !probe && (call.status_code ?? 200) !== 200);
   const tools = toolNames(call);
   const openOriginal = (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -313,6 +315,7 @@ function CallCard({ call, num, onOpenSession, focused, onFocus }: {
   const status = blocked ? { cls: "blocked", text: "Blocked" }
     : transient ? { cls: "blocked", text: `Transient ${call.status_code}` }
     : probe ? { cls: "fw", text: "Probe" }
+    : streamFailed ? { cls: "error", text: "Stream failed" }
     : call.error_detail?.startsWith("partial:") ? { cls: "fw", text: "Partial" }
     : failed ? { cls: "error", text: `Failed ${call.status_code}` }
     : flagNames.length > 0 ? { cls: "flagged", text: "Flagged" }

@@ -136,6 +136,7 @@ def emit_span(
     handoff_from: Optional[str] = None,
     handoff_to: Optional[str] = None,
     status_code: int = 200,
+    stream_error: bool = False,
     **_: object,  # absorb extra meta fields (app_id, etc.) without error
 ) -> None:
     """Emit one OTel span for an intercepted LLM call.  Never raises."""
@@ -222,7 +223,9 @@ def emit_span(
         # Store this span's context so children can reference it.
         _span_contexts[action_id] = span.get_span_context()
 
-        if status_code != 200:
+        if stream_error:
+            span.set_status(StatusCode.ERROR, "Provider stream failed")
+        elif status_code != 200:
             span.set_status(StatusCode.ERROR, f"HTTP {status_code}")
 
         span.end(end_time=end_ns)

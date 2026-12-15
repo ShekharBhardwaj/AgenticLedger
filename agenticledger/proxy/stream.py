@@ -17,6 +17,21 @@ from typing import Optional
 from .normalize import CanonicalResponse
 
 
+def is_stream_error(detail: Optional[str]) -> bool:
+    """HTTP 200 can precede a terminal error. Budget warnings come first
+    in combined capture details. Keep in sync with the store's error count."""
+    return bool(detail and (detail.startswith("stream_error:") or
+                            (detail.startswith("budget_warning:") and "; stream_error:" in detail)))
+
+
+def call_failed(status_code: Optional[int], detail: Optional[str]) -> bool:
+    """A provider failure, excluding local refusals, probes and transient responses."""
+    return is_stream_error(detail) or (
+        status_code not in (None, 200)
+        and not (detail or "").startswith(("blocked:", "transient:", "probe:"))
+    )
+
+
 def reconstruct_from_sse(body: bytes, latency_ms: float, model_id: str = "",
                          path: Optional[str] = None) -> CanonicalResponse:
     """Reconstruct a CanonicalResponse from a raw response stream. With a

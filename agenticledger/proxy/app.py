@@ -52,7 +52,7 @@ import secrets
 import sys
 import time
 import uuid
-from contextlib import asynccontextmanager, suppress
+from contextlib import ExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import AsyncIterator, Optional
@@ -126,12 +126,16 @@ from .redact import (
     normalize_capture_level,
 )
 from .replay import (
+    STOPPED_REPLAY,
     NotTranslatable,
     build_cross_request,
     build_replay_request,
+    finish_replay,
+    legacy_replay,
+    rebuild_replay,
     replay_auth_headers,
+    replay_step,
     replayable_reason,
-    score_replay,
 )
 from .reports import build_report, digest_text, estimate_whatif
 from .reservations import (
@@ -142,7 +146,7 @@ from .reservations import (
 )
 from .steps import build_steps
 from .store import Store
-from .stream import detect_stream_error, reconstruct_from_sse
+from .stream import call_failed, detect_stream_error, is_stream_error, reconstruct_from_sse
 
 logger = logging.getLogger(__name__)
 
@@ -180,6 +184,13 @@ _AL_HEADERS = {
     "x-agenticledger-ingest-key",
     "x-agenticledger-api-key",
 }
+
+
+@dataclass
+class _RunMeter:
+    """One generation of cached spend, discarded on ceiling edits or repricing."""
+
+    total: Optional[float] = None
 
 
 @dataclass
@@ -287,9 +298,10 @@ def _operator_name(principal: Optional[Principal]) -> str:
 
 
 def _reexec() -> None:
-    """Replace this process with a fresh proxy: same pid, same environment,
-    config file read again. What `agenticledger start` and `serve` run."""
-    os.execv(sys.executable, [sys.executable, "-m", "agenticledger.proxy"])
+    """Keep shell overrides and refresh settings loaded from TOML."""
+    from ..config import restart_environment
+
+    os.execve(sys.executable, [sys.executable, "-m", "agenticledger.proxy"], restart_environment())
 
 
 def _toml_loads(text: str) -> dict:
@@ -447,13 +459,15 @@ def create_app(
             (await app.state.store.get_labels("stopped")).keys())
         # 0.11 spend meter: per-run cost ceilings ride the label rows, so
         # they survive restarts like the walls do. Spend counters seed
-        # lazily from the store (once per ceiling'd run per process) and
+        # lazily from the store (once per ceiling change) and
         # tick in memory on every capture — the hot path pays no query.
         app.state.run_ceilings = {
             rid: lab["budget_usd"]
             for rid, lab in (await app.state.store.get_labels("run")).items()
             if lab.get("budget_usd")}
         app.state.run_spend = {}
+        app.state.replay_jobs = {}
+        app.state.stop_generation = 0
         # 0.15 stop all calls: the fleet-wide emergency stop rides a marker
         # row like the per-run kill switch, so a restart cannot lift it.
         _stop_marker = (await app.state.store.get_labels("fleet")).get("stop")
@@ -578,16 +592,22 @@ def create_app(
     app.state.audit_dropped = 0
 
     async def _run_spent(app_obj, run_id: str) -> float:
-        """The run's spend so far, for ceiling checks: seeded from the
-        store once per process, ticked in memory on every capture."""
-        spend = app_obj.state.run_spend.get(run_id)
-        if spend is None:
-            spend = 0.0
-            with suppress(Exception):
-                run = await app_obj.state.store.get_run(run_id)
-                spend = float((run or {}).get("total_cost_usd") or 0)
-            app_obj.state.run_spend[run_id] = spend
-        return spend
+        state = app_obj.state
+        while run_id in state.run_ceilings:
+            meter = state.run_spend.setdefault(run_id, _RunMeter())
+            if meter.total is None:
+                try:
+                    total = await state.store.get_run_recent_cost(run_id, 0.0)
+                except Exception:
+                    # Keep the proxy available, but retry on the next request.
+                    logger.warning("Could not load run spend", exc_info=True)
+                    return 0.0
+                if state.run_spend.get(run_id) is not meter:
+                    continue  # a save or a ceiling edit invalidated this snapshot
+                if meter.total is None:
+                    meter.total = total
+            return meter.total
+        return 0.0
 
     async def _persist(job: _CaptureJob) -> None:
         """Do the post-call work for a captured request. The store write is the
@@ -613,6 +633,9 @@ def create_app(
         # (dropped at metadata level, redacted at full). Stored copy only.
         apply_tool_execution_policy(tool_executions, _capture_level, _redactor)
         store = app.state.store
+        _tick_run = loop_fields.get("run_id") or job.meta.get("run_id")
+        meter = app.state.run_spend.get(_tick_run)
+        seeded = meter is not None and meter.total is not None
         await store.save(
             job.action_id, job.req, job.resp,
             status_code=job.status_code, error_detail=job.error_detail,
@@ -625,12 +648,16 @@ def create_app(
         app.state.capture_persisted += 1
         # Spend meter tick: keep the ceiling check query-free on the hot
         # path, and say something BEFORE the wall (80%), not only at it.
-        _tick_run = loop_fields.get("run_id") or job.meta.get("run_id")
         if _tick_run and _tick_run in app.state.run_ceilings:
-            spent = await _run_spent(app, _tick_run) + float(job.resp.cost_usd or 0)
-            app.state.run_spend[_tick_run] = spent
-            ceiling = app.state.run_ceilings[_tick_run]
-            if (spent >= 0.8 * ceiling and _tick_run not in app.state.ceiling_alerted
+            if seeded and app.state.run_spend.get(_tick_run) is meter:
+                meter.total += float(job.resp.cost_usd or 0)
+                spent = meter.total
+            else:
+                # A seed racing the save may already include this call.
+                app.state.run_spend.pop(_tick_run, None)
+                spent = await _run_spent(app, _tick_run)
+            ceiling = app.state.run_ceilings.get(_tick_run)
+            if (ceiling and spent >= 0.8 * ceiling and _tick_run not in app.state.ceiling_alerted
                     and _notifier.enabled):
                 app.state.ceiling_alerted.add(_tick_run)
                 with suppress(Exception):
@@ -647,7 +674,8 @@ def create_app(
         # which a concurrent check under-counts this call.
         release_reservation(job.reservation)
         with suppress(Exception):
-            emit_span(job.action_id, job.req, job.resp, status_code=job.status_code, **job.meta)
+            emit_span(job.action_id, job.req, job.resp, status_code=job.status_code,
+                      stream_error=is_stream_error(job.error_detail), **job.meta)
         with suppress(Exception):
             # Live Loop (#96): the event carries enough substance to stage
             # the call in the run detail the moment it happens — cost,
@@ -668,8 +696,7 @@ def create_app(
                 "tokens_out": job.resp.tokens_out,
                 "latency_ms": round(job.resp.latency_ms or 0, 1),
                 "blocked": _detail.startswith("blocked:"),
-                "error": job.status_code != 200 and not _detail.startswith(
-                    ("blocked:", "transient:", "probe:")),
+                "error": call_failed(job.status_code, _detail),
                 "flags": (json.loads(loop_fields["loop_flags"])
                           if loop_fields.get("loop_flags") else []),
             })
@@ -677,7 +704,7 @@ def create_app(
             await check_and_fire(
                 _alert_config, store, job.resp, job.action_id,
                 job.meta.get("session_id"), job.meta.get("agent_name"), job.status_code,
-                notifier=_notifier,
+                notifier=_notifier, error_detail=job.error_detail,
             )
         if loop_fields.get("loop_flags") and _notifier.enabled:
             with suppress(Exception):
@@ -1486,6 +1513,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             # A 429 can be the provider's rate limit or the ledger's own
             # refusal; the record says which, so the dashboard can too.
             "wall": str(c.get("error_detail") or "").startswith("blocked:"),
+            "stream_error": is_stream_error(c.get("error_detail")),
         }
 
     def _annotate_labels(rows: list, labels: dict, key: str,
@@ -1842,6 +1870,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             who = _operator_name(principal)
             await request.app.state.store.set_label("fleet", "stop", name=who)
             request.app.state.calls_stopped = {"by": who, "since": time.time()}
+            # Lifting the stop allows new work, never the tail of an old batch.
+            request.app.state.stop_generation += 1
             with suppress(Exception):
                 await broadcaster.broadcast({"type": "calls_stopped", "calls_stopped": True})
         return await api_stop_state(request)
@@ -2008,15 +2038,14 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             color=payload.get("color"),
         )
         if scope == "run" and budget is not None:
-            # The wall reads these in memory; keep them in the same
-            # render as the click (honesty rule 6, server edition).
+            state = request.app.state
+            state.run_spend.pop(ref_id, None)
+            state.ceiling_alerted.discard(ref_id)
             if budget:
-                request.app.state.run_ceilings[ref_id] = float(budget)
-                request.app.state.ceiling_alerted.discard(ref_id)
+                state.run_ceilings[ref_id] = float(budget)
                 await _run_spent(request.app, ref_id)
             else:
-                request.app.state.run_ceilings.pop(ref_id, None)
-                request.app.state.ceiling_alerted.discard(ref_id)
+                state.run_ceilings.pop(ref_id, None)
         return JSONResponse(row)
 
     @app.get("/api/projects")
@@ -2054,24 +2083,6 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         return JSONResponse({"project": name, "app_id": app_id or None},
                             status_code=201)
 
-    async def _project_sessions(store, name: str) -> list[str]:
-        """Every session under a project, by the SAME three-source rule the
-        views file with: hand label, then app binding, then run
-        inheritance. Purge missing the third source deleted the project
-        row and left the loop and its sessions standing (user finding)."""
-        labels = await store.get_labels("session")
-        rules = await store.get_project_rules()
-        run_projects = await _run_project_map(store)
-        out = []
-        for srow in await store.list_sessions(limit=10_000):
-            sid = srow["session_id"]
-            resolved = ((labels.get(sid) or {}).get("project")
-                        or rules.get(srow.get("app_id") or "")
-                        or run_projects.get(srow.get("run_id") or ""))
-            if resolved == name:
-                out.append(sid)
-        return out
-
     @app.put("/api/projects/{name}")
     async def api_rename_project(name: str, request: Request) -> JSONResponse:
         """Rename a project everywhere — filed sessions and runs, the
@@ -2100,23 +2111,26 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         all. The response says exactly what happened."""
         principal = await _require(request, ROLE_EDITOR)
         store = request.app.state.store
-        if name not in await store.list_projects():
+        scope = await _scope_for(request, principal, with_labels=purge)
+        if not scope.allows_project(name) or name not in await store.list_projects():
             raise HTTPException(status_code=404, detail="project not found")
-        deleted_sessions = 0
-        deleted_calls = 0
         # Record before the effect (strict mode refuses what it cannot
         # record); the counts land in the reply.
         await _audit(principal, request, "delete_project", name,
                      f"requested purge={purge}")
+        session_ids = []
+        counts = {"calls_deleted": 0, "events_deleted": 0, "tools_deleted": 0}
         if purge:
-            for sid in await _project_sessions(store, name):
-                deleted_calls += await store.delete_session(sid)
-                deleted_sessions += 1
+            # Resolve membership before removing any filing rules. A project
+            # can include older sessions and traces backed entirely by events.
+            session_ids = [row["session_id"] for row in await store.session_filing_keys()
+                           if scope.project_of(row) == name]
+            if session_ids:
+                counts = await store.delete_sessions(session_ids)
         unfiled = await store.unfile_project(name)
         return JSONResponse({"project": name, "purged": purge,
-                             "sessions_deleted": deleted_sessions,
-                             "calls_deleted": deleted_calls,
-                             "labels_unfiled": unfiled})
+                             "sessions_deleted": len(session_ids),
+                             "labels_unfiled": unfiled, **counts})
 
     # ── Settings you can change from the dashboard ───────────────────────
     # The page writes the same config file `agenticledger config set` does,
@@ -2244,6 +2258,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         principal = await _require(request, ROLE_ADMIN)
         from .pricing import compute_cost
         count = await request.app.state.store.reprice_unpriced(compute_cost)
+        if count:
+            request.app.state.run_spend.clear()
         await _audit(principal, request, "reprice", None,
                      f"{count} call{'s' if count != 1 else ''} priced")
         return JSONResponse({"repriced": count})
@@ -2600,7 +2616,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         return provider
 
     async def _replay_once(app_ref, original: dict, model: str, provider: str,
-                           replay_session_id: str) -> dict:
+                           replay_session_id: str, stop_generation: int) -> dict:
         """Re-execute one captured call and store the result. Raises
         _ReplayError with an HTTP-shaped payload on any describable failure —
         the single-call endpoint maps it to a response, the batch job files
@@ -2626,6 +2642,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                          f"AGENTICLEDGER_REPLAY_{provider.upper()}_KEY (and _URL for a "
                          "local server like LM Studio, where any key works)."})
 
+        if app_ref.state.calls_stopped or stop_generation != app_ref.state.stop_generation:
+            raise _ReplayError(409, {"error": STOPPED_REPLAY})
         start = time.time()
         try:
             upstream = await client.post(
@@ -2706,6 +2724,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         principal = await _require(request, ROLE_EDITOR)
         if not replay_api_key and not (replay_targets or {}):
             return JSONResponse({"error": _REPLAY_UNCONFIGURED}, status_code=409)
+        stop_generation = request.app.state.stop_generation
         if request.app.state.calls_stopped:
             # A replay spends real tokens: it is a call like any other.
             await _audit(principal, request, "replay_refused", None,
@@ -2732,7 +2751,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             original, model, str(payload.get("provider") or ""))
         try:
             replay = await _replay_once(request.app, original, model, provider,
-                                        f"replay-{action_id[:8]}")
+                                        f"replay-{action_id[:8]}", stop_generation)
         except _ReplayError as exc:
             return JSONResponse(exc.payload, status_code=exc.status)
         await _audit(principal, request, "replay", action_id, f"model={model}")
@@ -2758,6 +2777,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         principal = await _require(request, ROLE_EDITOR)
         if not replay_api_key and not (replay_targets or {}):
             return JSONResponse({"error": _REPLAY_UNCONFIGURED}, status_code=409)
+        stop_generation = request.app.state.stop_generation
         if request.app.state.calls_stopped:
             # A replay spends real tokens: it is a call like any other.
             await _audit(principal, request, "replay_refused", None,
@@ -2794,12 +2814,12 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         job = {
             "job_id": job_id, "scope": "run" if run_id else "session", "ref_id": ref,
             "model": model, "provider": provider,
-            "replay_session_id": f"replay-{'run' if run_id else 'sess'}-{ref[:8]}",
+            "replay_session_id": f"replay-{'run' if run_id else 'sess'}-{job_id}",
+            "started_at": time.time(),
             "total": len(steps), "done": 0, "status": "running",
             "steps": [], "error": None,
         }
-        if not hasattr(request.app.state, "replay_jobs"):
-            request.app.state.replay_jobs = {}
+        await store.start_replay(job, steps)
         request.app.state.replay_jobs[job_id] = job
         await _audit(principal, request, "replay_batch", ref,
                      f"model={model} steps={len(steps)}")
@@ -2807,54 +2827,30 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         app_ref = request.app
 
         async def _run_job() -> None:
-            for original in steps:
-                step: dict = {
-                    "original_action_id": original["action_id"],
-                    "original_model": original.get("model_id"),
-                    "original_content": (original.get("content") or "")[:400] or None,
-                    "original_cost_usd": original.get("cost_usd"),
-                    "original_latency_ms": original.get("latency_ms"),
-                }
+            for position, original in enumerate(steps):
                 reason = replayable_reason(original)
-                if reason:
-                    step.update(status="skipped", reason=reason)
+                if app_ref.state.calls_stopped or stop_generation != app_ref.state.stop_generation:
+                    step = replay_step(original, status="cancelled", reason=STOPPED_REPLAY)
+                elif reason:
+                    step = replay_step(original, status="skipped", reason=reason)
                 else:
                     try:
                         replay = await _replay_once(
-                            app_ref, original, model, provider,
-                            job["replay_session_id"])
-                        score = score_replay(original, replay.get("content"),
-                                             replay.get("tool_calls"))
-                        step.update(
-                            status="ok",
-                            replay_action_id=replay["action_id"],
-                            replay_content=(replay.get("content") or "")[:400] or None,
-                            replay_cost_usd=replay.get("cost_usd"),
-                            replay_latency_ms=replay.get("latency_ms"),
-                            score=score,
-                        )
+                            app_ref, original, model, provider, job["replay_session_id"],
+                            stop_generation)
+                        step = replay_step(original, replay)
                     except _ReplayError as exc:
-                        step.update(status="failed",
-                                    reason=exc.payload.get("error"))
-                    except Exception as exc:   # never let one step kill the job
-                        step.update(status="failed", reason=str(exc))
+                        step = replay_step(original, status="failed", reason=exc.payload.get("error"))
+                    except Exception as exc:
+                        step = replay_step(original, status="failed", reason=str(exc))
+                try:
+                    await store.record_replay(job_id, position, step)
+                except Exception:
+                    logger.exception("Could not persist replay outcome for %s", job_id)
+                    job["error"] = "Some replay outcomes could not be saved."
                 job["steps"].append(step)
                 job["done"] += 1
-            scored = [st for st in job["steps"] if st.get("score")]
-            matched = sum(1 for st in scored if st["score"]["match"])
-            job["report"] = {
-                "replayed": len(scored),
-                "matched": matched,
-                "fumbles": [st["original_action_id"] for st in scored
-                            if not st["score"]["match"]],
-                "skipped": sum(1 for st in job["steps"] if st["status"] == "skipped"),
-                "failed": sum(1 for st in job["steps"] if st["status"] == "failed"),
-                "original_cost_usd": round(sum(
-                    float(st.get("original_cost_usd") or 0) for st in job["steps"]), 6),
-                "replay_cost_usd": round(sum(
-                    float(st.get("replay_cost_usd") or 0) for st in job["steps"]), 6),
-            }
-            job["status"] = "done"
+            finish_replay(job)
 
         task = asyncio.create_task(_run_job())
         task.add_done_callback(lambda t: t.exception())  # surfaced via job status
@@ -2863,100 +2859,45 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                              "replay_session_id": job["replay_session_id"]},
                             status_code=202)
 
-    async def _rebuild_card(store, replay_session_id: str) -> Optional[dict]:
-        """Reconstruct a report card from the ledger itself — replay calls,
-        their parent links, and the pure grader are all durable, so a card
-        survives proxy restarts even though jobs live in memory. When a
-        session holds several batches, the newest replay per original wins."""
-        replays = await store.get_session(replay_session_id)
-        replays = [c for c in replays if c.get("parent_action_id")]
-        if not replays:
-            return None
-        latest: dict[str, dict] = {}
-        for c in replays:                      # timestamp-ordered: last wins
-            latest[c["parent_action_id"]] = c
-        steps, scope, ref = [], "session", None
-        model = replays[-1].get("model_id")
-        for orig_id, rep in latest.items():
-            orig = await store.get(orig_id)
-            if orig is None:
-                continue
-            if replay_session_id.startswith("replay-run-"):
-                scope, ref = "run", orig.get("run_id") or ref
-            else:
-                scope, ref = "session", orig.get("session_id") or ref
-            score = score_replay(orig, rep.get("content"), rep.get("tool_calls"))
-            steps.append({
-                "original_action_id": orig_id,
-                "original_model": orig.get("model_id"),
-                "original_content": (orig.get("content") or "")[:400] or None,
-                "original_cost_usd": orig.get("cost_usd"),
-                "original_latency_ms": orig.get("latency_ms"),
-                "status": "ok",
-                "replay_action_id": rep["action_id"],
-                "replay_content": (rep.get("content") or "")[:400] or None,
-                "replay_cost_usd": rep.get("cost_usd"),
-                "replay_latency_ms": rep.get("latency_ms"),
-                "score": score,
-                "_ts": rep.get("timestamp"),
-            })
-        steps.sort(key=lambda st: st.pop("_ts") or "")
-        scored = [st for st in steps if st.get("score")]
-        return {
-            "job_id": f"db:{replay_session_id}", "scope": scope, "ref_id": ref,
-            "model": model, "provider": replays[-1].get("provider"),
-            "replay_session_id": replay_session_id,
-            "total": len(steps), "done": len(steps), "status": "done",
-            "steps": steps, "error": None, "rebuilt": True,
-            "report": {
-                "replayed": len(scored),
-                "matched": sum(1 for st in scored if st["score"]["match"]),
-                "fumbles": [st["original_action_id"] for st in scored
-                            if not st["score"]["match"]],
-                "skipped": 0, "failed": 0,
-                "original_cost_usd": round(sum(
-                    float(st.get("original_cost_usd") or 0) for st in steps), 6),
-                "replay_cost_usd": round(sum(
-                    float(st.get("replay_cost_usd") or 0) for st in steps), 6),
-            },
-        }
+    async def _visible_replay(store, visible, job):
+        if visible.unscoped:
+            return True
+        head = (await store.get_run(job["ref_id"]) if job["scope"] == "run"
+                else await _session_row(store, job["ref_id"]))
+        return head is not None and visible.allows_row(head)
+
+    def _cached_replay(state, row):
+        job = state.replay_jobs.get(row["job_id"])
+        # Cascading erasure can remove steps while the process is running.
+        if job and job["total"] == row["total"]:
+            return job
+        return None
 
     @app.get("/api/replay/jobs")
     async def api_replay_jobs(request: Request, scope: str = "",
                               ref_id: str = "",
                               replay_session_id: str = "") -> JSONResponse:
-        """Batch jobs, filterable — lets the panel reopen a finished report
-        card, and lets a replay session point back at its comparison."""
+        """Find every retained batch, including older retries on other models."""
         principal = await _require(request, ROLE_VIEWER)
-        _visible = await _scope_for(request, principal)
-        jobs = list(getattr(request.app.state, "replay_jobs", {}).values())
-        if scope:
-            jobs = [j for j in jobs if j["scope"] == scope]
-        if ref_id:
-            jobs = [j for j in jobs if j["ref_id"] == ref_id]
-        if replay_session_id:
-            jobs = [j for j in jobs if j["replay_session_id"] == replay_session_id]
-        # Nothing in memory (e.g. after a restart): rebuild from the ledger.
-        if not jobs:
-            candidates = []
-            if replay_session_id:
-                candidates = [replay_session_id]
-            elif scope and ref_id:
-                candidates = [f"replay-{'run' if scope == 'run' else 'sess'}-{ref_id[:8]}"]
-            for cand in candidates:
-                card = await _rebuild_card(request.app.state.store, cand)
-                if card:
-                    jobs = [card]
-                    break
-        if not _visible.unscoped:
-            # A scoped person sees the jobs of what they may see.
-            kept = []
-            for j in jobs:
-                head = (await request.app.state.store.get_run(j["ref_id"]) if j["scope"] == "run"
-                        else await _session_row(request.app.state.store, j["ref_id"]))
-                if head is not None and _visible.allows_row(head):
-                    kept.append(j)
-            jobs = kept
+        visible = await _scope_for(request, principal)
+        state = request.app.state
+        rows = await state.store.list_replays(
+            scope=scope, ref_id=ref_id, replay_session_id=replay_session_id)
+        jobs = []
+        for row in rows:
+            if await _visible_replay(state.store, visible, row):
+                jobs.append(_cached_replay(state, row) or
+                            dict(row, rebuilt=True, done=row["total"], status="done"))
+        if not rows:
+            candidate = replay_session_id
+            if not candidate and scope in ("run", "session") and ref_id:
+                candidate = f"replay-{'run' if scope == 'run' else 'sess'}-{ref_id[:8]}"
+            if candidate:
+                card = await legacy_replay(state.store, candidate)
+                if (card and (not ref_id or card["ref_id"] == ref_id)
+                        and (not scope or card["scope"] == scope)
+                        and await _visible_replay(state.store, visible, card)):
+                    jobs.append(card)
         return JSONResponse({"jobs": [
             {**{k: j[k] for k in ("job_id", "scope", "ref_id", "model", "provider",
                                   "status", "done", "total", "replay_session_id")},
@@ -2965,13 +2906,20 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
 
     @app.get("/api/replay/jobs/{job_id}")
     async def api_replay_job(job_id: str, request: Request) -> JSONResponse:
-        await _require(request, ROLE_VIEWER)
-        job = getattr(request.app.state, "replay_jobs", {}).get(job_id)
-        if job is None and job_id.startswith("db:"):
-            job = await _rebuild_card(request.app.state.store, job_id[3:])
-        if job is None:
-            raise HTTPException(status_code=404, detail="job not found")
-        return JSONResponse(job)
+        principal = await _require(request, ROLE_VIEWER)
+        visible = await _scope_for(request, principal)
+        state = request.app.state
+        if job_id.startswith("db:"):
+            job = await legacy_replay(state.store, job_id[3:])
+            if job and await _visible_replay(state.store, visible, job):
+                return JSONResponse(job)
+        else:
+            rows = await state.store.list_replays(job_id=job_id)
+            if rows and await _visible_replay(state.store, visible, rows[0]):
+                job = _cached_replay(state, rows[0]) or await rebuild_replay(state.store, rows[0])
+                if job:
+                    return JSONResponse(job)
+        raise HTTPException(status_code=404, detail="job not found")
 
     @app.get("/api/whatif")
     async def api_whatif(request: Request, model: str,
@@ -3243,23 +3191,25 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         _visible = await _scope_for(request, principal)
         if not _visible.unscoped:
             _head = await _session_row(request.app.state.store, session_id)
-            if _head is None or not _visible.allows_row(_head):
+            if not _visible.allows_row(_head or {"session_id": session_id}):
                 raise HTTPException(status_code=404, detail="session_id not found")
         # Record before the effect: under AGENTICLEDGER_AUDIT_STRICT an
         # unrecordable deletion must not happen. The count is in the reply.
         await _audit(principal, request, "delete_session", session_id, "requested")
-        deleted = await request.app.state.store.delete_session(session_id)
-        if deleted == 0:
+        counts = await request.app.state.store.delete_sessions([session_id])
+        if not any(counts.values()):
             raise HTTPException(status_code=404, detail="session_id not found")
-        return JSONResponse({"deleted": deleted})
+        return JSONResponse({"deleted": counts["calls_deleted"], **counts})
 
     @app.delete("/api/users/{user_id}")
     async def erase_user(user_id: str, request: Request) -> JSONResponse:
-        """Right-to-erasure: delete all captured calls for a user_id."""
+        """Erase a user's calls and the tool executions tied to those calls."""
         principal = await _require(request, ROLE_ADMIN)
+        if principal.projects is not None:
+            raise HTTPException(status_code=403, detail="User erasure requires an unscoped admin")
         await _audit(principal, request, "erase_user", user_id, "requested")
-        deleted = await request.app.state.store.delete_user(user_id)
-        return JSONResponse({"deleted": deleted})
+        counts = await request.app.state.store.delete_user_records(user_id)
+        return JSONResponse({"deleted": counts["calls_deleted"], **counts})
 
     @app.get("/api/audit")
     async def get_audit(request: Request, limit: int = 100, action: str = "",
@@ -3769,6 +3719,12 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
 
     @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
     async def proxy(request: Request, path: str) -> Response:
+        # Until the stream or capture worker takes ownership, every early
+        # return, cancellation or exception must give back the admission hold.
+        with ExitStack() as admission:
+            return await _forward(request, path, admission)
+
+    async def _forward(request: Request, path: str, admission: ExitStack) -> Response:
         # Proxy-ingest auth: the shared env key or a team card (an
         # ingest-role token) opens the door. A team card additionally
         # attributes every call to its team and can carry its own daily
@@ -3992,6 +3948,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                     "counted against a budget, and AGENTICLEDGER_BUDGET_UNPRICED is "
                     "refuse. Add a rate with AGENTICLEDGER_PRICING, or set allow.")
             reservation = Reservation(_reservations, _estimate or 0.0)
+            admission.callback(reservation.release)
         _stopped_run = meta.get("run_id")
         if (_stopped_run is None and is_llm_path and not is_count_tokens
                 and (request.app.state.stopped_runs
@@ -4007,16 +3964,16 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             elif _stopped_run in request.app.state.run_ceilings:
                 # The bill, before the bill: the run's own ceiling refuses
                 # the call while it would still cost nothing.
-                _ceiling = request.app.state.run_ceilings[_stopped_run]
                 _spent = await _run_spent(request.app, _stopped_run)
+                _ceiling = request.app.state.run_ceilings.get(_stopped_run)
                 # Recorded spend plus what other in-flight calls hold; the
                 # compare and the take are one synchronous step (#124).
                 _run_key = ("run", _stopped_run)
-                if _spent + _reservations.held(_run_key) >= _ceiling:
+                if _ceiling and _spent + _reservations.held(_run_key) >= _ceiling:
                     reason = (f"run '{_stopped_run}' reached its cost ceiling "
                               f"(${_spent:.2f} of ${_ceiling:.2f}); raise or "
                               "clear the ceiling from the dashboard")
-                elif reservation is not None:
+                elif _ceiling and reservation is not None:
                     _reservations.take(reservation, _run_key)
         if reason:
             # Filed under the stopped run even when the id was inferred, so
@@ -4151,10 +4108,12 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         forward_headers["accept-encoding"] = "gzip, deflate"
 
         if is_streaming:
-            return await _streaming_proxy(
+            response = await _streaming_proxy(
                 request, path, body_bytes, body_json, forward_headers, action_id,
                 meta, _capture, _budget_warning, reservation,
             )
+            admission.pop_all()
+            return response
 
         start = time.monotonic()
         client = _upstream_client(request.app, path)
@@ -4170,10 +4129,12 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                 params=query,
             )
         except httpx.TransportError as exc:
-            return await _upstream_unreachable(
+            response = await _upstream_unreachable(
                 request, path, body_json, action_id, meta, _capture,
                 _budget_warning, exc, (time.monotonic() - start) * 1000,
                 is_llm_call, reservation)
+            admission.pop_all()
+            return response
         latency_ms = (time.monotonic() - start) * 1000
 
         if is_llm_call:
@@ -4202,6 +4163,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                     status_code, error_detail, meta, _budget_warning,
                     reservation=reservation,
                 ))
+                admission.pop_all()
             except Exception:
                 _record_capture_drop(request.app, action_id)
                 release_reservation(reservation)
@@ -4372,6 +4334,9 @@ async def _streaming_proxy(
                     )
                 except Exception:
                     _record_capture_drop(request.app, action_id)
+                    release_reservation(reservation)
+            elif canonical_req is None:
+                release_reservation(reservation)
             await stream_ctx.__aexit__(None, None, None)
 
     return StreamingResponse(
@@ -4704,11 +4669,14 @@ def _response_headers(
     action_id: str | None,
     meta: dict,
 ) -> dict:
-    # httpx auto-decompresses responses, so strip content-encoding to prevent
-    # the client from trying to decompress already-decompressed content.
+    # httpx decodes the body. Starlette recomputes its length for buffered
+    # responses and leaves it unset for streams.
+    strip = {"content-encoding", "transfer-encoding"}
+    if "content-encoding" in upstream_headers:
+        strip.add("content-length")
     headers = {
         k: v for k, v in upstream_headers.items()
-        if k.lower() not in ("content-encoding", "transfer-encoding")
+        if k.lower() not in strip
     }
     if action_id:
         headers["x-agenticledger-action-id"] = action_id

@@ -70,7 +70,7 @@ interface Frame { beats: Beat[]; convs: Conv[] }
 function kindOf(c: RunCall): Kind {
   const status = c.status_code ?? 200;
   if (status === 402 || status === 429) return "refused";
-  if (status >= 400) return "error";
+  if (c.stream_error || status >= 400) return "error";
   if (c.tools.length) return "tool";
   if (c.has_text) return "answer";
   return "silent";
@@ -160,6 +160,7 @@ function didText(b: Beat): string {
   if (b.kind === "refused") {
     return status === 402 || c.wall ? "refused at the wall, no reply" : "stopped with 429, no reply";
   }
+  if (c.stream_error) return "the provider stream failed";
   if (b.kind === "error") return `error ${status}, no reply`;
   let s: string;
   if (b.kind === "tool") {

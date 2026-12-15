@@ -40,6 +40,7 @@ import httpx2 as httpx
 
 from .normalize import CanonicalResponse
 from .notify import Notifier, NotifyConfig
+from .stream import call_failed
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +67,7 @@ async def check_and_fire(
     agent_name: Optional[str],
     status_code: int,
     notifier: Optional[Notifier] = None,
+    error_detail: Optional[str] = None,
 ) -> None:
     """Check all thresholds after a call is saved and hand every breach to
     the notifier. Without one (direct callers, tests) a bare notifier posts
@@ -97,11 +99,11 @@ async def check_and_fire(
         })
 
     # ── Session error rate ────────────────────────────────────────────────────
-    if config.error_rate and session_id and status_code != 200:
+    if config.error_rate and session_id and call_failed(status_code, error_detail):
         try:
             calls = await store.get_session(session_id)
             if calls:
-                errors = sum(1 for c in calls if (c.get("status_code") or 200) != 200)
+                errors = sum(call_failed(c.get("status_code"), c.get("error_detail")) for c in calls)
                 rate = errors / len(calls)
                 if rate >= config.error_rate:
                     alerts.append({

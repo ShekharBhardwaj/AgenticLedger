@@ -169,3 +169,73 @@ def test_report_cards_survive_a_restart_via_rebuild(proxy):
     assert card["report"]["replayed"] == 2
     assert all(st["score"] for st in card["steps"])
     assert card["ref_id"] == "batch-sess" and card["scope"] == "session"
+
+
+def test_stop_cancels_remaining_steps_even_after_immediate_resume(proxy):
+    import asyncio
+    import threading
+
+    client = proxy(handler=lambda r: httpx.Response(200, json=anthropic_response()),
+                   replay_targets={"openai": {"url": UPSTREAM_URL, "key": "test"}})
+    _seed_run(client, n=4)
+    started, release = threading.Event(), threading.Event()
+    sent = []
+
+    async def slow_step(request):
+        sent.append(request)
+        started.set()
+        await asyncio.to_thread(release.wait, 5)
+        return httpx.Response(200, json=openai_response())
+
+    client.app.state.replay_clients["openai"] = httpx.AsyncClient(
+        transport=httpx.MockTransport(slow_step), base_url=UPSTREAM_URL)
+    batch = client.post("/api/replay/batch", json={"run_id": "batch-run", "model": "gpt-4o"})
+    try:
+        assert started.wait(5)
+        assert client.post("/api/stop").json()["calls_stopped"]
+        assert not client.delete("/api/stop").json()["calls_stopped"]
+    finally:
+        release.set()
+    job_id = batch.json()["job_id"]
+    live = _wait_job(client, job_id)
+    assert len(sent) == 1
+    client.app.state.replay_jobs.clear()
+    for job in (live, _wait_job(client, job_id)):
+        assert job["report"]["replayed"] == 1
+        assert job["report"]["cancelled"] == 3
+        assert [s["status"] for s in job["steps"]] == ["ok"] + ["cancelled"] * 3
+        assert "Stop all calls" in job["steps"][1]["reason"]
+
+
+def test_shared_prefix_and_retries_keep_distinct_durable_report_cards(proxy):
+    client = proxy(handler=lambda r: httpx.Response(200, json=openai_response()),
+                   replay_targets={"openai": {"url": UPSTREAM_URL, "key": "test"}})
+    _wire_target(client, "openai")
+    for ref in ("nightly-alpha", "nightly-beta"):
+        assert client.post("/v1/chat/completions",
+                           json={"model": "gpt-4o", "messages": [{"role": "user", "content": ref}]},
+                           headers={"x-agenticledger-session-id": ref,
+                                    "x-agenticledger-run-id": ref}).is_success
+
+    ids = []
+    sessions = set()
+    for ref, model in (("nightly-alpha", "gpt-4o"), ("nightly-beta", "gpt-4o"),
+                       ("nightly-alpha", "gpt-4o-mini")):
+        if len(ids) == 2:
+            client.upstream.set(lambda r: httpx.Response(503, text="Unavailable"))
+        batch = client.post("/api/replay/batch", json={"run_id": ref, "model": model}).json()
+        sessions.add(batch["replay_session_id"])
+        ids.append(batch["job_id"])
+        _wait_job(client, ids[-1])
+        client.app.state.replay_jobs.clear()
+
+    assert len(sessions) == 3
+    jobs = client.get("/api/replay/jobs?scope=run&ref_id=nightly-alpha").json()["jobs"]
+    assert [(j["job_id"], j["model"], j["total"]) for j in jobs] == [
+        (ids[0], "gpt-4o", 1), (ids[2], "gpt-4o-mini", 1)]
+    assert _wait_job(client, ids[0])["report"]["replayed"] == 1
+    assert _wait_job(client, ids[2])["report"]["failed"] == 1
+    assert _wait_job(client, ids[1])["ref_id"] == "nightly-beta"
+    assert client.delete("/api/sessions/nightly-alpha").is_success
+    assert client.get(f"/api/replay/jobs/{ids[0]}").status_code == 404
+    assert client.get("/api/replay/jobs?scope=run&ref_id=nightly-alpha").json()["jobs"] == []

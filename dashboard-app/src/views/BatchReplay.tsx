@@ -148,11 +148,15 @@ export default function BatchReplay({ scope, refId, onOpenSession, numberOf }: {
         </div>
       )}
 
+      {job?.error && <div role="alert">{job.error}</div>}
       {report && (
         <div className="report-card">
           <div className="report-headline"
                title="a 'moment' is one recorded call, re-asked to the stand-in with its original inputs; it matches when the stand-in answered and reached for the same tools the original used">
             {report.matched} / {report.replayed} moments matched
+            {report.cancelled > 0 && (
+              <span className="rc-failed"> · {report.cancelled} cancelled</span>
+            )}
             {report.failed > 0 && <span className="rc-failed"> · {report.failed} failed</span>}
             {report.skipped > 0 && (
               <span className="muted" title="metadata-only captures have no stored messages to replay">
@@ -168,7 +172,7 @@ export default function BatchReplay({ scope, refId, onOpenSession, numberOf }: {
           <div className="muted">
             cost: {fmtUsd(report.replay_cost_usd)} on {job!.model} vs{" "}
             {fmtUsd(report.original_cost_usd)} original
-            {onOpenSession && (
+            {onOpenSession && report.replayed > 0 && (
               <>
                 {" · "}
                 <button className="link-btn" style={{ marginTop: 0 }}

@@ -21,6 +21,8 @@ import json
 import os
 from typing import Any
 
+from .stream import is_stream_error
+
 
 def _integrity_tag(payload: str) -> str:
     """Return a keyed HMAC-SHA256 tag if a key is configured, else a SHA-256 checksum."""
@@ -42,7 +44,8 @@ def build_export(session_id: str, calls: list[dict[str, Any]]) -> dict[str, Any]
     total_latency_ms = sum(c.get("latency_ms") or 0 for c in calls)
     models = sorted({c["model_id"] for c in calls if c.get("model_id")})
     agents = sorted({c["agent_name"] for c in calls if c.get("agent_name")})
-    errors = [c for c in calls if (c.get("status_code") or 200) != 200]
+    errors = [c for c in calls if (c.get("status_code") or 200) != 200
+              or is_stream_error(c.get("error_detail"))]
     warnings = [c for c in calls if (c.get("error_detail") or "").startswith("budget_warning:")]
 
     return {
@@ -98,7 +101,8 @@ def render_html_report(export: dict[str, Any]) -> str:
         return f"{ms / 1000:.1f}s" if ms >= 1000 else f"{ms:.0f}ms"
 
     def render_call(call: dict, n: int) -> str:
-        is_error = (call.get("status_code") or 200) != 200
+        is_error = ((call.get("status_code") or 200) != 200
+                    or is_stream_error(call.get("error_detail")))
         is_warning = not is_error and (call.get("error_detail") or "").startswith("budget_warning:")
         status_style = "color:#ef4444" if is_error else ("color:#f59e0b" if is_warning else "color:#22c55e")
         status_text = f"HTTP {call.get('status_code', 200)}"

@@ -174,7 +174,7 @@ export default function RunStrip({ run, calls, onOpenSession, anatomyOpen, onTog
           const width = Math.max(Math.min((r.end - r.start) / span, 1 - left / 100) * 100, 0.25);
           const call = r.call;
           const flags = call ? flagNames(call) : [];
-          const failed = call ? !call.wall && (call.status_code ?? 200) >= 400 : false;
+          const failed = call && !call.wall && (call.stream_error || (call.status_code ?? 200) >= 400);
           const kindClass = r.kind === "root" ? "kind-root" : r.kind === "iteration" ? "kind-turn" : "kind-call";
           const status = call?.wall ? "blocked" : failed ? "error" : "";
           return (

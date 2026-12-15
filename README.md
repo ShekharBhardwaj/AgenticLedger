@@ -402,14 +402,23 @@ agenticledger run overnight --max-iterations 50 --budget 25 -- \
   claude -p "$(cat PROMPT.md)" --dangerously-skip-permissions
 ```
 
-Each iteration shows up as *iteration N of the run* in `/api/runs`; when the
-agent prints the completion promise in a response, run status flips to
-`complete` and the loop exits with a cost/token summary. The word after
-`run` is the run's name; without one the run is named after the folder and
-the minute (`myproject-0819-1936`). Rerunning the same name continues its
-iteration count instead of restarting at 1. Any existing loop
-script works too - poll `GET /api/runs/{run_id}` yourself, or let the proxy's
-budgets (`AGENTICLEDGER_BUDGET_DAILY=25.00`) hard-stop a runaway loop.
+Both `agenticledger run overnight -- …` and
+`agenticledger run --run-id overnight -- …` launch the command **once**.
+To repeat a named run, set `--max-iterations` explicitly. Scripts that
+previously relied on ten launches with `--run-id` should add
+`--max-iterations 10`. Unnamed runs still default to ten and use the folder
+and minute as their name.
+
+Reusing a name continues its iteration count and recorded spending.
+`--budget` checks the ledger before launch and between iterations. It stops
+if the limit has been reached or spend cannot be verified. A command already
+running can still spend money. Set a run ceiling in the dashboard to enforce
+a limit between individual model calls. When the agent prints the completion
+promise, the loop exits with a cost and token summary.
+
+For projects with shared Claude settings the runner temporarily updates the
+local base URL. One runner at a time can own that setting. If it crashes,
+the next launch recovers the prior value and keeps unrelated changes.
 
 Iterating on the prompt? Rerun and use **⇆ compare** in the Loop Lens to diff
 the two runs - cost, iterations, calls, and flags side by side - so "did the
@@ -516,13 +525,13 @@ Beside the model calls, a session can carry the agent's own record: `agenticledg
 | `GET` | `/metrics` | Prometheus metrics (captures persisted/dropped, queue depth). |
 | `GET` | `/api/audit` | Audit trail of sensitive actions, newest first, hash-chained; filter by `action`, `actor`, `target`, `since`, `until`, page with `before_seq` (admin). |
 | `GET` | `/api/audit/verify` | Walk the audit hash chain and name the first break, if any (admin). |
-| `DELETE` | `/api/users/{user_id}` | Right-to-erasure: delete all of a user's captured calls (admin). |
+| `DELETE` | `/api/users/{user_id}` | Delete a user's captured calls and tool executions linked to those calls. Requires an admin with access to all projects. |
 | `GET` | `/` | Live dashboard |
 | `WS` | `/ws` | WebSocket stream - powers live dashboard updates |
 | `GET` | `/api/sessions` | Sessions with aggregated stats, newest first. Page with `limit` (1 to 500, default 50) and `offset`; filter with `project` (a name, `__starred__`, or `run:<id>`), `run_id`, `model`, `since`, `until` (ISO, on the last call) and `q` (id, label or agent). `X-Total-Count` and `X-Next-Offset` headers say how much more there is. |
 | `GET` | `/api/runs` | Loop runs (explicit or auto-inferred) with iterations, cost, status, and flagged-call counts, newest first. Same paging and headers; filters `project`, `status` (`running`, `flagged`, `complete`, `ended`, `stopped`), `model`, `since`, `until`, `q` (id or label). |
 | `GET` | `/api/runs/{run_id}` | One run's status (`running` / `flagged` / `complete` / `ended` / `stopped`) - poll this from loop scripts |
-| `POST` | `/api/stop` | Stop all calls: the fleet-wide emergency stop. Every LLM call, replays included, is refused at the wall and recorded until lifted; survives a restart (editor). `DELETE` lifts it, `GET` reports who engaged it and since when. |
+| `POST` | `/api/stop` | Stop all calls: the fleet-wide emergency stop. The proxy refuses new model calls until lifted, including replays. An in-flight replay may finish. All remaining steps are cancelled, even if the stop is lifted immediately. The stop survives a restart (editor). `DELETE` lifts it, `GET` reports who engaged it and since when. |
 | `GET` | `/api/sessions/{session_id}/tools` | Derived tool executions - each tool call paired with its result, latency, and error status |
 | `GET` | `/api/sessions/{session_id}/loop-block` | Whether the loop circuit breaker is holding a session, and why. `DELETE` lifts it without a restart and re-arms the guards from now (editor). |
 | `DELETE` | `/api/sessions/{session_id}` | Delete a session and all its calls |
@@ -540,7 +549,7 @@ Beside the model calls, a session can carry the agent's own record: `agenticledg
 | `POST` | `/api/ws/ticket` | A one-minute, single-use ticket for the live `/ws` socket, minted with a key sent in a header (viewer) |
 | `GET` | `/api/whoami` | What is the key I'm holding? Name, role, and team (for team cards) - the dashboard's ⚿ panel uses this |
 | `POST` | `/api/replay/batch` | Replay a whole run or session on another model - returns a job id |
-| `GET` | `/api/replay/jobs/{job_id}` | Batch progress and the report card |
+| `GET` | `/api/replay/jobs/{job_id}` | Batch progress and report card. Each new batch keeps a distinct job ID across restarts, including retries and cancelled steps. |
 | `PUT` | `/api/labels/{scope}/{ref_id}` | Name, pin, or file a session/run under a project; mark it with an `icon` and a `color` from the picker's fixed lists (`""` clears either) |
 | `GET` | `/api/projects` | Project names in use |
 | `GET` | `/api/settings` | What the proxy is running with (admin; secrets masked), each row with the config key that sets it and its choices |

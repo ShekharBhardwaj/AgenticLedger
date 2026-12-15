@@ -273,6 +273,16 @@ class TestDailySpend:
 
 
 class TestHighErrorRate:
+    async def test_error_after_200_counts_but_a_local_block_does_not(self, fired, store):
+        detail = "stream_error: Overloaded"
+        for i, (code, note) in enumerate([(200, None), (429, "blocked: budget"), (200, detail)]):
+            await store.save(f"s{i}", make_request(), make_resp(), session_id="stream",
+                             status_code=code, error_detail=note)
+        await check_and_fire(make_config(error_rate=0.3), store, make_resp(),
+                             "s2", "stream", None, 200, error_detail=detail)
+        assert len(fired) == 1
+        assert fired[0]["value"] == pytest.approx(1 / 3)
+
     async def test_session_error_ratio_meets_threshold_fires(self, fired, store):
         """When the session's error ratio meets error_rate and this call failed, fire."""
         # Session of 4 calls: 2 failures, 2 successes -> ratio 0.5.

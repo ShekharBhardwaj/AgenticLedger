@@ -42,6 +42,28 @@ test("Traces lists traces and opens one with call cards", async ({ page }) => {
   await expect(page.locator(".session-header-title")).toContainText("smoke-loop-s1");
 });
 
+test("a provider error after HTTP 200 appears in the run and trace", async ({ page }) => {
+  await page.route("**/api/runs/smoke-loop/calls", async (route) => {
+    const response = await route.fetch();
+    const calls = await response.json();
+    calls[0].stream_error = true;
+    await route.fulfill({ response, json: calls });
+  });
+  await page.route("**/session/smoke-loop-s1", async (route) => {
+    const response = await route.fetch();
+    const calls = await response.json();
+    calls[0].error_detail = "budget_warning: limit reached; stream_error: Overloaded";
+    await route.fulfill({ response, json: calls });
+  });
+  await page.goto("/app#/runs/smoke-loop");
+  const failed = page.locator(".runstrip .kind-call.error");
+  await expect(failed.locator(".badge.error")).toHaveText("failed");
+  await failed.locator(".timeline-name").click();
+  await expect(page.locator(".call-status.error")).toHaveText("Stream failed");
+  await page.locator(".call-status.error").click();
+  await expect(page.locator(".call-body")).toContainText("stream_error: Overloaded");
+});
+
 test("Compare runs mounts with named A and B columns", async ({ page }) => {
   await page.goto("/app");
   const cmp = page.locator(".sidebar .card .card-cmp");
@@ -395,6 +417,14 @@ test("search, cache, live activity and what-if tools remain usable", async ({ pa
   await page.getByRole("button", { name: /What-if \/ Replay/ }).click();
   await page.getByRole("button", { name: "estimate", exact: true }).click();
   await expect(page.locator(".whatif-result")).toBeVisible();
+  await page.route("**/api/whatif?*", async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(),
+      actual_cost_usd: null, delta_usd: null, unpriced_calls: 1 } });
+  });
+  await page.getByRole("button", { name: "estimate", exact: true }).click();
+  await expect(page.locator(".whatif-result")).toContainText("1 unpriced call");
+  await expect(page.locator(".whatif-result")).not.toContainText("instead of");
 });
 
 test("the audit trail lists actions, filters, and verifies its chain", async ({ page }) => {

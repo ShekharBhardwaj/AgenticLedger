@@ -26,11 +26,14 @@ agent end the loop early by printing the promise in its final response.
 
 import argparse
 import contextlib
+import hashlib
 import json
+import math
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -50,12 +53,17 @@ def _file_under_project(proxy: str, run_id: str, project: str,
 
 
 def _fetch_status(proxy: str, run_id: str, api_key: Optional[str]) -> Optional[dict]:
-    """Best-effort run status from the proxy. None when unreachable/unknown."""
+    """An empty dict means a new run. None means status could not be verified."""
     headers = {"x-agenticledger-api-key": api_key} if api_key else {}
     try:
         resp = httpx.get(f"{proxy}/api/runs/{run_id}", headers=headers, timeout=5.0)
+        if resp.status_code == 404:
+            return {}
         if resp.status_code == 200:
-            return resp.json()
+            status = resp.json()
+            cost = status.get("total_cost_usd")
+            if type(cost) in (int, float) and math.isfinite(cost):
+                return status
     except Exception:
         pass
     return None
@@ -93,6 +101,55 @@ def _default_run_id() -> str:
 
 
 _AL_MARKER = "_agenticledger_run"
+_CLAUDE_URL = "ANTHROPIC_BASE_URL"
+
+
+def _lock_settings(path: Path):
+    """Hold one OS lock per project. A crashed runner releases it automatically."""
+    lock_dir = Path.home() / ".agenticledger" / "locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    name = hashlib.sha256(os.fsencode(path.resolve())).hexdigest()
+    lock = (lock_dir / name).open("a+b")
+    try:
+        if os.name == "nt":  # pragma: no cover - Windows
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        lock.close()
+        raise OSError("another run may be using this project's Claude settings") from exc
+    return lock
+
+
+def _without_overlay(text: Optional[str]) -> Optional[str]:
+    """Recover an interrupted overlay, keeping unrelated edits made during a run."""
+    if text is None:
+        return None
+    data = json.loads(text)
+    if not isinstance(data, dict) or not isinstance(data.get("env", {}), dict):
+        raise ValueError("expected a JSON object with an optional env object")
+    if _AL_MARKER not in data:
+        return text
+    marker = data.pop(_AL_MARKER)
+    env = data.get("env", {})
+    if marker is True:  # Older runners left only a flag and a tagged URL.
+        url = env.get(_CLAUDE_URL, "")
+        marker = {"url": url} if re.search(r"/r/[^/]+/\d+$", str(url)) else {}
+    if not isinstance(marker, dict):
+        raise ValueError("unrecognized Agentic Ledger settings marker")
+    if "url" in marker and env.get(_CLAUDE_URL) == marker["url"]:
+        if "previous" in marker:
+            env[_CLAUDE_URL] = marker["previous"]
+        else:
+            env.pop(_CLAUDE_URL, None)
+    if not env and not marker.get("had_env"):
+        data.pop("env", None)
+    if not data and not marker.get("had_file"):
+        return None
+    return json.dumps(data, indent=2) + "\n"
 
 
 class _ClaudeLocalSettings:
@@ -102,45 +159,72 @@ class _ClaudeLocalSettings:
     settings outrank shared ones in Claude Code's documented precedence, so
     for the duration of a run we maintain .claude/settings.local.json with
     the tagged URL, preserving any real local settings and cleaning up
-    after ourselves. A marker key identifies our file so a crash's
-    leftovers are recognized and replaced on the next run, never treasured.
+    after ourselves. The marker records just what we changed so a later
+    launch can undo it even after an interrupted run.
     """
 
     def __init__(self, cwd: Path) -> None:
         self.path = cwd / ".claude" / "settings.local.json"
         self.active = (cwd / ".claude" / "settings.json").is_file()
         self.original: Optional[str] = None
-        if not self.active:
+        self._written: Optional[str] = None
+        self._lock = None
+
+    def _read(self) -> Optional[str]:
+        if self.path.is_symlink():
+            raise ValueError("refusing to replace a symlink")
+        try:
+            return self.path.read_bytes().decode("utf-8")
+        except FileNotFoundError:
+            return None
+
+    def _write(self, text: Optional[str]) -> None:
+        if text is None:
+            self.path.unlink(missing_ok=True)
             return
-        if self.path.is_file():
-            text = self.path.read_text()
-            try:
-                stale = _AL_MARKER in json.loads(text)
-            except Exception:
-                stale = False
-            self.original = None if stale else text
+        # Replace atomically so interruption cannot leave a truncated settings file.
+        with contextlib.ExitStack() as cleanup:
+            with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as temp:
+                staged = Path(temp.name)
+                cleanup.callback(staged.unlink, missing_ok=True)
+                temp.write(text.encode("utf-8"))
+            if self.path.exists():
+                staged.chmod(self.path.stat().st_mode & 0o777)
+            staged.replace(self.path)
 
     def point_at(self, tagged_url: str) -> None:
         if not self.active:
             return
-        base: dict = {}
-        if self.original is not None:
-            with contextlib.suppress(Exception):
-                base = json.loads(self.original)
-        env = dict(base.get("env") or {})
-        env["ANTHROPIC_BASE_URL"] = tagged_url
-        base["env"] = env
-        base[_AL_MARKER] = True
-        self.path.write_text(json.dumps(base, indent=2) + "\n")
+        if self._lock is None:
+            self._lock = _lock_settings(self.path)
+        current = self._read()
+        if self._written is None or current != self._written:
+            self.original = _without_overlay(current)
+        base = json.loads(self.original) if self.original is not None else {}
+        marker = {"url": tagged_url, "had_file": self.original is not None, "had_env": "env" in base}
+        env = base.setdefault("env", {})
+        if _CLAUDE_URL in env:
+            marker["previous"] = env[_CLAUDE_URL]
+        env[_CLAUDE_URL] = tagged_url
+        base[_AL_MARKER] = marker
+        text = json.dumps(base, indent=2) + "\n"
+        self._write(text)
+        self._written = text
 
     def restore(self) -> None:
-        if not self.active:
+        if self._lock is None:
             return
-        with contextlib.suppress(FileNotFoundError):
-            if self.original is not None:
-                self.path.write_text(self.original)
-            else:
-                self.path.unlink()
+        try:
+            if self._written is not None:
+                current = self._read()
+                original = self.original if current == self._written else _without_overlay(current)
+                if current != original:
+                    self._write(original)
+        except (OSError, ValueError) as exc:
+            print(f"warning: could not restore {self.path}: {exc}", file=sys.stderr)
+        finally:
+            self._lock.close()
+            self._lock = None
 
 
 def _iteration_env(proxy: str, run_id: str, iteration: int) -> dict:
@@ -207,6 +291,24 @@ def run_command(args: argparse.Namespace) -> int:
     status: Optional[dict] = None
     reason = "loop never started"
 
+    if args.budget is not None and (not math.isfinite(args.budget) or args.budget < 0):
+        print("error: --budget must be a finite, non-negative amount", file=sys.stderr)
+        return 2
+
+    # Resuming a run carries forward both its iteration count and its spend.
+    # Unbudgeted commands can still launch while the ledger is offline.
+    base_iteration = 0
+    prior = _fetch_status(proxy, run_id, api_key)
+    if args.budget is not None:
+        if prior is None:
+            print("error: cannot verify run spend. Check the proxy and API key before "
+                  "running with --budget.", file=sys.stderr)
+            return 1
+        cost = prior.get("total_cost_usd", 0)
+        if cost >= args.budget:
+            print(f"agenticledger: budget reached (${cost:.2f} of ${args.budget:.2f}). "
+                  "No command launched.", file=sys.stderr)
+            return 0
     single = args.max_iterations == 1 and args.budget is None
     launch_word = ("single launch" if single
                    else f"max {args.max_iterations} iterations")
@@ -214,12 +316,6 @@ def run_command(args: argparse.Namespace) -> int:
           f"({launch_word}"
           f"{f', budget ${args.budget:.2f}' if args.budget else ''}) via {proxy}",
           file=sys.stderr)
-
-    # A reused run id continues the run, so the numbering continues too:
-    # ask the ledger where the run left off (#85). Offline or brand new,
-    # the answer is silence and we start at 1, exactly as before.
-    base_iteration = 0
-    prior = _fetch_status(proxy, run_id, api_key)
     if prior and isinstance(prior.get("iterations"), int) and prior["iterations"] > 0:
         base_iteration = prior["iterations"]
         print(f"agenticledger: run {run_id} already has {base_iteration} "
@@ -244,7 +340,11 @@ def run_command(args: argparse.Namespace) -> int:
             print(f"agenticledger: iteration {iteration}/{args.max_iterations}",
                   file=sys.stderr)
         tagged = base_iteration + iteration
-        local_settings.point_at(f"{proxy}/r/{run_id}/{tagged}")
+        try:
+            local_settings.point_at(f"{proxy}/r/{run_id}/{tagged}")
+        except (OSError, ValueError) as exc:
+            print(f"error: cannot update {local_settings.path}: {exc}", file=sys.stderr)
+            return 1
         try:
             result = subprocess.run(  # noqa: S603 — running the user's own command is the point
                 args.command, env=_iteration_env(proxy, run_id, tagged),
@@ -262,7 +362,11 @@ def run_command(args: argparse.Namespace) -> int:
             break
 
         status = _fetch_status(proxy, run_id, api_key)
-        if status is None and iteration == 1:
+        if args.budget is not None and not status:
+            reason = "cannot verify run spend after launch, stopping budgeted run"
+            last_exit = last_exit or 1
+            break
+        if not status and iteration == 1:
             print(
                 "agenticledger: warning — no calls recorded for this run yet; "
                 "is the proxy running and the agent using ANTHROPIC_BASE_URL/OPENAI_BASE_URL?",
@@ -423,7 +527,8 @@ def main(argv: Optional[list] = None) -> int:
                        help="Loop the command up to N times "
                             "(default: 1 when a name is given, else 10)")
     run_p.add_argument("--budget", type=float, default=None,
-                       help="Stop when the run's total cost (USD) reaches this")
+                       help="Check recorded run spend (USD) before each launch. "
+                            "Stops if the limit is reached or status is unavailable.")
     run_p.add_argument("--proxy", default=os.environ.get("AGENTICLEDGER_URL", "http://localhost:8000"))
     run_p.add_argument("--name", dest="instance", default=None,
                        help="Record through a NAMED ledger instance instead of "
@@ -663,7 +768,7 @@ def main(argv: Optional[list] = None) -> int:
     if args.max_iterations is None:
         # A named run is wrapper mode: the command runs once per launch and
         # each launch is the next iteration. Unnamed keeps the loop default.
-        args.max_iterations = 1 if run_name else 10
+        args.max_iterations = 1 if args.run_id else 10
     return run_command(args)
 
 

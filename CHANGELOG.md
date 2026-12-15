@@ -16,6 +16,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   partial totals. Run cards and a spending chart compare loaded runs.
 - Open a model call from the trace timeline directly in its expanded card.
 
+### Changed
+- Named runs launch once by default with either a positional name or
+  `--run-id`. Add `--max-iterations 10` to keep the previous flag-based loop.
+- Run budgets check prior spend before launching and stop when the ledger
+  cannot verify spending. Whole-user erasure requires an unscoped admin.
+- Updated Vite, nanoid, certifi and OpenTelemetry dependencies.
+
+### Fixed
+- Recover interrupted Claude settings changes and preserve concurrent edits.
+  Dashboard restarts re-read TOML while keeping shell overrides.
+- Reconcile spending after ceiling edits and repricing. Release reservations
+  on configuration failures and other early exits.
+- Stop active replay batches after the in-flight call. Save each new
+  report under its own job ID, including failed, skipped and cancelled steps.
+- Delete tool executions linked to an erased user's calls. Purge complete
+  projects, including event-only traces and histories over 10,000 sessions.
+- Correct compressed response lengths, Azure streaming prices and failed
+  Responses API captures with missing usage. Count terminal stream failures
+  even when the provider initially returned HTTP 200.
+- Count cached input once in cross-provider cost estimates and withhold
+  comparisons when original prices are missing.
+
 ## [0.16.0] - 2026-10-31
 
 ### Added

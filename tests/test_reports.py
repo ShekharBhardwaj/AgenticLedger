@@ -6,7 +6,7 @@ import pytest
 
 from agenticledger.proxy.normalize import CanonicalRequest, CanonicalResponse
 from agenticledger.proxy.pricing import compute_cost
-from agenticledger.proxy.reports import build_report, digest_text
+from agenticledger.proxy.reports import build_report, digest_text, estimate_whatif
 
 
 def _req(model: str, provider: str) -> CanonicalRequest:
@@ -174,7 +174,6 @@ async def test_latency_percentiles_ignore_blocked_calls(store):
 
 def test_estimate_whatif_math():
     """Repricing math under the anthropic convention, hand-checked."""
-    from agenticledger.proxy.reports import estimate_whatif
     rows = [{"tokens_in": 1000, "tokens_out": 200, "cache_read_tokens": 10_000,
              "cache_write_tokens": 2_000, "cost_usd": 0.02}]
     # claude-haiku-4-5: $1/M in, $5/M out; reads 0.1x, writes 1.25x
@@ -184,6 +183,43 @@ def test_estimate_whatif_math():
     assert out["actual_cost_usd"] == pytest.approx(0.02)
     assert out["calls"] == 1
     assert estimate_whatif(rows, "not-a-model-anyone-prices", "") is None
+
+
+def test_whatif_openai_to_anthropic_prices_cache_reads_once():
+    row = {"provider": "openai", "tokens_in": 100_000, "cache_read_tokens": 90_000,
+           "tokens_out": 100, "cost_usd": 0.02216}
+    result = estimate_whatif([row], "claude-haiku-4-5", "anthropic")
+    assert result["estimated_cost_usd"] == pytest.approx(0.0195)
+    assert result["delta_usd"] == pytest.approx(-0.00266)
+
+
+def test_whatif_anthropic_to_openai_includes_cached_and_freshly_written_tokens():
+    rows = [
+        {"provider": "anthropic", "tokens_in": 10_000, "tokens_out": 100,
+         "cache_read_tokens": 90_000, "cache_write_tokens": 2_000, "cost_usd": 0.04},
+        {"provider": "anthropic", "tokens_in": 0, "tokens_out": 0,
+         "cache_read_tokens": 1_000, "cost_usd": 0.0001},
+    ]
+    result = estimate_whatif(rows, "gpt-4o", "openai")
+    assert result["calls"] == 2
+    expected = compute_cost("gpt-4o", 103_000, 100, cache_read_tokens=91_000, provider="openai")
+    assert result["estimated_cost_usd"] == pytest.approx(expected)
+
+
+def test_whatif_unknown_actual_price_suppresses_delta_but_zero_does_not():
+    row = {"provider": "openai", "tokens_in": 1_000, "tokens_out": 10, "cost_usd": 0}
+    result = estimate_whatif([row], "gpt-4o", "openai")
+    assert result["delta_usd"] == result["estimated_cost_usd"]
+    mixed = estimate_whatif([row, {**row, "cost_usd": None}], "gpt-4o", "openai")
+    assert mixed["estimated_cost_usd"] == pytest.approx(2 * result["estimated_cost_usd"])
+    assert mixed["unpriced_calls"] == 1
+    assert mixed["actual_cost_usd"] is None and mixed["delta_usd"] is None
+
+
+async def test_whatif_token_lookup_accepts_opaque_action_ids(store):
+    await store.save("opaque-id", _req("gpt-4o", "openai"), _resp(123, 4, 0.01))
+    rows = await store.get_token_rows("action_id", "opaque-id")
+    assert [row["tokens_in"] for row in rows] == [123]
 
 
 def test_whatif_endpoint(proxy):

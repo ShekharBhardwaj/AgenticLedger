@@ -34,6 +34,7 @@ def world(proxy):
     alpha-infra) and 'alice' is an unscoped admin."""
     idp = LocalIdP(issuer=ISSUER)
     idp.users["erin"] = ["team-alpha", "staff"]
+    idp.users["sam"] = ["team-alpha", "ledger-admins"]
     client = proxy(handler=lambda r: httpx.Response(200, json=openai_response()),
                    oidc_config=OIDCConfig(issuer=ISSUER, client_id=DEFAULT_CLIENT_ID,
                                           role_map=parse_role_map(ROLE_MAP),
@@ -182,6 +183,7 @@ def test_reports_count_only_the_scope(world):
 def test_mutations_outside_the_scope_are_refused(world):
     client = _erin(world)
     same = {"sec-fetch-site": "same-origin"}
+    assert client.delete("/api/projects/beta?purge=true", headers=same).status_code == 404
     assert client.post("/api/runs/run-beta/stop", headers=same).status_code == 404
     assert client.post("/api/runs/run-none/end", headers=same).status_code == 404
     assert client.delete("/api/sessions/s-beta", headers=same).status_code == 404
@@ -205,6 +207,19 @@ def test_mutations_outside_the_scope_are_refused(world):
     people = {p["email"]: p for p in world_client.get("/api/people").json()}
     assert people["erin@example.test"]["projects"] == ["alpha", "alpha-infra"]
     assert people["alice@example.test"]["projects"] is None
+
+
+def test_scoped_admin_cannot_erase_a_user_across_projects(world):
+    client, idp_client, _ = world
+    assert sign_in(client, idp_client, "sam").status_code == 302
+    assert client.get("/api/whoami").json()["role"] == "admin"
+    same = {"sec-fetch-site": "same-origin"}
+    assert client.delete("/api/users/example", headers=same).status_code == 403
+    assert client.delete("/api/projects/alpha?purge=true", headers=same).json()["sessions_deleted"] == 2
+    client.cookies.clear()
+    sign_in(client, idp_client, "alice")
+    remaining = {r["session_id"] for r in client.get("/api/sessions").json()}
+    assert remaining == {"s-beta", "s-none"}
 
 
 def test_keys_and_the_open_dashboard_stay_unscoped(proxy):

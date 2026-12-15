@@ -35,13 +35,13 @@ class OpenAIProvider:
         return body.get("model", "unknown")
 
     @staticmethod
-    def _effective_model(model_id: str, body: dict) -> str:
+    def _effective_model(model_id: str, response_model: Optional[str]) -> str:
         # Azure requests name a DEPLOYMENT, and the real model id arrives in
         # the response; prefer it whenever the request's id is not priceable.
         # For plain OpenAI the request id prices, so nothing changes.
         if model_id and has_price(model_id):
             return model_id
-        return body.get("model") or model_id
+        return response_model or model_id
 
     def matches_response(self, body: dict) -> bool:
         return True  # fallback: choices, or nothing recognizable
@@ -73,7 +73,7 @@ class OpenAIProvider:
         choice = choices[0]
         msg = choice.get("message", {})
         content = msg.get("content")
-        model_id = self._effective_model(model_id, body)
+        model_id = self._effective_model(model_id, body.get("model"))
 
         raw_tcs = msg.get("tool_calls") or []
         tool_calls: Optional[list[dict]] = [
@@ -116,8 +116,13 @@ class OpenAIProvider:
         tokens_out: Optional[int] = None
         cache_read: Optional[int] = None
         cache_write: Optional[int] = None
+        response_model: Optional[str] = None
 
         for chunk in iter_sse_json(text):
+            # Azure deployments can report the model on a content chunk
+            # and send usage alone in the final event.
+            if not response_model and chunk.get("model"):
+                response_model = chunk["model"]
             choices = chunk.get("choices", [])
             if choices:
                 choice = choices[0]
@@ -148,6 +153,7 @@ class OpenAIProvider:
                 cache_read = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
                 cache_write = usage.get("cache_creation_input_tokens")
 
+        model_id = self._effective_model(model_id, response_model)
         return CanonicalResponse(
             content="".join(text_parts) or None,
             tool_calls=[

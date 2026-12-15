@@ -25,6 +25,8 @@ import datetime as _dt
 import json
 from typing import Any, Optional
 
+from .stream import is_stream_error
+
 TEXT_CAP = 2000
 
 _TOOL_EVENTS = {
@@ -125,7 +127,7 @@ def _call_status(call: dict) -> str:
     if isinstance(detail, str) and detail.startswith("blocked:"):
         return "blocked"
     code = call.get("status_code")
-    if code is not None and code != 200:
+    if (code is not None and code != 200) or is_stream_error(detail):
         return "error"
     return "ok"
 

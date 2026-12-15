@@ -93,3 +93,41 @@ def test_run_detail_carries_ceiling_and_burn(proxy):
     run = client.get("/api/runs/metered").json()
     assert run["budget_usd"] == 25
     assert run["burn_last_hour_usd"] > 0  # the call just happened
+
+
+def test_ceiling_reactivation_counts_uncapped_calls(proxy):
+    client = proxy(handler=lambda r: httpx.Response(
+        200, json=openai_response(prompt_tokens=1000, completion_tokens=100)))
+    for i, budget in enumerate((1, 0)):
+        client.put("/api/labels/run/again", json={"budget_usd": budget})
+        assert _call(client, "again", f"again-{i}").status_code == 200
+    client.put("/api/labels/run/again", json={"budget_usd": 0.005})
+    assert _call(client, "again", "after").status_code == 429
+    assert len(client.upstream.requests) == 2
+
+
+def test_ceiling_refreshes_after_repricing(proxy, monkeypatch):
+    from agenticledger.proxy import pricing
+
+    client = proxy(handler=lambda r: httpx.Response(
+        200, json=openai_response(model="test-model-new")))
+    client.put("/api/labels/run/price", json={"budget_usd": 0.00001})
+    headers = {"x-agenticledger-run-id": "price", "x-agenticledger-session-id": "s"}
+    assert client.post("/v1/chat/completions", headers=headers,
+                       json={**_BODY, "model": "test-model-new"}).is_success
+    monkeypatch.setitem(pricing._PRICES, "test-model-new", (1.0, 2.0))
+    assert client.post("/api/pricing/reprice",
+                       headers={"sec-fetch-site": "same-origin"}).json() == {"repriced": 1}
+    assert _call(client, "price", "s").status_code == 429
+
+
+def test_configuration_refusal_gives_back_the_run_reservation(proxy):
+    client = proxy(handler=_ok(), upstream_auto=True)
+    client.put("/api/labels/run/azure", json={"budget_usd": 0.001})
+    resp = client.post("/openai/deployments/prod-chat/chat/completions", json=_BODY,
+                       headers={"x-agenticledger-run-id": "azure",
+                                "x-agenticledger-session-id": "s"})
+    assert resp.status_code == 502
+    assert not client.upstream.requests
+    assert client.app.state.reservations.empty()
+    assert _call(client, "azure", "s").status_code == 200

@@ -78,7 +78,7 @@ export interface BatchStep {
   original_content: string | null;
   original_cost_usd: number | null;
   original_latency_ms: number | null;
-  status: "ok" | "failed" | "skipped";
+  status: "ok" | "failed" | "skipped" | "cancelled";
   reason?: string;
   replay_action_id?: string;
   replay_content?: string | null;
@@ -99,8 +99,9 @@ export interface BatchJob {
   done: number;
   status: "running" | "done";
   steps: BatchStep[];
+  error?: string | null;
   report?: { replayed: number; matched: number; fumbles: string[];
-             skipped: number; failed: number;
+             skipped: number; failed: number; cancelled: number;
              original_cost_usd: number; replay_cost_usd: number };
 }
 
@@ -468,6 +469,7 @@ export interface RunCall {
   paths: string[];         // file-like arguments of the tool calls (path, file, filename)
   has_text: boolean;
   wall?: boolean;          // a 429/402 that was the ledger's own refusal, not the provider's
+  stream_error?: boolean;  // the provider failed after accepting the stream
 }
 
 export function getRunCalls(runId: string): Promise<RunCall[]> {

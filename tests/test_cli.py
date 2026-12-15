@@ -1,8 +1,13 @@
 """Unit tests for agenticledger/cli.py — the `agenticledger run` loop runner."""
 
 import argparse
+import json
 import sys
+from unittest.mock import Mock
 
+import pytest
+
+from agenticledger import cli
 from agenticledger.cli import (
     _decide_stop,
     _iteration_env,
@@ -29,6 +34,32 @@ def test_decide_stop_on_max_iterations_even_without_status():
 def test_decide_continue_when_under_all_limits():
     status = {"status": "running", "total_cost_usd": 1.0}
     assert _decide_stop(status, 3, 10, 25.0) is None
+
+
+@pytest.mark.parametrize("spent", [1.0, 2.0])
+def test_budget_already_reached_skips_resumed_command(tmp_path, monkeypatch, capsys, spent):
+    monkeypatch.chdir(tmp_path)
+    launch = Mock(return_value=Mock(returncode=0))
+    monkeypatch.setattr(cli.subprocess, "run", launch)
+    monkeypatch.setattr(cli, "httpx", Mock())
+    monkeypatch.setattr(cli, "_fetch_status", Mock(return_value={
+        "iterations": 3, "total_cost_usd": spent,
+    }))
+    assert main(["run", "resume", "--budget", "1", "--max-iterations", "4", "--", "agent"]) == 0
+    launch.assert_not_called()
+    assert "budget reached" in capsys.readouterr().err
+    cli.httpx.post.assert_not_called()
+
+
+@pytest.mark.parametrize("responses, launches", [([401], 0), ([404, 503], 1)])
+def test_budget_needs_verified_spend_before_each_launch(tmp_path, monkeypatch, responses, launches):
+    monkeypatch.chdir(tmp_path)
+    launch = Mock(return_value=Mock(returncode=0))
+    monkeypatch.setattr(cli.subprocess, "run", launch)
+    monkeypatch.setattr(cli, "httpx", Mock())
+    cli.httpx.get.side_effect = [Mock(status_code=code) for code in responses]
+    assert main(["run", "new", "--budget", "1", "--max-iterations", "4", "--", "agent"]) == 1
+    assert launch.call_count == launches
 
 
 def test_iteration_env_points_clients_at_tagged_proxy_path():
@@ -156,7 +187,6 @@ def test_runner_merge_keeps_user_keys_during_run(tmp_path, monkeypatch):
         proxy="http://127.0.0.1:1", stop_on_error=False,
     )
     assert run_command(args) == 0
-    import json
     during = json.loads((tmp_path / "during.json").read_text())
     assert during["env"]["FOO"] == "bar"
     assert during["env"]["ANTHROPIC_BASE_URL"].endswith("/r/t-merge/1")
@@ -171,6 +201,51 @@ def test_runner_replaces_stale_overlay_from_a_crash(tmp_path, monkeypatch):
         "http://127.0.0.1:1/r/t-new/1"
     # The stale leftover is not mistaken for user data: it is removed.
     assert not (tmp_path / ".claude" / "settings.local.json").exists()
+
+
+def test_interrupted_run_preserves_prior_local_settings(tmp_path):
+    _project_with_shared_settings(tmp_path)
+    local = tmp_path / ".claude" / "settings.local.json"
+    original = {"env": {"ANTHROPIC_BASE_URL": "http://prior", "CUSTOM": "yes"}, "theme": "dark"}
+    local.write_text(json.dumps(original))
+    first = cli._ClaudeLocalSettings(tmp_path)
+    first.point_at("http://ledger/r/first/1")
+    first._lock.close()  # Process died, releasing its OS lock before restore().
+    second = cli._ClaudeLocalSettings(tmp_path)
+    second.point_at("http://ledger/r/second/1")
+    second.restore()
+    assert json.loads(local.read_text()) == original
+
+
+def test_concurrent_runner_cannot_steal_settings_or_undo_user_edits(tmp_path):
+    _project_with_shared_settings(tmp_path)
+    local = tmp_path / ".claude" / "settings.local.json"
+    first = cli._ClaudeLocalSettings(tmp_path)
+    first.point_at("http://ledger/r/first/1")
+    try:
+        with pytest.raises(OSError, match="another run"):
+            cli._ClaudeLocalSettings(tmp_path).point_at("http://ledger/r/second/1")
+        during = json.loads(local.read_text())
+        assert during["env"]["ANTHROPIC_BASE_URL"] == "http://ledger/r/first/1"
+        during["env"]["CUSTOM"] = "keep"
+        local.write_text(json.dumps(during))
+        first.point_at("http://ledger/r/first/2")
+    finally:
+        first.restore()
+    assert json.loads(local.read_text()) == {"env": {"CUSTOM": "keep"}}
+
+
+def test_unparseable_local_settings_are_never_replaced(tmp_path):
+    _project_with_shared_settings(tmp_path)
+    local = tmp_path / ".claude" / "settings.local.json"
+    local.write_text("invalid JSON")
+    settings = cli._ClaudeLocalSettings(tmp_path)
+    try:
+        with pytest.raises(ValueError):
+            settings.point_at("http://ledger/r/first/1")
+    finally:
+        settings.restore()
+    assert local.read_text() == "invalid JSON"
 
 
 def test_runner_leaves_projects_without_shared_settings_alone(
@@ -255,12 +330,14 @@ def test_pop_run_name_leaves_options_and_divider_alone():
         assert argv == before
 
 
-def test_named_run_is_wrapper_mode(tmp_path):
-    """A positional name means: run the command ONCE under that name.
+@pytest.mark.parametrize("name", [["wrappy"], ["--run-id", "wrappy"]])
+def test_named_run_is_wrapper_mode(tmp_path, monkeypatch, name):
+    """Either name form runs the command ONCE under that name.
     The child sees the name and the iteration in its environment."""
+    monkeypatch.chdir(tmp_path)
     marker = tmp_path / "seen.txt"
     code = main([
-        "run", "wrappy", "--proxy", "http://127.0.0.1:1",
+        "run", *name, "--proxy", "http://127.0.0.1:1",
         "--", sys.executable, "-c",
         "import os; open(r'%s', 'a').write("
         "os.environ['AGENTICLEDGER_RUN_ID'] + ' ' + "

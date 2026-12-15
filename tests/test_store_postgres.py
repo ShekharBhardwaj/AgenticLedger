@@ -53,7 +53,7 @@ async def pg_store():
     import asyncpg
 
     conn = await asyncpg.connect(PG_DSN)
-    await conn.execute("DROP TABLE IF EXISTS llm_calls, api_tokens")
+    await conn.execute("DROP TABLE IF EXISTS replay_steps, llm_calls, api_tokens")
     await conn.close()
 
     store = await Store.connect(PG_DSN)
@@ -185,7 +185,7 @@ async def test_legacy_uuid_column_is_migrated_to_text():
     # CREATE TABLE except session_id is still UUID. The later migration columns
     # (user_id, agent_name, …) are added by Store.connect via ADD COLUMN IF NOT EXISTS.
     conn = await asyncpg.connect(PG_DSN)
-    await conn.execute("DROP TABLE IF EXISTS llm_calls")
+    await conn.execute("DROP TABLE IF EXISTS replay_steps, llm_calls")
     await conn.execute(
         "CREATE TABLE llm_calls ("
         " action_id UUID PRIMARY KEY, session_id UUID, timestamp TIMESTAMPTZ NOT NULL,"

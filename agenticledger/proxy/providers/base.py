@@ -111,6 +111,8 @@ def sse_stream_error(raw: bytes) -> Optional[str]:
         err = None
         if chunk.get("type") in ("error", "response.failed"):
             err = chunk.get("error") or (chunk.get("response") or {}).get("error")
+            if not err:
+                return chunk.get("message") or "Provider stream failed"
         elif isinstance(chunk.get("error"), dict):
             err = chunk["error"]
         if isinstance(err, dict):

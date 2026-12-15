@@ -308,3 +308,113 @@ def score_replay(original: dict[str, Any], replay_content: Optional[str],
         "replay_tools": sorted(rep_tools),
         "match": answered and tool_verdict == "same",
     }
+
+
+STOPPED_REPLAY = "Cancelled because Stop all calls was engaged."
+INTERRUPTED_REPLAY = "Interrupted before the replay result was recorded."
+
+
+def replay_step(original, replay=None, *, status="ok", reason=None):
+    """Use the same grader for live reports and reports reopened after restart."""
+    step = {
+        "original_action_id": original["action_id"],
+        "original_model": original.get("model_id"),
+        "original_content": (original.get("content") or "")[:400] or None,
+        "original_cost_usd": original.get("cost_usd"),
+        "original_latency_ms": original.get("latency_ms"),
+        "status": status,
+    }
+    if replay is None:
+        step["reason"] = reason
+    else:
+        step.update(
+            replay_action_id=replay["action_id"],
+            replay_content=(replay.get("content") or "")[:400] or None,
+            replay_cost_usd=replay.get("cost_usd"),
+            replay_latency_ms=replay.get("latency_ms"),
+            score=score_replay(original, replay.get("content"), replay.get("tool_calls")),
+        )
+    return step
+
+
+def finish_replay(job):
+    steps = job["steps"]
+    scored = [st for st in steps if st.get("score")]
+    job["report"] = {
+        "replayed": len(scored),
+        "matched": sum(1 for st in scored if st["score"]["match"]),
+        "fumbles": [st["original_action_id"] for st in scored if not st["score"]["match"]],
+        "skipped": sum(st["status"] == "skipped" for st in steps),
+        "failed": sum(st["status"] == "failed" for st in steps),
+        "cancelled": sum(st["status"] == "cancelled" for st in steps),
+        "original_cost_usd": round(sum(float(st.get("original_cost_usd") or 0)
+                                       for st in steps), 6),
+        "replay_cost_usd": round(sum(float(st.get("replay_cost_usd") or 0)
+                                     for st in steps), 6),
+    }
+    job.update(status="done", done=len(steps))
+    return job
+
+
+async def rebuild_replay(store, job):
+    """Read only the source and replay calls that still exist. A pending
+    step after a crash is never re-dispatched, even if the result is missing."""
+    calls = (await store.get_run_calls(job["ref_id"]) if job["scope"] == "run"
+             else await store.get_session(job["ref_id"]))
+    originals = {c["action_id"]: c for c in calls}
+    results = {r["parent_action_id"]: r for r in await store.get_session(job["replay_session_id"])
+               if r.get("framework") == "replay" and r.get("parent_action_id")}
+    steps = []
+    for row in await store.replay_steps(job["job_id"]):
+        original = originals.get(row["original_action_id"])
+        if not original:
+            continue
+        status = row["status"]
+        result = results.get(original["action_id"])
+        if result and (status == "pending" or row["replay_action_id"] == result["action_id"]):
+            step = replay_step(original, result)
+        elif status == "cancelled":
+            step = replay_step(original, status=status, reason=STOPPED_REPLAY)
+        elif status == "skipped":
+            step = replay_step(original, status=status, reason=replayable_reason(original))
+        elif status == "failed":
+            step = replay_step(original, status=status, reason="Replay failed.")
+        else:
+            step = replay_step(original, status="cancelled", reason=INTERRUPTED_REPLAY)
+        steps.append(step)
+    if not steps:
+        return None
+    return finish_replay(dict(job, steps=steps, total=len(steps), rebuilt=True))
+
+
+async def legacy_replay(store, session_id):
+    """Old sessions have only an eight-character prefix. Refuse ambiguous
+    cards when the original source or target cannot be uniquely identified."""
+    prefix = "replay-run-" if session_id.startswith("replay-run-") else "replay-sess-"
+    if not session_id.startswith(prefix) or len(session_id) > len(prefix) + 8:
+        return None
+    scope = "run" if prefix == "replay-run-" else "session"
+    identity = None
+    steps = []
+    seen = set()
+    for replay in await store.get_session(session_id):
+        parent = replay.get("parent_action_id")
+        if not parent or replay.get("framework") != "replay":
+            continue
+        original = await store.get(parent)
+        if not original:
+            continue
+        current = (original.get(scope + "_id"), replay.get("model_id"), replay.get("provider"))
+        if not current[0] or parent in seen or (identity and current != identity):
+            return None
+        identity = current
+        seen.add(parent)
+        steps.append(replay_step(original, replay))
+    if not steps:
+        return None
+    ref, model, provider = identity
+    return finish_replay({
+        "job_id": f"db:{session_id}", "scope": scope, "ref_id": ref,
+        "model": model, "provider": provider, "replay_session_id": session_id,
+        "total": len(steps), "steps": steps, "rebuilt": True,
+    })

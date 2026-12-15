@@ -127,30 +127,45 @@ def estimate_whatif(rows: list[dict[str, Any]], target_model: str,
     estimate (tokenizers differ between model families) and says so."""
     actual = 0.0
     estimated = 0.0
-    counted = 0
+    counted = unpriced = 0
     for row in rows:
         tokens_in = int(row.get("tokens_in") or 0)
         tokens_out = int(row.get("tokens_out") or 0)
-        if tokens_in == 0 and tokens_out == 0:
-            continue  # blocked/partial calls carry no token economics
+        reads = int(row.get("cache_read_tokens") or 0)
+        writes = int(row.get("cache_write_tokens") or 0)
+        if not (tokens_in or tokens_out or reads or writes):
+            continue  # no usage to reprice
+        # Anthropic reports both cache buckets outside input_tokens.
+        # OpenAI includes reads in prompt_tokens and treats freshly
+        # written tokens as ordinary input. Count each token once.
+        source = row.get("provider") or target_provider
+        uncached = tokens_in if source == "anthropic" else max(tokens_in - reads, 0)
+        if target_provider != "anthropic":
+            tokens_in = uncached + reads + writes
+            writes = 0
+        else:
+            tokens_in = uncached
         cost = compute_cost(
             target_model, tokens_in, tokens_out,
-            cache_read_tokens=row.get("cache_read_tokens"),
-            cache_write_tokens=row.get("cache_write_tokens"),
+            cache_read_tokens=reads, cache_write_tokens=writes,
             provider=target_provider,
         )
         if cost is None:
             return None
         estimated += cost
-        actual += float(row.get("cost_usd") or 0)
+        if row.get("cost_usd") is None:
+            unpriced += 1
+        else:
+            actual += float(row["cost_usd"])
         counted += 1
     return {
         "target_model": target_model,
         "target_provider": target_provider or None,
         "calls": counted,
-        "actual_cost_usd": round(actual, 6),
+        "unpriced_calls": unpriced,
+        "actual_cost_usd": None if unpriced else round(actual, 6),
         "estimated_cost_usd": round(estimated, 6),
-        "delta_usd": round(estimated - actual, 6),
+        "delta_usd": None if unpriced else round(estimated - actual, 6),
         "note": "estimate: token counts from the original captures; "
                 "tokenizers and cache behavior differ between model families",
     }
