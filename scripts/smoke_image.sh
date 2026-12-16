@@ -46,7 +46,7 @@ check_store() {
 net=$(docker network create "ledger-smoke-$$-$RANDOM")
 check_store
 db=$(docker run --detach --network "$net" --network-alias db \
-  --env POSTGRES_PASSWORD=smoke --env POSTGRES_DB=ledger postgres:16-alpine)
+  --env POSTGRES_PASSWORD=smoke --env POSTGRES_DB=ledger "${POSTGRES_IMAGE:-postgres:16-alpine}")
 for _ in {1..45}; do
   if docker exec "$db" pg_isready -h 127.0.0.1 -U postgres -d ledger; then break; fi
   sleep 1
