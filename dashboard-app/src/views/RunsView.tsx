@@ -15,7 +15,6 @@ import ProviderMark from "./ProviderMark";
 import BatchReplay from "./BatchReplay";
 import { StopAllControl } from "../StopControls";
 import { useScope } from "../scope";
-import WhatIf from "./WhatIf";
 import { RaccoonHead } from "../Raccoon";
 import { Breadcrumb, CostChart, Icon, RunTimeline } from "../LedgerVisuals";
 import { LabelMark } from "../LabelMarks";
@@ -138,8 +137,7 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
   // Premium spec 7.1: Overview | Activity | Cache, with What-if/Replay as
   // secondary tools rather than permanently expanded panels.
   const [subview, setSubview] = useState<"overview" | "activity" | "cache">("overview");
-  const [showTools, setShowTools] = useState(false);
-  useEffect(() => { setSubview("overview"); setShowTools(false); }, [selected]);
+  useEffect(() => { setSubview("overview"); }, [selected]);
   const [confirmStop, setConfirmStop] = useState(false);
   const [projectFilter, setProjectFilter] = useState("");
   const [editing, setEditing] = useState<string | null>(null);
@@ -680,13 +678,9 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
                   </button>
                 ))}
               </div>
-              <span className="spacer" />
-              <button className="link-btn" aria-expanded={showTools}
-                      onClick={() => setShowTools(!showTools)}>
-                What-if / Replay {showTools ? "▴" : "▾"}
-              </button>
             </div>
 
+            <BatchReplay key={detail.run_id} scope="run" refId={detail.run_id} onOpenSession={onOpenSession} />
             {subview === "overview" && anatomy.length > 0 && (
               <>
                 <RunStrip run={detail} calls={anatomy} onOpenSession={onOpenSession}
@@ -913,13 +907,6 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
                     ))}
                   </div>
                 )}
-              </>
-            )}
-
-            {showTools && (
-              <>
-                <WhatIf params={`run_id=${encodeURIComponent(detail.run_id)}`} />
-                <BatchReplay scope="run" refId={detail.run_id} onOpenSession={onOpenSession} />
               </>
             )}
 

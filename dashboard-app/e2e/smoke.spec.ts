@@ -201,7 +201,7 @@ test("session overview, all inspector tabs, Flow and Trace retain captured data"
   await expect(page.locator(".svg-scroll svg")).toBeVisible();
   await page.getByRole("tab", { name: "Calls", exact: true }).click();
   await expect(page.locator(".call-card")).toHaveCount(3);
-  await page.locator(".session-tools > summary").click();
+  await page.getByRole("button", { name: /Compare models/ }).click();
   await expect(page.locator(".whatif")).toBeVisible();
 });
 
@@ -589,9 +589,9 @@ test("recorded replay checks compare quality, tools and cost without a new repla
     } });
   });
   await page.goto("/app#/traces/smoke-loop-s1");
-  await page.locator(".session-tools > summary").click();
-  await expect(page.locator(".fumble .replay-stats")).toContainText("Tool order differs");
-  await page.locator(".eval-panel > summary").click();
+  await page.getByRole("button", { name: /Compare models/ }).click();
+  await expect(page.locator(".compare-step.changed .replay-stats").filter({ hasText: "Tool order" })).toContainText("Tool order differs");
+  await page.getByText("Advanced evaluation criteria").click();
   const submit = page.getByRole("button", { name: "Evaluate checks" });
   await expect(submit).toBeDisabled();
   await page.getByLabel("Required text").fill("done");
@@ -618,7 +618,7 @@ test("recorded replay checks compare quality, tools and cost without a new repla
   await expect(results).toHaveCount(0);
   await page.getByLabel("Saved replay").selectOption("earlier");
   await expect(page.locator(".report-card")).toContainText("on previous");
-  await page.locator(".eval-panel > summary").click();
+  await page.getByText("Advanced evaluation criteria").click();
   await expect(page.getByLabel("Required text")).toHaveValue("");
   await expect(submit).toBeDisabled();
   expect(requests).toBe(2);
@@ -710,7 +710,7 @@ test("search, cache, live activity and what-if tools remain usable", async ({ pa
   await expect(page.locator(".cache-panel")).toBeVisible();
   await page.getByRole("tab", { name: "Activity", exact: true }).click();
   await expect(page.locator(".live-empty")).toBeVisible();
-  await page.getByRole("button", { name: /What-if \/ Replay/ }).click();
+  await page.getByRole("button", { name: /Compare models/ }).click();
   await page.getByRole("button", { name: "estimate", exact: true }).click();
   await expect(page.locator(".whatif-result")).toBeVisible();
   await page.route("**/api/whatif?*", async (route) => {
@@ -847,9 +847,12 @@ for (const width of [320, 390, 768]) {
 
 test("evaluate a persisted replay through the live proxy without any model key", async ({ page }) => {
   await page.goto("/app#/traces/delivery-check");
-  await page.locator(".session-tools > summary").click();
-  await page.locator(".eval-panel > summary").click();
-  await page.getByLabel("Required JSON fields").fill('{"status":"delivered"}');
+  await page.getByRole("button", { name: /Compare models/ }).click();
+  await page.getByText("Advanced evaluation criteria").click();
+  await page.getByLabel("Required text").fill('{ "status": "delivered" }');
+  await page.getByRole("button", { name: "Move to JSON fields" }).click();
+  await expect(page.getByLabel("Required JSON fields")).toHaveValue('{ "status": "delivered" }');
+  await expect(page.getByLabel("Required text")).toHaveValue("");
   await page.getByLabel("Expected tools").selectOption("none");
   await page.getByRole("button", { name: "Evaluate checks" }).click();
   const results = page.getByRole("region", { name: "Replay evaluation results" });
@@ -857,5 +860,66 @@ test("evaluate a persisted replay through the live proxy without any model key",
   await expect(results.getByRole("row", { name: /Task success/ }).locator("td")).toHaveText(["1 / 1", "1 / 1"]);
   await page.getByLabel("Required JSON fields").fill('{"status":"pending"}');
   await page.getByRole("button", { name: "Evaluate checks" }).click();
-  await expect(results).toContainText("Keep the original model");
+  await expect(results).toContainText("Review both answers");
+});
+
+test("replay copy opens its saved comparison and explains event-only traces", async ({ page }) => {
+  await page.goto("/app#/traces/replay-sess-delivery");
+  await page.getByRole("button", { name: /Compare models/ }).click();
+  await expect(page.getByRole("region", {name: "Automatic comparison"})).toContainText("Recorded outputs match");
+  await expect(page.getByText("Compare another model")).toHaveCount(0);
+  await page.getByText("Check against original").click();
+  await expect(page.getByText("Trial the replay model")).toBeVisible();
+  await page.goto("/app#/traces/gateway-only-s1");
+  await page.getByRole("button", { name: /Compare models/ }).click();
+  await expect(page.getByText(/No original model calls/)).toBeVisible();
+  await expect(page.getByText("Trial the replay model")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Run comparison" })).toHaveCount(0);
+});
+
+test("replay review needs explicit confirmation after each model change", async ({ page }) => {
+  let dispatched = 0;
+  await page.route("**/api/replay/targets", route => route.fulfill({json:{
+    targets:[{host:"localhost", local:true, provider:"openai"}], same_provider:false,
+  }}));
+  await page.route("**/api/replay/models?*", route => route.fulfill({json:{models:["small","large"]}}));
+  await page.route("**/api/replay/preview?*", route => route.fulfill({json:{
+    provider:"openai", eligible:2, total:2, skipped:{}, blocked:null, estimated_cost_usd:0.024, selection:"v1",
+  }}));
+  await page.route("**/api/replay/batch", route => {
+    dispatched++;
+    expect(route.request().postDataJSON()).toEqual({session_id:"smoke-loop-s1",provider:"openai",model:"large",selection:"v1"});
+    return route.fulfill({status:409, json:{error:"Replay paused"}});
+  });
+  await page.goto("/app#/traces/smoke-loop-s1");
+  await page.getByRole("button", { name: /Compare models/ }).click();
+  await page.getByRole("button", {name:"small",exact:true}).click();
+  await page.getByText("Review cost").click();
+  await expect(page.getByText(/Estimated cost \$0.0240/)).toBeVisible();
+  await page.getByRole("button", {name:"large",exact:true}).click();
+  await expect(page.getByText("Run comparison")).toHaveCount(0);
+  await page.getByText("Review cost").click();
+  expect(dispatched).toBe(0);
+  await page.getByText("Run comparison").click();
+  await expect(page.getByText("Replay paused")).toBeVisible();
+  expect(dispatched).toBe(1);
+});
+
+test("phone comparison fits the screen and highlights a changed answer", async ({ page }) => {
+  await page.setViewportSize({width: 360, height: 800});
+  await page.route("**/api/replay/jobs/delivery", async route => {
+    const response = await route.fetch();
+    const data = await response.json();
+    const step = data.steps[0];
+    step.original_content = "You have 18 days left.";
+    step.replay_content = "You have 2 days left.";
+    step.score.response_match = false;
+    await route.fulfill({ response, json: data });
+  });
+  await page.goto("/app#/traces/delivery-check");
+  await page.getByRole("button", {name:/Compare models/}).click();
+  await expect(page.locator(".compare-answer mark")).toHaveText(["18", "2"]);
+  await page.getByText("Advanced evaluation criteria").click();
+  await expect(page.getByLabel("Required JSON fields")).toBeVisible();
+  expect(await page.locator(".compare-box").evaluate(box => box.scrollWidth <= box.clientWidth + 1)).toBe(true);
 });

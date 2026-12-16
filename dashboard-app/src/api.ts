@@ -73,11 +73,16 @@ export function replayModels(provider: string): Promise<{ models: string[] }> {
 }
 
 export interface BatchStep {
+  prompt_preview?: string;
   original_action_id: string;
   original_model: string | null;
   original_content: string | null;
   original_cost_usd: number | null;
   original_latency_ms: number | null;
+  original_complete?: boolean;
+  replay_complete?: boolean;
+  original_clipped?: boolean;
+  replay_clipped?: boolean;
   status: "ok" | "failed" | "skipped" | "cancelled";
   reason?: string;
   replay_action_id?: string;
@@ -86,11 +91,12 @@ export interface BatchStep {
   replay_latency_ms?: number | null;
   score?: { answered: boolean; tool_verdict: string; match: boolean;
             orig_tools: string[]; replay_tools: string[];
-            text_similarity?: number | null;
+            text_similarity?: number | null; response_match?: boolean;
             tool_sequence_match?: boolean; tool_arguments_match?: boolean | null };
 }
 
 export interface BatchJob {
+  initial_total?: number | null;
   job_id: string;
   scope: string;
   ref_id: string;
@@ -110,7 +116,7 @@ export interface BatchJob {
 
 /** Replay a whole run/session on another model — returns a job to poll. */
 export function startBatchReplay(body: {
-  run_id?: string; session_id?: string; model: string; provider?: string;
+  run_id?: string; session_id?: string; model: string; provider?: string; selection?: string;
 }): Promise<{ job_id: string; total: number; replay_session_id: string }> {
   return post("/api/replay/batch", body);
 }

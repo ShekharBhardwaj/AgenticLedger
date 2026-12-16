@@ -21,13 +21,13 @@ interface Result {
   original_cost_usd: number | null;
   replay_cost_usd: number | null;
   savings_usd: number | null;
-  recommendation: "trial" | "keep" | "insufficient";
+  recommendation: "trial" | "keep" | "insufficient" | "review";
   reason: string;
   steps: {
     action_id: string;
     original_passed: boolean;
     replay_passed: boolean;
-    checks: { kind: "contains" | "tools" | "json"; original: boolean; replay: boolean }[];
+    checks: { kind: "contains" | "tools" | "json" | "response" | "arguments"; original: boolean; replay: boolean }[];
   }[];
 }
 
@@ -66,23 +66,24 @@ function makeCheck(action_id: string, draft: Draft, step: number) {
   return check;
 }
 
-const verdict = { trial: "Trial the replay model", keep: "Keep the original model", insufficient: "Insufficient evidence" };
-const labels = { contains: "Text", tools: "Tools", json: "JSON" };
+const verdict = { review: "Review both answers", trial: "Trial the replay model", keep: "Keep the original model", insufficient: "Insufficient evidence" };
+const labels = { response: "Response", arguments: "Arguments", contains: "Text", tools: "Tools", json: "JSON" };
 
-function EvaluationResult({ result: r, model, indices, select }: {
+function EvaluationResult({ result: r, model, indices, select, reference }: {
+  reference: boolean;
   result: Result; model: string; indices: Map<string, number>; select: (id: string) => void;
 }) {
   return <section aria-label="Replay evaluation results" className="eval-result">
-    <h4>{verdict[r.recommendation]}</h4>
+    <h4 role="status">{verdict[r.recommendation]}</h4>
     <p>{r.reason} No model settings were changed.</p>
     <div className="muted">Evaluated {r.evaluated} of {r.total} steps. A step passes when all of its checks pass.</div>
     <div className="eval-table">
       <table className="grid">
         <thead><tr><th>Measure</th><th>Original</th><th>{model}</th></tr></thead>
         <tbody>
-          <tr><th>Task success</th><td>{fraction(r.original_passed, r.evaluated)}</td><td>{fraction(r.replay_passed, r.evaluated)}</td></tr>
-          <tr><th>Quality · checks passed</th><td>{percent(r.original_quality)}</td><td>{percent(r.replay_quality)}</td></tr>
-          <tr><th>Tool selection accuracy</th><td>{fraction(r.original_tools_correct, r.tools_evaluated)}</td><td>{fraction(r.replay_tools_correct, r.tools_evaluated)}</td></tr>
+          <tr><th>{reference ? "Matching steps" : "Task success"}</th><td>{fraction(r.original_passed, r.evaluated)}</td><td>{fraction(r.replay_passed, r.evaluated)}</td></tr>
+          <tr><th>{reference ? "Checks matched" : "Quality · checks passed"}</th><td>{percent(r.original_quality)}</td><td>{percent(r.replay_quality)}</td></tr>
+          <tr><th>{reference ? "Tool selection matches" : "Tool selection accuracy"}</th><td>{fraction(r.original_tools_correct, r.tools_evaluated)}</td><td>{fraction(r.replay_tools_correct, r.tools_evaluated)}</td></tr>
           <tr><th>Evaluated cost</th><td>{fmtUsd(r.original_cost_usd)}</td><td>{fmtUsd(r.replay_cost_usd)}</td></tr>
           <tr><th>Cost per passed step</th><td>{costPerPass(r.original_cost_usd, r.original_passed)}</td><td>{costPerPass(r.replay_cost_usd, r.replay_passed)}</td></tr>
         </tbody>
@@ -118,6 +119,7 @@ export default function ReplayEvaluation({ job }: { job: BatchJob }) {
   const [selected, setSelected] = useState(eligible[0]?.original_action_id ?? "");
   const [drafts, setDrafts] = useState(new Map<string, Draft>());
   const [result, setResult] = useState<Result | null>(null);
+  const [referenceResult, setReferenceResult] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const step = eligible.find((s) => s.original_action_id === selected);
@@ -135,11 +137,15 @@ export default function ReplayEvaluation({ job }: { job: BatchJob }) {
     setResult(null);
     setError("");
   };
-  const evaluate = async () => {
+  const evaluate = async (reference = false) => {
     setError("");
     setBusy(true);
+    setResult(null);
+    setReferenceResult(reference);
     try {
-      const checks = Array.from(drafts, ([id, values]) => makeCheck(id, values, indices.get(id)!));
+      const checks = reference
+        ? eligible.map((s) => ({ action_id: s.original_action_id, reference: true }))
+        : Array.from(drafts, ([id, values]) => makeCheck(id, values, indices.get(id)!));
       const data = await post<Result>(`/api/replay/jobs/${encodeURIComponent(job.job_id)}/evaluate`, { checks });
       setResult(data);
     } catch (e) {
@@ -148,55 +154,78 @@ export default function ReplayEvaluation({ job }: { job: BatchJob }) {
       setBusy(false);
     }
   };
-  return <details className="eval-panel" onToggle={(e) => setExpanded(e.currentTarget.open)}>
-    <summary>Evaluate task success, quality and cost</summary>
-    {expanded && <>
-      <p>Define what each response should contain. Checks compare the stored responses without another model call.
-        They are discarded when you leave this replay.</p>
-      <fieldset disabled={busy}>
-        <label>Step to evaluate
-          <select value={selected} onChange={(e) => setSelected(e.target.value)}>
-            {eligible.map((s) => <option key={s.original_action_id} value={s.original_action_id}>
-              Step {indices.get(s.original_action_id)} · {s.original_model}{drafts.has(s.original_action_id) ? " · configured" : ""}
-            </option>)}
-          </select>
-        </label>
-        <div className="muted">Original call <code>{selected}</code></div>
-        <div className="replay-grid">
-          <div>Original preview<pre>{step.original_content || step.score?.orig_tools.join(", ") || "No text"}</pre></div>
-          <div>Replay preview<pre>{step.replay_content || step.score?.replay_tools.join(", ") || "No text"}</pre></div>
-        </div>
-        <label>Required text (case insensitive)
-          <input value={draft.text} onChange={(e) => change({ text: e.target.value })} />
-        </label>
-        <label>Expected tools
-          <select value={draft.tools} onChange={(e) => change({ tools: e.target.value as Draft["tools"] })}>
-            <option value="ignore">Skip this check</option>
-            <option value="none">No tools</option>
-            <option value="names">Named tools</option>
-          </select>
-        </label>
-        {draft.tools === "names" && <label>Tool names, separated by commas
-          <input value={draft.names} onChange={(e) => change({ names: e.target.value })} />
-        </label>}
-        <label>Required JSON fields
-          <textarea rows={2} placeholder='{"status":"complete"}' value={draft.json} onChange={(e) => change({ json: e.target.value })} />
-        </label>
-        <div className="muted">Additional JSON fields are allowed. Empty fields skip the corresponding checks.</div>
-        <div className="replay-controls">
-          <button type="button" className="link-btn" disabled={!configured(draft)} onClick={() => change(empty)}>Clear step</button>
-          {eligible.length > 1 && <button type="button" className="link-btn"
-            disabled={!configured(draft) || drafts.size === eligible.length} onClick={() => change({}, true)}>
-            Apply to unchecked steps
-          </button>}
-          <button type="button" className="link-btn" disabled={!drafts.size} onClick={evaluate}>
-            {busy ? "Evaluating…" : "Evaluate checks"}
-          </button>
-          <span className="muted">{drafts.size} / {eligible.length} replayed steps configured</span>
-        </div>
-      </fieldset>
-      {error && <div className="replay-error" role="alert">{error}</div>}
-      {result && <EvaluationResult result={result} model={job.model} indices={indices} select={setSelected} />}
+  const looksLikeJson = /^\s*\{/.test(draft.text);
+  const tools = step.score?.orig_tools || [];
+  return <div className="eval-panel">
+    <div className="compare-title">
+      <h4>Use the original as the expected answer</h4>
+      <button className="compare-primary" disabled={busy} onClick={() => evaluate(true)}>
+        Check against original
+      </button>
+    </div>
+    <p>Check for identical text, tool order and arguments on every replayed step.
+      JSON formatting can differ. Use custom checks if other wording is acceptable.</p>
+    <details open={expanded} onToggle={(e) => setExpanded(e.currentTarget.open)}>
+      <summary>Advanced evaluation criteria</summary>
+      {expanded && <>
+        <p>Choose only what matters to your task. These checks use saved responses and are discarded when you leave.</p>
+        <fieldset disabled={busy}>
+          <label>Step to evaluate
+            <select value={selected} onChange={(e) => { setSelected(e.target.value); setError(""); }}>
+              {eligible.map((s) => <option key={s.original_action_id} value={s.original_action_id}>
+                Step {indices.get(s.original_action_id)} · {s.score?.orig_tools.join(", ") || "Response"}
+                {drafts.has(s.original_action_id) ? " · configured" : ""}
+              </option>)}
+            </select>
+          </label>
+          <div className="replay-grid">
+            <div>Original preview<pre>{step.original_content || tools.join(", ") || "No text"}</pre></div>
+            <div>Replay preview<pre>{step.replay_content || step.score?.replay_tools.join(", ") || "No text"}</pre></div>
+          </div>
+          <label>Required text · a phrase to look for
+            <input value={draft.text} placeholder="e.g. return approved" onChange={(e) => change({ text: e.target.value })} />
+          </label>
+          {looksLikeJson ? <div className="json-advice" role="status">
+            This looks like JSON. Text checks also match spaces and punctuation.{" "}
+            <button type="button" className="link-btn" disabled={!!draft.json.trim()}
+              onClick={() => change({ json: draft.text, text: "" })}>Move to JSON fields</button>
+          </div> : <span className="muted">Matches a phrase anywhere, ignoring capitalization.</span>}
+          <label>Expected tools
+            <select value={draft.tools} onChange={(e) => change({ tools: e.target.value as Draft["tools"] })}>
+              <option value="ignore">Any tools are fine</option>
+              <option value="none">No tools</option>
+              <option value="names">Require specific tools</option>
+            </select>
+          </label>
+          {draft.tools === "names" && <label>Tool names, separated by commas
+            <input value={draft.names} onChange={(e) => change({ names: e.target.value })} />
+          </label>}
+          {tools.length > 0 && <button type="button" className="link-btn"
+            onClick={() => change({ tools: "names", names: tools.join(", ") })}>Use original tool names · {tools.join(", ")}</button>}
+          <label>Required JSON fields · structured responses only
+            <textarea rows={2} placeholder='Example: {"status":"delivered"}' value={draft.json}
+              onChange={(e) => change({ json: e.target.value })} />
+          </label>
+          <div className="muted">Checks field values, ignoring extra fields, spacing and key order.</div>
+          <div className="replay-controls">
+            <button type="button" className="link-btn" disabled={!configured(draft)}
+              onClick={() => change(empty)}>Clear step</button>
+            {eligible.length > 1 && <button type="button" className="link-btn"
+              disabled={!configured(draft) || drafts.size === eligible.length}
+              onClick={() => change({}, true)}>Apply to unchecked steps</button>}
+            <button type="button" className="compare-primary" disabled={!drafts.size} onClick={() => evaluate()}>
+              {busy ? "Evaluating…" : "Evaluate checks"}
+            </button>
+            <span className="muted">{drafts.size} / {eligible.length} replayed steps configured</span>
+          </div>
+        </fieldset>
+      </>}
+    </details>
+    {error && <div className="replay-error" role="alert">{error}</div>}
+    {result && <>
+      <strong className="result-source">{referenceResult ? "Checked against the original" : "Checked against your criteria"}</strong>
+      <EvaluationResult result={result} reference={referenceResult} model={job.model} indices={indices}
+        select={(id) => { setSelected(id); setExpanded(true); }} />
     </>}
-  </details>;
+  </div>;
 }

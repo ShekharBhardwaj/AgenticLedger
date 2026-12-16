@@ -152,12 +152,10 @@ assistant in Reports.
 
 ## Cheaper heartbeats, proven before you switch
 
-Always-on means the boring traffic dominates the bill. Open a day's session
-in the dashboard, hit **⟳ Replay whole session**, and point it at a local
-model: every captured moment re-runs and you get one line - *"37 / 40
-moments matched · $0.00 vs $6.80"* - plus the handful of moments where the
-small model would have dropped a tool call. That's how you decide which
-OpenClaw agents can move to a local model without guessing.
+Choose **Compare models** on a day’s session. Select a local model and
+review the estimated cost before running the comparison. Inspect changes
+to tool requests and arguments, then check whether the cheaper model still
+meets your requirements. Each step uses its original recorded context.
 
 ## Per-agent cards
 

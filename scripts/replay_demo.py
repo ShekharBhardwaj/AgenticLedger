@@ -1,0 +1,163 @@
+"""Run an isolated, fully local support desk demo. Build dashboard-app first.
+
+    python scripts/replay_demo.py
+    http://127.0.0.1:8097/app#/traces/returns-4821
+
+Model replies, token counts, example rates and seeded latencies are fictional.
+New replays use the real batch workflow with an in-process simulated provider.
+"""
+import argparse
+import asyncio
+import json
+import os
+import sys
+import tempfile
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import httpx2 as httpx
+import uvicorn
+
+RATES = {"demo-original": [3, 12], "demo-fast": [0.3, 1.2], "demo-balanced": [1.2, 4.8]}
+CASES = {
+    "returns-4821": (
+        "Return window · Order 4821",
+        "I received order 4821 twelve days ago. Your policy allows 30 days. How long do I have left?",
+        {"days_since_delivery": 12, "return_window_days": 30},
+        "You have 18 days left to return order 4821. I can send you a prepaid label.",
+        "You have 2 days left to return order 4821. I can send you a prepaid label.",
+    ),
+    "shipment-5183": (
+        "Delivery update · Order 5183",
+        "Where is my order 5183? Will it arrive on Friday?",
+        {"carrier": "NorthLine", "status": "in transit", "estimated_delivery": "Friday"},
+        "Order 5183 is in transit with NorthLine. Delivery is expected Friday.",
+        "Order 5183 is in transit with NorthLine. Delivery is expected Friday.",
+    ),
+    "refund-7332": (
+        "Refund amount · Order 7332",
+        "My receipt for order 7332 shows $89 plus $6 shipping. How much was refunded?",
+        {"refunded_usd": 89, "nonrefundable_shipping_usd": 6},
+        "Your refund of $89 excludes the $6 shipping charge.",
+        "Your refund of $95 includes the $6 shipping charge.",
+    ),
+}
+TOOL = {"type": "function", "function": {
+    "name": "lookup_order", "description": "Get the current order record",
+    "parameters": {"type": "object", "properties": {"order_id": {"type": "string"}},
+                   "required": ["order_id"]},
+}}
+
+
+def reply(model, messages):
+    question = next(m["content"] for m in messages if m["role"] == "user")
+    case = next(k for k, v in CASES.items() if v[1] == question)
+    lookup = messages[-1]["role"] == "user"
+    message = {"role": "assistant"}
+    if lookup:
+        order = case.split("-")[1]
+        message["tool_calls"] = [{
+            "id": "call-" + order, "type": "function",
+            "function": {"name": "lookup_order", "arguments": json.dumps({"order_id": order})},
+        }]
+    else:
+        message["content"] = CASES[case][4 if model == "demo-fast" else 3]
+    return {
+        "model": model, "choices": [{"message": message, "finish_reason": "tool_calls" if lookup else "stop"}],
+        "usage": {"prompt_tokens": 640 if lookup else 880, "completion_tokens": 20 if lookup else 36},
+    }
+
+
+async def simulate(request):
+    if request.url.path == "/v1/models":
+        return httpx.Response(200, json={"data": [{"id": model} for model in RATES if model != "demo-original"]})
+    if request.url.path == "/v1/chat/completions":
+        try:
+            data = json.loads(request.content)
+            model = data["model"]
+            if model in RATES:
+                result = reply(model, data["messages"])
+                await asyncio.sleep(0.18 if model == "demo-fast" else 0.36)
+                return httpx.Response(200, json=result)
+        except (KeyError, IndexError, ValueError, StopIteration, TypeError):
+            pass
+    return httpx.Response(400, json={"error": "Choose a demo model and one of the support examples."})
+
+
+async def seed(store):
+    from agenticledger.proxy.normalize import normalize_request, normalize_response
+
+    for index, (case, (label, question, facts, _, _)) in enumerate(CASES.items()):
+        start = time.time() - (index + 1) * 300
+        order = case.split("-")[1]
+        messages = [{"role": "system", "content": "Look up the order and answer from the record."},
+                    {"role": "user", "content": question}]
+        contexts = [messages, [*messages, reply("demo-original", messages)["choices"][0]["message"],
+                              {"role": "tool", "tool_call_id": "call-" + order, "content": json.dumps(facts)}]]
+        await store.set_label("session", case, name=label, pinned=True)
+        for model in (["demo-original", "demo-balanced", "demo-fast"] if index == 0 else
+                      ["demo-original", "demo-fast"] if index == 1 else ["demo-original"]):
+            replay = model != "demo-original"
+            job_id = order + "-" + model
+            session = "replay-sess-" + job_id if replay else case
+            offset = {"demo-original": 0, "demo-fast": 40, "demo-balanced": 20}[model]
+            if replay:
+                await store.start_replay({
+                    "job_id": job_id, "scope": "session", "ref_id": case, "model": model,
+                    "provider": "openai", "started_at": start + offset, "replay_session_id": session,
+                }, await store.get_session(case))
+            for i, context in enumerate(contexts):
+                req = normalize_request({"model": model, "messages": context, "tools": [TOOL]},
+                                        "/v1/chat/completions")
+                req.timestamp = start + offset + i * 2
+                latency = {"demo-original": 900, "demo-balanced": 360, "demo-fast": 180}[model]
+                resp = normalize_response(reply(model, context), latency, model)
+                action = session + "-" + str(i)
+                await store.save(
+                    action, req, resp, session_id=session, agent_name="Support desk",
+                    framework="replay" if replay else "support", status_code=200,
+                    parent_action_id=case + "-" + str(i) if replay else None,
+                    run_id=None if replay else "support-desk", iteration=None if replay else index + 1,
+                )
+                if replay:
+                    await store.record_replay(job_id, i, {"status": "ok", "replay_action_id": action})
+
+
+def demo_app(dsn, url):
+    from agenticledger.proxy.app import create_app
+
+    app = create_app(upstream_url=url, dsn=dsn, replay_targets={"openai": {"url": url, "key": "demo"}})
+    startup = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def local_provider(app):
+        async with startup(app) as state:
+            await app.state.client.aclose()
+            await app.state.replay_clients["openai"].aclose()
+            for_replay = httpx.AsyncClient(base_url=url, transport=httpx.MockTransport(simulate))
+            app.state.replay_clients["openai"] = for_replay
+            app.state.client = httpx.AsyncClient(base_url=url, transport=httpx.MockTransport(simulate))
+            await seed(app.state.store)
+            yield state
+
+    app.router.lifespan_context = local_provider
+    return app
+
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=8097)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="agenticledger-demo-") as home:
+        # Only this demo process gets these settings. No inherited provider or proxy keys.
+        for name in list(os.environ):
+            if name.startswith(("AGENTICLEDGER_", "AWS_", "OTEL_")):
+                del os.environ[name]
+        os.environ.update(HOME=home, AGENTICLEDGER_PRICING=json.dumps(RATES),
+                          AGENTICLEDGER_INSTANCE="Demo · simulated models")
+        os.chdir(home)
+        url = f"http://127.0.0.1:{args.port}"
+        print(f"Open {url}/app#/traces/returns-4821")
+        uvicorn.run(demo_app(f"sqlite:///{home}/demo.db", url), host="127.0.0.1", port=args.port)

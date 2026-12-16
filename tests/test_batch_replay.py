@@ -239,3 +239,34 @@ def test_shared_prefix_and_retries_keep_distinct_durable_report_cards(proxy):
     assert client.delete("/api/sessions/nightly-alpha").is_success
     assert client.get(f"/api/replay/jobs/{ids[0]}").status_code == 404
     assert client.get("/api/replay/jobs?scope=run&ref_id=nightly-alpha").json()["jobs"] == []
+
+
+def test_preview_prices_only_visible_inputs_without_dispatch(proxy):
+    client = proxy(handler=lambda r: httpx.Response(200, json=anthropic_response()), replay_api_key="test")
+    _seed_run(client, 2)
+    path = "/api/replay/preview?model=claude-sonnet-4"
+    assert client.get(path).status_code == 400
+    assert client.get(path + "&run_id=a&session_id=b").status_code == 400
+    for query in ("run_id=batch-run", "session_id=batch-sess"):
+        data = client.get(path + "&" + query).json()
+        assert data["eligible"] == data["total"] == 2
+        assert data["provider"] == "anthropic"
+        assert data["estimated_cost_usd"] > 0
+        assert not data["blocked"]
+    assert client.get(path + "&session_id=batch-sess&provider=openai").json()["blocked"]
+    assert len(client.upstream.requests) == 2
+    assert not client.get("/api/replay/jobs").json()["jobs"]
+    _seed_run(client, 1)
+    stale = client.post("/api/replay/batch", json={
+        "session_id": "batch-sess", "model": "claude-sonnet-4", "selection": data["selection"],
+    })
+    assert stale.status_code == 409
+    assert len(client.upstream.requests) == 3
+    assert client.get(path + "&session_id=empty").json()["eligible"] == 0
+
+
+def test_preview_explains_unavailable_destination(proxy):
+    client = proxy(handler=lambda r: httpx.Response(200, json=anthropic_response()))
+    _seed_run(client, 1)
+    info = client.get("/api/replay/preview?session_id=batch-sess").json()
+    assert info["eligible"] == 1 and "configure" in info["blocked"]

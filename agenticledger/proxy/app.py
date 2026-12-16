@@ -41,6 +41,7 @@ Or via CLI:
 import asyncio
 import csv
 import datetime
+import hashlib
 import hmac
 import html as _htmllib
 import io
@@ -2740,6 +2741,73 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             "replay": replay,
         })
 
+    async def _batch_steps(request, principal, run_id, session_id):
+        store = request.app.state.store
+        calls = (await store.get_run_calls(run_id) if run_id
+                 else await store.get_session(session_id))
+        visible = await _scope_for(request, principal)
+        if not visible.allows_calls(calls) or (run_id and not await visible.allows_group(store, "run", run_id)):
+            calls = []
+
+        return [c for c in calls if c.get("framework") != "replay"]
+
+    def _replay_selection(steps):
+        # Live traces can grow between the estimate and a user's click.
+        ids = [step["action_id"] for step in steps if replayable_reason(step) is None]
+        return hashlib.sha256(json.dumps(ids).encode()).hexdigest()
+
+    @app.get("/api/replay/preview")
+    async def api_replay_preview(request: Request, run_id: str = "", session_id: str = "",
+                                 model: str = "", provider: str = "") -> JSONResponse:
+        """Local preflight. Apply the same visibility and eligibility rules as dispatch."""
+        principal = await _require(request, ROLE_VIEWER)
+        run_id, session_id, model = run_id.strip(), session_id.strip(), model.strip()
+        if bool(run_id) == bool(session_id):
+            raise HTTPException(400, "Choose one trace or run.")
+        steps = await _batch_steps(request, principal, run_id, session_id)
+        eligible, reasons = [], {}
+        for step in steps:
+            reason = replayable_reason(step)
+            if reason:
+                reasons[reason] = reasons.get(reason, 0) + 1
+            else:
+                eligible.append(step)
+        target = None
+        estimate = None
+        blocked = None
+        if not eligible:
+            blocked = ("No original model calls are available here. Events and replay copies "
+                       "cannot start another comparison." if not steps else "No replayable inputs.")
+        elif model:
+            target = _resolve_replay_provider(eligible[0], model, provider)
+            estimate = estimate_whatif(eligible, model, target)
+            if target not in (replay_targets or {}) and not (
+                    replay_api_key and all(row["provider"] == target for row in eligible)):
+                blocked = "This destination is unavailable. Configure replay on the proxy or pick another model."
+            else:
+                for row in eligible:
+                    if row["provider"] != target:
+                        try:
+                            build_cross_request(row, model, target)
+                        except NotTranslatable:
+                            blocked = "Some inputs cannot be converted for this destination. Choose the original provider."
+                            break
+        if eligible:
+            if not role_satisfies(principal.role, ROLE_EDITOR):
+                blocked = "An editor can start a replay. You can still view saved comparisons and estimate costs."
+            elif request.app.state.calls_stopped:
+                blocked = "Calls are stopped on this proxy."
+            elif not (replay_api_key or replay_targets):
+                blocked = ("To run comparisons, configure a replay destination on the proxy "
+                           "(AGENTICLEDGER_REPLAY_OPENAI_KEY or AGENTICLEDGER_REPLAY_ANTHROPIC_KEY) and restart it.")
+        return JSONResponse({
+            "eligible": len(eligible), "total": len(steps), "skipped": reasons,
+            "provider": target, "blocked": blocked,
+            "selection": _replay_selection(steps) if model else None,
+            "estimated_cost_usd": (estimate["estimated_cost_usd"]
+                                   if estimate and estimate["calls"] == len(eligible) else None),
+        }, headers={"Cache-Control": "no-store"})
+
     @app.post("/api/replay/batch")
     async def api_replay_batch(request: Request) -> JSONResponse:
         """Replay a WHOLE run or session on another model — the 0.8 flagship.
@@ -2771,17 +2839,14 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         if not model:
             return JSONResponse({"error": "model is required"}, status_code=400)
         store = request.app.state.store
-        calls = (await store.get_run_calls(run_id) if run_id
-                 else await store.get_session(session_id))
-        visible = await _scope_for(request, principal)
-        if not visible.allows_calls(calls) or (run_id and not await visible.allows_group(store, "run", run_id)):
-            calls = []
-        # Replays of replays and metering calls are noise, not steps.
-        steps = [c for c in calls if c.get("framework") != "replay"]
+        steps = await _batch_steps(request, principal, run_id, session_id)
         if not steps:
             raise HTTPException(status_code=404, detail="no calls found for that scope")
-        provider = _resolve_replay_provider(
-            steps[0], model, str(payload.get("provider") or ""))
+        if "selection" in payload and payload["selection"] != _replay_selection(steps):
+            return JSONResponse({"error": "The calls changed. Review the updated cost before replaying."},
+                                status_code=409)
+        source = next((step for step in steps if replayable_reason(step) is None), steps[0])
+        provider = _resolve_replay_provider(source, model, str(payload.get("provider") or ""))
 
         ref = run_id or session_id
         job_id = str(uuid.uuid4())

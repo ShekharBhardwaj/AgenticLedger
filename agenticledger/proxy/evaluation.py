@@ -56,6 +56,7 @@ def compare_responses(original, text, calls):
         "tool_sequence_match": names == replay_names,
         "tool_arguments_match": None if a is None or b is None else a == b,
         "text_similarity": similarity,
+        "response_match": same_response(source or "", text or ""),
     }
 
 
@@ -74,7 +75,20 @@ def _reject_constant(value):
     raise ValueError("Non-finite number")
 
 
-def _complete(call):
+def same_response(first, second):
+    """Exact text or equal JSON values, independent of whitespace and object key order."""
+    if first == second:
+        return True
+    if not first or not second:
+        return False
+    try:
+        a, b = (json.loads(s, parse_constant=_reject_constant) for s in (first, second))
+        return isinstance(a, (dict, list)) and _subset(a, b) and _subset(b, a)
+    except (ValueError, RecursionError, TypeError):
+        return False
+
+
+def complete_response(call):
     # A partial response can contain the right word before failing.
     reason = str(call.get("stop_reason") or "").lower()
     return (call.get("status_code") in (None, 200)
@@ -98,7 +112,23 @@ def _grade(call, rule):
             results["json"] = _subset(rule["expected_json"], json.loads(text, parse_constant=_reject_constant))
         except (ValueError, RecursionError):
             results["json"] = False
-    if not _complete(call):
+    if not complete_response(call):
+        return dict.fromkeys(results, False)
+    return results
+
+
+def _reference_checks(original, candidate, *, check_text):
+    """Explicit opt-in to using the entire original response as the expected result."""
+    names = list(_tool_calls(original.get("tool_calls")))
+    other = list(_tool_calls(candidate.get("tool_calls")))
+    text = original.get("content") or ""
+    results = {"tools": [t[0] for t in names] == [t[0] for t in other]}
+    if check_text:
+        results["response"] = same_response(text, candidate.get("content") or "")
+    if names:
+        args = _arguments(names)
+        results["arguments"] = args is not None and args == _arguments(other)
+    if not complete_response(candidate) or not (text.strip() or names):
         return dict.fromkeys(results, False)
     return results
 
@@ -106,6 +136,8 @@ def _grade(call, rule):
 def _validate_rule(rule):
     if not isinstance(rule, dict) or not isinstance(rule.get("action_id"), str):
         raise ValueError("Each step needs its original action_id.")
+    if set(rule) == {"action_id", "reference"} and rule["reference"] is True:
+        return
     if len(rule) == 1 or rule.keys() - {"action_id", "contains", "expected_tools", "expected_json"}:
         raise ValueError("Supply text, expected tools or a JSON object for each step.")
     if "contains" in rule and not (isinstance(rule["contains"], str) and rule["contains"].strip()):
@@ -141,7 +173,12 @@ def evaluate_replay(pairs: dict, total: int, payload, *, known_size=True) -> dic
         if ref in selected or ref not in pairs:
             raise ValueError("Each action_id must identify a distinct completed step in this replay.")
         selected[ref] = pairs[ref]
-        before, after = (_grade(call, rule) for call in selected[ref])
+        if rule.get("reference"):
+            original, replay = selected[ref]
+            check_text = bool(original.get("content") or replay.get("content"))
+            before, after = (_reference_checks(original, call, check_text=check_text) for call in selected[ref])
+        else:
+            before, after = (_grade(call, rule) for call in selected[ref])
         steps.append({
             "action_id": ref,
             "original_passed": all(before.values()), "replay_passed": all(after.values()),
@@ -168,8 +205,14 @@ def evaluate_replay(pairs: dict, total: int, payload, *, known_size=True) -> dic
         reason = "Every step needs a completed replay and explicit checks before comparing models."
     elif savings is None:
         reason = "At least one evaluated call has no recorded price."
-    elif any(not _complete(call) for pair in selected.values() for call in pair):
+    elif any(not complete_response(call) for pair in selected.values() for call in pair):
         reason = "At least one response failed or was truncated. Review the incomplete steps."
+    elif any(rule.get("reference") and not step["original_passed"]
+             for rule, step in zip(payload["checks"], steps, strict=True)):
+        reason = "The original has missing output or unreadable tool arguments. Choose explicit checks instead."
+    elif any(not step["original_passed"] and not step["replay_passed"] for step in steps):
+        recommendation = "review"
+        reason = "Both models missed a requirement on the same step. Check the expected outcome and both answers."
     elif all(a.get("model_id") == b.get("model_id") and a.get("provider") == b.get("provider")
              for a, b in selected.values()):
         reason = "Both sides used the same model and provider."

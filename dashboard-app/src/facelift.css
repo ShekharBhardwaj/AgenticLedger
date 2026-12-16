@@ -132,10 +132,6 @@ h2.page-title, .session-header-title { font-family: var(--sans); font-size: 27px
 .rtable th, table.grid th { padding: 12px 10px; font-size: 11px; }
 table.grid td { font-size: 11px; }
 table.grid, .rtable { background: var(--bg-card); border: 1px solid var(--border); }
-.session-tools { margin-top: 17px; color: var(--text-dim); font-size: 11px; }
-.session-tools > summary { cursor: pointer; width: fit-content; padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px; }
-.session-tools[open] { padding: 12px; background: var(--bg-card); border: 1px solid var(--border); border-radius: 8px; }
-.session-tools[open] > summary { color: var(--accent); }
 .session-views { margin-top: 12px; }
 .view-count { margin-left: auto; font: 10px var(--mono); color: var(--text-dim); }
 .session-metrics { margin-bottom: 24px; }

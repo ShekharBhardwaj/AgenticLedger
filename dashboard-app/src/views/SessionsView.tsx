@@ -142,7 +142,6 @@ function ReplayPanel({ call }: { call: Call }) {
 import FlowView from "./FlowView";
 import TimelineView from "./TimelineView";
 import BatchReplay from "./BatchReplay";
-import WhatIf from "./WhatIf";
 
 type Mode = "overview" | "timeline" | "calls" | "flow";
 
@@ -208,9 +207,11 @@ function SessionHeader({ session, sessionId, onOpenSession }: {
   useEffect(() => {
     setSourceJob(null);
     if (!sessionId.startsWith("replay-sess-") && !sessionId.startsWith("replay-run-")) return;
+    let active = true;
     listReplayJobs({ replaySessionId: sessionId })
-      .then((r) => setSourceJob(r.jobs[r.jobs.length - 1] ?? null))
+      .then((r) => { if (active) setSourceJob(r.jobs[r.jobs.length - 1] ?? null); })
       .catch(() => {});
+    return () => { active = false; };
   }, [sessionId]);
   return (
     <div className="session-header">
@@ -246,14 +247,13 @@ function SessionHeader({ session, sessionId, onOpenSession }: {
       )}
       {sourceJob && (
         <div className="replay-signpost">
-          This is {sourceJob.model}'s answer sheet: nothing here was executed.
-          The side-by-side comparison lives on the original {sourceJob.scope}
+          This replay used {sourceJob.model}. No tools were executed. Original {sourceJob.scope}
           {sourceJob.scope === "session" && onOpenSession && (
             <>
               {": "}
               <button className="link-btn" style={{ marginTop: 0 }}
                       onClick={() => onOpenSession(sourceJob.ref_id)}>
-                open the comparison
+                open original trace
               </button>
             </>
           )}
@@ -746,16 +746,12 @@ export default function SessionsView({ focusSession, focusCall, onOpenRun, onSel
               sessionId={selected}
               onOpenSession={(sid) => { setQuery(""); setSelected(sid); }}
             />
-            <details className="session-tools">
-              <summary>What-if / Replay</summary>
-            <WhatIf params={`session_id=${encodeURIComponent(selected)}`} />
-            <BatchReplay scope="session" refId={selected}
+            <BatchReplay key={selected} scope="session" refId={selected}
                          numberOf={(aid) => {
                            const i = calls.findIndex((c) => c.action_id === aid);
                            return i >= 0 ? i + 1 : null;
                          }}
                          onOpenSession={(sid) => { setQuery(""); setSelected(sid); }} />
-            </details>
           </>
         )}
         {results !== null && (

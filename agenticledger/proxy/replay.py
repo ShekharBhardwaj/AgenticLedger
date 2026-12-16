@@ -31,7 +31,7 @@ messages and are not replayable.
 import json
 from typing import Any, Optional
 
-from .evaluation import compare_responses
+from .evaluation import compare_responses, complete_response
 
 
 class NotTranslatable(Exception):
@@ -308,10 +308,16 @@ INTERRUPTED_REPLAY = "Interrupted before the replay result was recorded."
 
 def replay_step(original, replay=None, *, status="ok", reason=None):
     """Use the same grader for live reports and reports reopened after restart."""
+    prompt = next((message["content"] for message in reversed(original.get("messages") or [])
+                   if isinstance(message, dict) and message.get("role") == "user"
+                   and isinstance(message.get("content"), str)), "")
     step = {
+        "prompt_preview": prompt[:240] + ("…" if len(prompt) > 240 else ""),
         "original_action_id": original["action_id"],
         "original_model": original.get("model_id"),
         "original_content": (original.get("content") or "")[:400] or None,
+        "original_clipped": len(original.get("content") or "") > 400,
+        "original_complete": complete_response(original),
         "original_cost_usd": original.get("cost_usd"),
         "original_latency_ms": original.get("latency_ms"),
         "status": status,
@@ -323,6 +329,8 @@ def replay_step(original, replay=None, *, status="ok", reason=None):
             replay_action_id=replay["action_id"],
             replay_content=(replay.get("content") or "")[:400] or None,
             replay_cost_usd=replay.get("cost_usd"),
+            replay_clipped=len(replay.get("content") or "") > 400,
+            replay_complete=complete_response(replay),
             replay_latency_ms=replay.get("latency_ms"),
             score=score_replay(original, replay.get("content"), replay.get("tool_calls")),
         )
@@ -342,9 +350,9 @@ def finish_replay(job):
         "failed": sum(st["status"] == "failed" for st in steps),
         "cancelled": sum(st["status"] == "cancelled" for st in steps),
         "original_cost_usd": round(sum(float(st.get("original_cost_usd") or 0)
-                                       for st in steps), 6),
+                                       for st in steps), 8),
         "replay_cost_usd": round(sum(float(st.get("replay_cost_usd") or 0)
-                                     for st in steps), 6),
+                                     for st in steps), 8),
     }
     job.update(status="done", done=len(steps))
     return job

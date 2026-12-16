@@ -340,3 +340,11 @@ def test_replay_evaluation_requires_access_to_source_and_separately_filed_copy(w
     sign_in(client, idp_client, "alice")
     assert client.get(path).status_code == 200
     assert client.post(path + "/evaluate", headers=same, json=payload).status_code == 200
+
+
+def test_replay_preview_respects_project_visibility(world):
+    client = _erin(world)
+    prefix = "/api/replay/preview?model=gpt-4o-mini&"
+    assert client.get(prefix + "session_id=s-alpha").json()["eligible"] == 1
+    for selector in ("session_id=s-beta", "run_id=run-beta", "session_id=s-none"):
+        assert client.get(prefix + selector).json() == client.get(prefix + "session_id=absent").json()

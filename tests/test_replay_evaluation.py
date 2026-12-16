@@ -150,3 +150,34 @@ async def test_exact_pair_identity_pending_ambiguity_and_erased_step_coverage(st
     await store.delete_user("user1")
     retained, = await store.list_replays(job_id="example")
     assert retained["total"] == 1 and retained["initial_total"] == 2
+
+
+def test_reference_matches_full_json_and_exact_tool_arguments_without_executing():
+    original = _answer('{"delivered": true, "items": 3}', tools=[{"name": "track", "arguments": {"id": 1}}])
+    candidate = _answer('{"items":3,"delivered":true}', "cheap", 0.001,
+                        [{"name": "track", "arguments": '{"id":1}'}])
+    checks = {"checks": [{"action_id": "a", "reference": True}]}
+    assert evaluate_replay({"a": (original, candidate)}, 1, checks)["recommendation"] == "trial"
+    candidate["tool_calls"][0]["arguments"] = '{"id":2}'
+    result = evaluate_replay({"a": (original, candidate)}, 1, checks)
+    assert result["recommendation"] == "keep"
+    assert not next(c["replay"] for c in result["steps"][0]["checks"] if c["kind"] == "arguments")
+    checks["checks"][0]["contains"] = "true"
+    with pytest.raises(ValueError):
+        evaluate_replay({"a": (original, candidate)}, 1, checks)
+
+
+def test_reference_long_answers_and_invalid_tool_arguments():
+    checks = {"checks": [{"action_id": "a", "reference": True}]}
+    a, b = _answer("a" * 500 + "1"), _answer("a" * 500 + "2", "cheap", 0)
+    assert evaluate_replay({"a": (a, b)}, 1, checks)["recommendation"] == "keep"
+    for call in (a, b):
+        call["content"] = None
+        call["tool_calls"] = [{"name": "lookup", "arguments": "broken"}]
+    assert evaluate_replay({"a": (a, b)}, 1, checks)["recommendation"] == "insufficient"
+
+
+def test_shared_failure_calls_for_review():
+    pairs = {"s": (_answer(), _answer("done", "other", 0.001))}
+    checks = {"checks": [{"action_id": "s", "contains": "pending"}]}
+    assert evaluate_replay(pairs, 1, checks)["recommendation"] == "review"

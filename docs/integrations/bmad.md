@@ -99,17 +99,11 @@ gemini --telemetry --telemetry-otlp-endpoint=http://localhost:8000 \
 
 ## Would this epic survive on a cheaper model?
 
-The question BMAD teams actually argue about. Open a story cycle's run (or
-session) in the dashboard and hit **⟳ Replay whole run**: every step
-re-executes on the model you choose - including a free local one - with its
-original inputs, and you get a report card instead of forty transcripts:
-
-> **31 / 38 moments matched** · 7 to read · $0.00 on qwen3 vs $4.12 original
-
-The fumbles are named - *dropped the tools*, *invented tools*, *different
-tools* - which for BMAD usually means a persona that stopped calling its
-file/story tools and started narrating. That's the evidence for keeping
-Opus on `bmad:dev` while moving `bmad:analyst` somewhere cheap.
+Open a story cycle's run or trace and choose **Compare models**. Pick a
+destination and review the estimate before sending any messages. Compare
+answers, tool order and arguments for each persona. If a model describes a
+file edit where the original requested a tool, review that step before
+switching. The comparison uses saved inputs without executing the tools.
 
 ## One card per team, one key for the project
 
