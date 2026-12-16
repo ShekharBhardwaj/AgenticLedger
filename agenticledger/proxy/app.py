@@ -118,7 +118,7 @@ from .otlp_ingest import extract_calls as extract_otlp_calls
 from .otlp_ingest import extract_spans as extract_otlp_spans
 from .otlp_ingest import extract_tool_events as extract_otlp_tool_events
 from .policy import LIST_FIELDS, Policy, check_policies, parse_list, refusal_type
-from .pricing import compute_cost, infer_provider
+from .pricing import infer_provider
 from .ratelimit import RateLimitConfig, RateLimiter
 from .redact import (
     Redactor,
@@ -789,13 +789,18 @@ def create_app(
     def _run_summary(kind: str, run_id: str, run: dict, how: str) -> dict:
         """One run's story in one notification: how it ended, what it did,
         what it cost. The same shape for complete, ended and failed."""
+        missing = run.get("unpriced_calls") or 0
+        cost = f"${(run.get('total_cost_usd') or 0):.2f}"
+        if missing:
+            cost = ("unpriced" if missing == run["call_count"]
+                    else f"{cost} plus {missing} unpriced calls")
         return {
-            "type": kind,
+            "type": kind, "unpriced_calls": missing,
             "message": (
                 f"Run {run_id} {how}: "
                 f"{run.get('iterations') or '?'} iterations, "
                 f"{run['call_count']} calls, "
-                f"${(run.get('total_cost_usd') or 0):.2f}, "
+                f"{cost}, "
                 f"{run.get('flagged_calls') or 0} flagged calls."
             ),
             "run_id": run_id,
@@ -1656,9 +1661,10 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             if not resolved or models_only:
                 continue
             agg = projects.setdefault(resolved, {
-                "project": resolved, "call_count": 0, "session_count": 0,
+                "project": resolved, "call_count": 0, "session_count": 0, "unpriced_calls": 0,
                 "cost_usd": 0.0, "error_count": 0, "blocked_count": 0})
             agg["call_count"] += st["call_count"]
+            agg["unpriced_calls"] += st["unpriced_calls"]
             agg["session_count"] += 1
             agg["cost_usd"] += float(st["cost_usd"] or 0)
             agg["error_count"] += int(st["error_count"] or 0)
@@ -2585,13 +2591,6 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                 )
             raise _ReplayError(502, payload)
         resp = normalize_response(upstream.json(), latency_ms, model)
-        if resp.cost_usd is None:
-            resp.cost_usd = compute_cost(
-                model, resp.tokens_in or 0, resp.tokens_out or 0,
-                cache_read_tokens=resp.cache_read_tokens,
-                cache_write_tokens=resp.cache_write_tokens,
-                provider=provider or "",
-            )
         # The stored replay record carries what was ACTUALLY sent — for a
         # cross-provider replay that is the translated conversation.
         sent_system = body.get("system")
@@ -2935,7 +2934,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             "model_id", "provider", "call_count", "cost_usd", "tokens_in",
             "tokens_out", "cache_read_tokens", "cache_write_tokens",
             "cache_savings_usd", "error_calls", "blocked_calls",
-            "p50_latency_ms", "p95_latency_ms", "p99_latency_ms"
+            "p50_latency_ms", "p95_latency_ms", "p99_latency_ms",
+            "unpriced_calls", "cache_write_1h_tokens", "reasoning_tokens",
         ])
         for m in raw["models"]:
             writer.writerow([
@@ -2952,7 +2952,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                 m.get("blocked_calls"),
                 m.get("p50_latency_ms") if m.get("p50_latency_ms") is not None else "",
                 m.get("p95_latency_ms") if m.get("p95_latency_ms") is not None else "",
-                m.get("p99_latency_ms") if m.get("p99_latency_ms") is not None else ""
+                m.get("p99_latency_ms") if m.get("p99_latency_ms") is not None else "",
+                m.get("unpriced_calls"), m.get("cache_write_1h_tokens"), m.get("reasoning_tokens"),
             ])
 
         return Response(
@@ -3707,7 +3708,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                 filed_run = run_id or attribution.run_id
                 blocked_iteration = _attribution.commit_refusal(
                     attribution, canonical_req, meta)
-                blocked_resp = _empty_response(0)
+                blocked_resp = _refusal_response()
                 apply_capture_policy(canonical_req, blocked_resp, _capture_level, _redactor)
                 filed_meta = {**meta, "run_id": filed_run}
                 if filed_meta.get("iteration") is None and blocked_iteration is not None:
@@ -3933,7 +3934,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                     # Save blocked call with empty response, then reject
                     try:
                         canonical_req = normalize_request(body_json, path)
-                        blocked_resp = _empty_response(0)
+                        blocked_resp = _refusal_response()
                         apply_capture_policy(canonical_req, blocked_resp, _capture_level, _redactor)
                         # "blocked:" prefix (like "partial:") marks this as the
                         # ledger's own refusal, not an upstream failure — so
@@ -4260,6 +4261,11 @@ async def _check_budgets(
     user_id = meta.get("user_id")
     ledger = reservation.ledger if reservation is not None else None
 
+    async def _recorded(key, lookup, *args):
+        if ledger is None:
+            return await lookup(*args)
+        return await ledger.read_spend(key, lookup, *args)
+
     def _held(key) -> float:
         return ledger.held(key) if ledger is not None else 0.0
 
@@ -4272,8 +4278,8 @@ async def _check_budgets(
         return message, retry_after
 
     if budget_session is not None and session_id:
-        spent = await store.get_session_cost(session_id)
         key = ("session", session_id)
+        spent = await _recorded(key, store.get_session_cost, session_id)
         if spent + _held(key) >= budget_session:
             return _refused(
                 f"Session budget of ${budget_session:.4f} exceeded "
@@ -4284,8 +4290,8 @@ async def _check_budgets(
 
     if budget_agent is not None and agent_name:
         since = _today_start_ts()
-        spent = await store.get_agent_cost(agent_name, since)
         key = ("agent", agent_name)
+        spent = await _recorded(key, store.get_agent_cost, agent_name, since)
         if spent + _held(key) >= budget_agent:
             return _refused(
                 f"Agent daily budget of ${budget_agent:.4f} exceeded "
@@ -4296,8 +4302,8 @@ async def _check_budgets(
 
     if budget_user is not None and user_id:
         since = _today_start_ts()
-        spent = await store.get_user_cost(user_id, since)
         key = ("user", user_id)
+        spent = await _recorded(key, store.get_user_cost, user_id, since)
         if spent + _held(key) >= budget_user:
             return _refused(
                 f"User daily budget of ${budget_user:.4f} exceeded "
@@ -4309,8 +4315,8 @@ async def _check_budgets(
     if budget_team is not None:
         team, cap = budget_team
         since = _today_start_ts()
-        spent = await store.get_team_cost(team, since)
         key = ("team", team)
+        spent = await _recorded(key, store.get_team_cost, team, since)
         if spent + _held(key) >= cap:
             return _refused(
                 f"Team daily budget of ${cap:.4f} exceeded "
@@ -4321,8 +4327,8 @@ async def _check_budgets(
 
     if budget_daily is not None:
         since = _today_start_ts()
-        spent = await store.get_period_cost(since)
         key = ("daily", "*")
+        spent = await _recorded(key, store.get_period_cost, since)
         if spent + _held(key) >= budget_daily:
             return _refused(
                 f"Daily budget of ${budget_daily:.4f} exceeded "
@@ -4339,6 +4345,13 @@ def _today_start_ts() -> float:
         hour=0, minute=0, second=0, microsecond=0
     )
     return today.timestamp()
+
+
+def _refusal_response() -> CanonicalResponse:
+    response = _empty_response(0)
+    response.cost_usd = 0.0
+    response.stop_reason = "blocked"
+    return response
 
 
 def _empty_response(latency_ms: float) -> CanonicalResponse:

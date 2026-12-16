@@ -6,12 +6,14 @@ Canonical request:  { messages, tools, model_id, provider, timestamp,
                       system_prompt, temperature, max_tokens, tool_results }
 Canonical response: { content, tool_calls, stop_reason, tokens_in,
                       tokens_out, latency_ms, cost_usd,
-                      cache_read_tokens, cache_write_tokens, thinking }
+                      cache_read_tokens, cache_write_tokens, thinking,
+                      reasoning_tokens, cache_write_1h_tokens }
 
 Token semantics follow the provider's wire format: Anthropic's tokens_in
 EXCLUDES cache reads/writes (they are reported separately), OpenAI's
 tokens_in INCLUDES cached tokens (cache_read_tokens is the cached subset).
-compute_cost() understands both conventions via its provider argument.
+Reasoning tokens are a subset of output. One-hour cache writes are a subset
+of cache_write_tokens. Neither is added to its parent counter.
 
 Never store provider-native formats as source of truth.
 """
@@ -45,6 +47,11 @@ class CanonicalResponse:
     cache_read_tokens: Optional[int] = None
     cache_write_tokens: Optional[int] = None
     thinking: Optional[str] = None
+    reasoning_tokens: Optional[int] = None
+    cache_write_1h_tokens: Optional[int] = None
+    # Transient billing metadata for the stored pricing evidence.
+    pricing_model_id: Optional[str] = None
+    provider_cost_usd: Optional[float] = None
 
 
 def detect_provider(path: str, model: str) -> str:  # noqa: ARG001

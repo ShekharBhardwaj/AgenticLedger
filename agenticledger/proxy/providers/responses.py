@@ -5,8 +5,8 @@ because that is the provider being billed."""
 from typing import Optional
 
 from ..normalize import CanonicalRequest, CanonicalResponse
-from ..pricing import compute_cost
-from .base import build_request, iter_sse_json, sse_stream_error
+from .base import build_request, iter_sse_json, priced_response, sse_stream_error
+from .openai import openai_usage
 
 
 class ResponsesProvider:
@@ -18,7 +18,7 @@ class ResponsesProvider:
     )
 
     def matches_path(self, path: str) -> bool:
-        return "responses" in path
+        return "responses" in path and "openai/deployments/" not in path
 
     binary_stream = False
 
@@ -32,7 +32,7 @@ class ResponsesProvider:
         return False
 
     def matches_response(self, body: dict) -> bool:
-        return body.get("object") == "response" and "output" in body
+        return body.get("object") == "response" and ("output" in body or "usage" in body)
 
     def matches_stream(self, first_chunk: Optional[dict]) -> bool:
         first_type = (first_chunk or {}).get("type")
@@ -82,21 +82,10 @@ class ResponsesProvider:
 
         # response.failed can explicitly return null before usage is known.
         usage = body.get("usage") or {}
-        tokens_in = usage.get("input_tokens")
-        tokens_out = usage.get("output_tokens")
-        cache_read = (usage.get("input_tokens_details") or {}).get("cached_tokens")
-        return CanonicalResponse(
-            content=text,
-            tool_calls=tool_calls or None,
-            stop_reason=body.get("status"),
-            tokens_in=tokens_in,
-            tokens_out=tokens_out,
-            latency_ms=latency_ms,
-            cost_usd=compute_cost(
-                model_id, tokens_in, tokens_out,
-                cache_read_tokens=cache_read, provider="openai",
-            ),
-            cache_read_tokens=cache_read,
+        return priced_response(
+            model_id, body.get("model"), self.name, usage,
+            content=text, tool_calls=tool_calls or None, stop_reason=body.get("status"),
+            latency_ms=latency_ms, **openai_usage(usage, responses=True),
         )
 
     def reconstruct_stream(self, raw: bytes, latency_ms: float, model_id: str) -> CanonicalResponse:
@@ -123,7 +112,7 @@ class ResponsesProvider:
                     text_parts.append(delta)
 
         if final is not None:
-            return self.normalize_response(final, latency_ms, model_id or final.get("model", ""))
+            return self.normalize_response(final, latency_ms, model_id)
 
         return CanonicalResponse(
             content="".join(text_parts) or None,

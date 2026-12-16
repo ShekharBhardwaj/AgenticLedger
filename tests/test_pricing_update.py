@@ -26,6 +26,11 @@ def test_validate_pack_accepts_the_real_schema():
     (lambda p: p["models"]["test-model"].__setitem__("inputs", 1), "unknown keys"),
     (lambda p: p["models"]["test-model"].__setitem__("input", -1), "bad input"),
     (lambda p: p["models"]["test-model"].__setitem__("output", "x"), "bad output"),
+    (lambda p: p["models"]["test-model"].__setitem__("cache_read", float("nan")), "bad cache_read"),
+    (lambda p: p["models"]["test-model"].__setitem__("cache_write", -1), "bad cache_write"),
+    (lambda p: p["models"]["test-model"].__setitem__("output", float("inf")), "bad output"),
+    (lambda p: p["models"]["test-model"].__setitem__("input", True), "bad input"),
+    (lambda p: p["models"].__setitem__("", {"input": 0, "output": 0}), "missing model pattern"),
 ])
 def test_validate_pack_names_the_problem(mutate, needle):
     pack = _good_pack()
@@ -77,3 +82,34 @@ def test_user_packs_override_builtins(tmp_path, monkeypatch):
     finally:
         pricing._PRICES.clear()
         pricing._PRICES.update(saved)
+
+
+def test_invalid_user_pack_is_rejected_before_any_rate_or_source_changes():
+    from pathlib import Path
+
+    directory = Path.home() / ".agenticledger" / "pricing"
+    directory.mkdir(parents=True)
+    pack = {"provider": "test", "models": {
+        "gpt-4.1": {"input": 9, "output": 15},
+        "broken": {"input": 1, "output": 1, "cache_write": -10},
+    }}
+    (directory / "bad.json").write_text(json.dumps(pack))
+    pricing._load_user_packs()
+    assert pricing.lookup_rates("gpt-4.1")["cache_read"] == 0.50
+    assert pricing._SOURCES["gpt-4.1"] == "builtin"
+
+
+def test_read_only_pack_preserves_default_long_and_short_write_rates():
+    from pathlib import Path
+
+    directory = Path.home() / ".agenticledger" / "pricing"
+    directory.mkdir(parents=True)
+    pack = {"provider": "test", "models": {
+        "test-model": {"input": 2, "output": 4, "cache_read": 0.01}
+    }}
+    (directory / "model.json").write_text(json.dumps(pack))
+    pricing._load_user_packs()
+    rates = pricing.lookup_rates("test-model", "anthropic")
+    assert rates["cache_read"] == 0.01
+    assert rates["cache_write"] == 2.5 and rates["cache_write_1h"] == 4
+    assert pricing._SOURCES["test-model"] == "user_pack"

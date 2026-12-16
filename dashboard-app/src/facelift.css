@@ -691,3 +691,35 @@ table.grid, .rtable { background: var(--bg-card); border: 1px solid var(--border
 
 /* ── Agent record bodies (shared by the timeline) ───────────────────────── */
 .activity-pre { margin: 0; padding: 8px 10px; background: var(--bg-panel); border: 1px solid var(--border); border-radius: 6px; font-size: 11.5px; line-height: 16px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow: auto; }
+
+/* Call prices open their recorded usage without preloading every call. */
+.price-link {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline dotted;
+  text-underline-offset: .2em;
+  cursor: pointer;
+}
+.price-link:hover, .price-link[aria-expanded="true"] { color: var(--text); }
+.pricing-evidence {
+  margin: 10px 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-card);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  overflow-x: auto;
+}
+.pricing-evidence .section-heading { flex-wrap: wrap; margin: 0 0 4px; }
+.pricing-evidence table.grid { width: 100%; min-width: 0; }
+.pricing-evidence .grid :is(td, th) { padding: 6px; white-space: normal; }
+.pricing-evidence .grid :is(td, th):not(:first-child) { text-align: right; font-variant-numeric: tabular-nums; }
+.inspector-tabs { flex-wrap: wrap; row-gap: 4px; }
+.ribbon .bar.unpriced {
+  background: repeating-linear-gradient(45deg, var(--text-dim) 0 2px, transparent 2px 4px);
+}

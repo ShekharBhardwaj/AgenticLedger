@@ -1,3 +1,4 @@
+import { recordedCost, summarizeCost } from "./cost";
 import {
   useEffect, useLayoutEffect, useMemo, useRef, useState,
   type KeyboardEvent, type PointerEvent, type CSSProperties,
@@ -212,7 +213,7 @@ function columnTitle(b: Beat): string {
     if (c.tokens_out != null) parts.push(`${fmtNum(c.tokens_out)} written`);
   }
   parts.push(didText(b));
-  parts.push(c.cost_usd == null ? "unpriced" : fmtUsd(c.cost_usd));
+  parts.push(fmtUsd(recordedCost(c)));
   if (b.flags.length) parts.push(`flagged: ${b.flags.map((f) => flagInfo(f).title).join(", ")}`);
   return parts.join(" · ");
 }
@@ -441,8 +442,7 @@ function LaneView({ lane, pos: posIn, playing, peak, peakOut, longest, hasCache,
     return {
       read: upto.reduce((a, b) => a + b.ctx, 0),
       out: upto.reduce((a, b) => a + (b.c.tokens_out ?? 0), 0),
-      cost: upto.reduce((a, b) => a + (b.c.cost_usd ?? 0), 0),
-      unpriced: upto.filter((b) => b.c.cost_usd == null).length,
+      ...summarizeCost(upto.map((b) => b.c)),
     };
   }, [beats, pos]);
 

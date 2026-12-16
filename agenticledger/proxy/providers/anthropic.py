@@ -3,8 +3,21 @@
 from typing import Optional
 
 from ..normalize import CanonicalRequest, CanonicalResponse
-from ..pricing import compute_cost
-from .base import build_request, empty_response, iter_sse_json, sse_stream_error
+from .base import build_request, iter_sse_json, merge_usage, priced_response, sse_stream_error
+
+
+def _message_usage(usage: dict) -> dict:
+    writes = usage.get("cache_creation_input_tokens")
+    detail = usage.get("cache_creation") or {}
+    long_writes = detail.get("ephemeral_1h_input_tokens")
+    short_writes = detail.get("ephemeral_5m_input_tokens")
+    if writes is None and (short_writes is not None or long_writes is not None):
+        writes = (short_writes or 0) + (long_writes or 0)
+    return {
+        "tokens_in": usage.get("input_tokens"), "tokens_out": usage.get("output_tokens"),
+        "cache_read_tokens": usage.get("cache_read_input_tokens"),
+        "cache_write_tokens": writes, "cache_write_1h_tokens": long_writes,
+    }
 
 
 class AnthropicProvider:
@@ -37,10 +50,10 @@ class AnthropicProvider:
     def matches_response(self, body: dict) -> bool:
         count_tokens = ("input_tokens" in body and "content" not in body
                         and "choices" not in body)
-        return count_tokens or (bool(body.get("content")) and not body.get("choices"))
+        return count_tokens or ("content" in body and "choices" not in body)
 
     def matches_stream(self, first_chunk: Optional[dict]) -> bool:
-        return bool(first_chunk) and first_chunk.get("type") is not None
+        return bool(first_chunk) and "choices" not in first_chunk and first_chunk.get("type") is not None
 
     def upstream_default(self) -> Optional[str]:
         return "https://api.anthropic.com"
@@ -91,9 +104,7 @@ class AnthropicProvider:
                 cost_usd=0.0,
             )
 
-        content_blocks = body.get("content")
-        if not content_blocks:
-            return empty_response(latency_ms)
+        content_blocks = body.get("content") or []
         text = next(
             (b["text"] for b in content_blocks if b.get("type") == "text"), None
         )
@@ -107,26 +118,11 @@ class AnthropicProvider:
             if b.get("type") == "tool_use"
         ] or None
 
-        usage = body.get("usage", {})
-        tokens_in = usage.get("input_tokens")
-        tokens_out = usage.get("output_tokens")
-        cache_read = usage.get("cache_read_input_tokens")
-        cache_write = usage.get("cache_creation_input_tokens")
-        return CanonicalResponse(
-            content=text,
-            tool_calls=tool_calls,
-            stop_reason=body.get("stop_reason"),
-            tokens_in=tokens_in,
-            tokens_out=tokens_out,
-            latency_ms=latency_ms,
-            cost_usd=compute_cost(
-                model_id, tokens_in, tokens_out,
-                cache_read_tokens=cache_read, cache_write_tokens=cache_write,
-                provider="anthropic",
-            ),
-            cache_read_tokens=cache_read,
-            cache_write_tokens=cache_write,
-            thinking=thinking,
+        usage = body.get("usage") or {}
+        return priced_response(
+            model_id, body.get("model"), self.name, usage,
+            content=text, tool_calls=tool_calls, stop_reason=body.get("stop_reason"),
+            latency_ms=latency_ms, thinking=thinking, **_message_usage(usage),
         )
 
     def reconstruct_stream(self, raw: bytes, latency_ms: float, model_id: str) -> CanonicalResponse:
@@ -136,21 +132,8 @@ class AnthropicProvider:
         tool_calls: list[dict] = []
         current_tool: Optional[dict] = None
         stop_reason: Optional[str] = None
-        tokens_in: Optional[int] = None
-        tokens_out: Optional[int] = None
-        cache_read: Optional[int] = None
-        cache_write: Optional[int] = None
-
-        def _read_usage(usage: dict) -> None:
-            nonlocal tokens_in, tokens_out, cache_read, cache_write
-            if usage.get("input_tokens") is not None:
-                tokens_in = usage["input_tokens"]
-            if usage.get("output_tokens") is not None:
-                tokens_out = usage["output_tokens"]
-            if usage.get("cache_read_input_tokens") is not None:
-                cache_read = usage["cache_read_input_tokens"]
-            if usage.get("cache_creation_input_tokens") is not None:
-                cache_write = usage["cache_creation_input_tokens"]
+        usage: dict = {}
+        response_model = None
 
         for chunk in iter_sse_json(text):
             event_type = chunk.get("type")
@@ -184,24 +167,16 @@ class AnthropicProvider:
                 delta = chunk.get("delta", {})
                 if delta.get("stop_reason"):
                     stop_reason = delta["stop_reason"]
-                _read_usage(chunk.get("usage", {}))
+                merge_usage(usage, chunk.get("usage"))
 
             elif event_type == "message_start":
-                _read_usage(chunk.get("message", {}).get("usage", {}))
+                message = chunk.get("message") or {}
+                response_model = message.get("model")
+                merge_usage(usage, message.get("usage"))
 
-        return CanonicalResponse(
-            content="".join(text_parts) or None,
-            tool_calls=tool_calls or None,
-            stop_reason=stop_reason,
-            tokens_in=tokens_in,
-            tokens_out=tokens_out,
-            latency_ms=latency_ms,
-            cost_usd=compute_cost(
-                model_id, tokens_in, tokens_out,
-                cache_read_tokens=cache_read, cache_write_tokens=cache_write,
-                provider="anthropic",
-            ),
-            cache_read_tokens=cache_read,
-            cache_write_tokens=cache_write,
-            thinking="".join(thinking_parts) or None,
+        return priced_response(
+            model_id, response_model, self.name, usage,
+            content="".join(text_parts) or None, tool_calls=tool_calls or None,
+            stop_reason=stop_reason, latency_ms=latency_ms,
+            thinking="".join(thinking_parts) or None, **_message_usage(usage),
         )

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Financial accuracy
+- Call details now show the effective model, usage, rate source and price.
+  Unknown costs remain distinct from free calls. Reports, exports, replay
+  totals and notifications identify missing prices.
+- Streaming and buffered usage preserve reasoning and one-hour cache
+  counters. The pricing packs include corrected Sonnet 5, Gemini 2.5 and
+  OpenAI rates. Budget reads retry when an in-flight hold clears during
+  a database read.
+
 ### Performance and history
 - Runs and traces now search and page through the whole ledger. The API
   supports stable cursors alongside offsets. The dashboard fetches a bounded

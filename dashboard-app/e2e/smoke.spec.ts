@@ -465,6 +465,87 @@ test("unknown prices remain explicit in the new metrics and chart", async ({ pag
   await expect(page.locator(".call-cost").filter({ hasText: "Unknown" })).toBeVisible();
 });
 
+test("unpriced run and trace groups stay distinct from recorded zero", async ({ page }) => {
+  for (const kind of ["runs", "sessions"]) {
+    await page.route(`**/api/${kind}?*`, (route) => route.fulfill({ json: [
+      { ...historyRow(kind, 3), unpriced_calls: 1 },
+      { ...historyRow(kind, 2), unpriced_calls: 0 },
+      { ...historyRow(kind, 1), call_count: 2, unpriced_calls: 1, total_cost_usd: 0.000001 },
+    ] }));
+    await page.goto(kind === "runs" ? "/app#/runs" : "/app#/traces");
+    await expect(page.locator(".sidebar .card-cost")).toHaveText([
+      "Unknown cost", "$0.0000", "<$0.0001 + 1 unpriced",
+    ]);
+  }
+});
+
+test("a wholly unpriced trace has no invented spend or price axis", async ({ page }) => {
+  await page.route("**/session/smoke-loop-s1", async (route) => {
+    const response = await route.fetch();
+    const calls = await response.json();
+    for (const call of calls) call.cost_usd = null;
+    await route.fulfill({ response, json: calls });
+  });
+  await page.goto("/app#/traces/smoke-loop-s1");
+  await expect(page.locator(".session-metrics")).toContainText("Unknown cost");
+  await expect(page.locator(".session-metrics")).not.toContainText("$");
+  await expect(page.locator(".cost-axis")).not.toContainText("$");
+  await page.getByRole("tab", { name: "Flow", exact: true }).click();
+  await expect(page.locator(".svg-scroll svg")).toContainText("Unknown cost");
+});
+
+test("run and trace pricing open on demand and keep historical rates distinct", async ({ page }) => {
+  let calls = 0;
+  await page.route("**/explain/*", async (route) => {
+    const response = await route.fetch();
+    const row = await response.json();
+    calls++;
+    row.cost_usd = 0.0012;
+    row.pricing_evidence = calls === 1 ? {
+      source: "user_pack", model_id: row.model_id, pattern: "smoke-price", convention: "anthropic",
+      usage: { input: 100, output: 30, cache_read: 100, cache_write: 90, cache_write_1h: 10, reasoning: 5 },
+      rates: { input: 3, output: 15, cache_read: 0.3, cache_write: 4.5, cache_write_1h: 6 },
+    } : null;
+    await route.fulfill({ response, json: row });
+  });
+  await page.goto("/app#/runs/smoke-loop");
+  const price = page.locator(".runstrip .price-link").first();
+  await expect(price).toBeVisible();
+  expect(calls).toBe(0);
+  await price.click();
+  const evidence = page.getByRole("region", { name: "Recorded usage and pricing" });
+  await expect(evidence).toContainText("smoke-price");
+  await expect(evidence).toContainText("user pack");
+  await expect(evidence).toContainText("Output includes 5 reasoning tokens");
+  await expect(evidence.getByRole("row", { name: /Standard writes/ }).locator("td"))
+    .toHaveText(["Standard writes", "80", "4.5"]);
+  await expect(evidence).toContainText("$0.0012");
+  await page.goto("/app#/traces/smoke-loop-s1");
+  await page.locator(".call-row").first().click();
+  await page.getByRole("tab", { name: "Pricing", exact: true }).click();
+  await expect(evidence).toContainText("no rate snapshot");
+  await expect(evidence).not.toContainText("smoke-price");
+  expect(calls).toBe(2);
+});
+
+test("reports mark unpriced days and withhold incomplete spend shares", async ({ page }) => {
+  const unknown = { call_count: 1, error_calls: 0, blocked_calls: 0, cost_usd: 0, unpriced_calls: 1 };
+  const zero = { ...unknown, unpriced_calls: 0 };
+  await page.route("**/api/reports?*", (route) => route.fulfill({ json: {
+    days: 30, totals: { ...unknown, total_cost_usd: 0, call_count: 2, cache_read_tokens: 1, cache_savings_usd: null },
+    daily: [{ ...unknown, day: "2026-01-01" }, { ...zero, day: "2026-01-02" }],
+    models: [{ ...unknown, model_id: "unpriced" }, { ...zero, model_id: "local" }],
+    teams: [], agents: [], projects: [],
+  } }));
+  await page.goto("/app#/reports");
+  await expect(page.locator(".stats-row .stat").first()).toContainText("1 unpriced");
+  await expect(page.locator(".stats-row .stat").last()).toContainText("Unknown");
+  await expect(page.locator(".ribbon .bar.unpriced")).toHaveCount(1);
+  await expect(page.locator(".model-row").first()).toContainText("Unknown cost");
+  await expect(page.locator(".model-row").last()).toContainText("$0.0000");
+  await expect(page.locator(".model-row").last()).toContainText("unavailable");
+});
+
 test("ceiling validation, saving, blocking and allowing update the real ledger", async ({ page, request }) => {
   await page.goto("/app#/runs/old-batch");
   try {

@@ -102,7 +102,8 @@ export interface BatchJob {
   error?: string | null;
   report?: { replayed: number; matched: number; fumbles: string[];
              skipped: number; failed: number; cancelled: number;
-             original_cost_usd: number; replay_cost_usd: number };
+             original_cost_usd: number | null; replay_cost_usd: number | null;
+             original_unpriced_calls?: number; replay_unpriced_calls?: number };
 }
 
 /** Replay a whole run/session on another model — returns a job to poll. */
@@ -425,7 +426,8 @@ export interface Run {
   session_count: number;
   started_at: string;
   last_call_at: string;
-  total_cost_usd: number;
+  total_cost_usd: number | null;
+  unpriced_calls?: number;
   total_tokens_in: number;
   total_tokens_out: number;
   framework: string | null;
@@ -543,7 +545,8 @@ export interface StepSummary {
   ended_at: string | null;
   duration_ms: number;
   placed_by_time: number;
-  cost_usd: number;
+  cost_usd: number | null;
+  unpriced_calls?: number;
 }
 
 export function getTraceSteps(sessionId: string, signal?: AbortSignal): Promise<{ steps: Step[]; summary: StepSummary }> {
@@ -560,7 +563,8 @@ export interface Iteration {
   session_count: number;
   started_at: string;
   last_call_at: string;
-  cost_usd: number;
+  cost_usd: number | null;
+  unpriced_calls?: number;
   tokens_in: number;
   tokens_out: number;
   cache_read_tokens: number;
@@ -582,6 +586,7 @@ export interface Session {
   total_tokens_in: number | null;
   total_tokens_out: number | null;
   total_cost_usd: number | null;
+  unpriced_calls?: number;
   model_id: string | null;
   agent_name: string | null;
   user_id: string | null;
@@ -777,7 +782,9 @@ function connectLive(): () => void {
 }
 
 export const fmtUsd = (v: number | null | undefined) =>
-  v == null ? "—" : `$${v >= 1 ? v.toFixed(2) : v.toFixed(4)}`;
+  v == null || !Number.isFinite(v) ? "Unknown cost"
+    : v > 0 && v < 0.00005 ? "<$0.0001"
+    : `$${v >= 1 ? v.toFixed(2) : v.toFixed(4)}`;
 
 export const fmtNum = (v: number | null | undefined) =>
   v == null ? "—" : v >= 1_000_000 ? `${(v / 1_000_000).toFixed(1)}M`

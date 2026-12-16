@@ -4,8 +4,22 @@ and most gateways speak. The registry's fallback adapter."""
 from typing import Optional
 
 from ..normalize import CanonicalRequest, CanonicalResponse
-from ..pricing import compute_cost, has_price
-from .base import build_request, empty_response, iter_sse_json, sse_stream_error
+from .base import build_request, iter_sse_json, merge_usage, priced_response, sse_stream_error
+
+
+def openai_usage(usage: dict, *, responses: bool = False) -> dict:
+    """Reasoning is part of output, cached input is part of prompt tokens."""
+    input_key, output_key = (("input_tokens", "output_tokens") if responses
+                             else ("prompt_tokens", "completion_tokens"))
+    inputs = usage.get(input_key + "_details") or {}
+    outputs = usage.get(output_key + "_details") or {}
+    return {
+        "tokens_in": usage.get(input_key), "tokens_out": usage.get(output_key),
+        "reasoning_tokens": outputs.get("reasoning_tokens"),
+        "cache_read_tokens": inputs.get("cached_tokens", usage.get("cache_read_input_tokens")),
+        "cache_write_tokens": inputs.get("cache_write_tokens", usage.get("cache_creation_input_tokens")),
+    }
+
 
 
 class OpenAIProvider:
@@ -34,15 +48,6 @@ class OpenAIProvider:
     def _model_id(self, body: dict, path: str) -> str:
         return body.get("model", "unknown")
 
-    @staticmethod
-    def _effective_model(model_id: str, response_model: Optional[str]) -> str:
-        # Azure requests name a DEPLOYMENT, and the real model id arrives in
-        # the response; prefer it whenever the request's id is not priceable.
-        # For plain OpenAI the request id prices, so nothing changes.
-        if model_id and has_price(model_id):
-            return model_id
-        return response_model or model_id
-
     def matches_response(self, body: dict) -> bool:
         return True  # fallback: choices, or nothing recognizable
 
@@ -68,12 +73,9 @@ class OpenAIProvider:
 
     def normalize_response(self, body: dict, latency_ms: float, model_id: str) -> CanonicalResponse:
         choices = body.get("choices")
-        if not choices:
-            return empty_response(latency_ms)
-        choice = choices[0]
-        msg = choice.get("message", {})
-        content = msg.get("content")
-        model_id = self._effective_model(model_id, body.get("model"))
+        choice = choices[0] if choices else {}
+        msg = choice.get("message") or {}
+        content = msg.get("content", choice.get("text"))
 
         raw_tcs = msg.get("tool_calls") or []
         tool_calls: Optional[list[dict]] = [
@@ -85,26 +87,11 @@ class OpenAIProvider:
             for tc in raw_tcs
         ] or None
 
-        usage = body.get("usage", {})
-        tokens_in = usage.get("prompt_tokens")
-        tokens_out = usage.get("completion_tokens")
-        cache_read = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
-        # LiteLLM forwards Anthropic cache writes under the native key.
-        cache_write = usage.get("cache_creation_input_tokens")
-        return CanonicalResponse(
-            content=content,
-            tool_calls=tool_calls,
-            stop_reason=choice.get("finish_reason"),
-            tokens_in=tokens_in,
-            tokens_out=tokens_out,
-            latency_ms=latency_ms,
-            cost_usd=compute_cost(
-                model_id, tokens_in, tokens_out,
-                cache_read_tokens=cache_read, cache_write_tokens=cache_write,
-                provider="openai",
-            ),
-            cache_read_tokens=cache_read,
-            cache_write_tokens=cache_write,
+        usage = body.get("usage") or {}
+        return priced_response(
+            model_id, body.get("model"), self.name, usage,
+            content=content, tool_calls=tool_calls, stop_reason=choice.get("finish_reason"),
+            latency_ms=latency_ms, **openai_usage(usage),
         )
 
     def reconstruct_stream(self, raw: bytes, latency_ms: float, model_id: str) -> CanonicalResponse:
@@ -112,10 +99,7 @@ class OpenAIProvider:
         text_parts: list[str] = []
         tool_calls: dict[int, dict] = {}  # index → {id, name, arguments}
         stop_reason: Optional[str] = None
-        tokens_in: Optional[int] = None
-        tokens_out: Optional[int] = None
-        cache_read: Optional[int] = None
-        cache_write: Optional[int] = None
+        usage: dict = {}
         response_model: Optional[str] = None
 
         for chunk in iter_sse_json(text):
@@ -126,15 +110,15 @@ class OpenAIProvider:
             choices = chunk.get("choices", [])
             if choices:
                 choice = choices[0]
-                delta = choice.get("delta", {})
+                delta = choice.get("delta") or {}
 
-                if delta.get("content"):
-                    text_parts.append(delta["content"])
+                if content := delta.get("content") or choice.get("text"):
+                    text_parts.append(content)
 
                 if choice.get("finish_reason"):
                     stop_reason = choice["finish_reason"]
 
-                for tc_delta in delta.get("tool_calls", []):
+                for tc_delta in delta.get("tool_calls") or []:
                     idx = tc_delta.get("index", 0)
                     if idx not in tool_calls:
                         tool_calls[idx] = {"id": None, "name": None, "arguments": ""}
@@ -146,29 +130,11 @@ class OpenAIProvider:
                     if fn.get("arguments"):
                         tool_calls[idx]["arguments"] += fn["arguments"]
 
-            usage = chunk.get("usage", {})
-            if usage:
-                tokens_in = usage.get("prompt_tokens")
-                tokens_out = usage.get("completion_tokens")
-                cache_read = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
-                cache_write = usage.get("cache_creation_input_tokens")
+            merge_usage(usage, chunk.get("usage"))
 
-        model_id = self._effective_model(model_id, response_model)
-        return CanonicalResponse(
+        return priced_response(
+            model_id, response_model, self.name, usage,
             content="".join(text_parts) or None,
-            tool_calls=[
-                {"id": tc["id"], "name": tc["name"], "arguments": tc["arguments"]}
-                for tc in tool_calls.values()
-            ] or None,
-            stop_reason=stop_reason,
-            tokens_in=tokens_in,
-            tokens_out=tokens_out,
-            latency_ms=latency_ms,
-            cost_usd=compute_cost(
-                model_id, tokens_in, tokens_out,
-                cache_read_tokens=cache_read, cache_write_tokens=cache_write,
-                provider="openai",
-            ),
-            cache_read_tokens=cache_read,
-            cache_write_tokens=cache_write,
+            tool_calls=list(tool_calls.values()) or None,
+            stop_reason=stop_reason, latency_ms=latency_ms, **openai_usage(usage),
         )

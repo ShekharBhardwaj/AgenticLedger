@@ -68,17 +68,21 @@ def _isolated_pricing(monkeypatch, tmp_path):
     monkeypatch.delenv("AGENTICLEDGER_PRICING_FILE", raising=False)
 
     saved_prices = dict(pricing._PRICES)
+    saved_sources = dict(pricing._SOURCES)
     saved_cache = dict(pricing._CACHE_PRICES)
     saved_warned = set(pricing._unpriced_warned)
     pricing._PRICES.clear()
+    pricing._SOURCES.clear()
     pricing._CACHE_PRICES.clear()
     pricing._unpriced_warned.clear()
     pricing._load_packs()
     yield
     pricing._PRICES.clear()
+    pricing._SOURCES.clear()
     pricing._CACHE_PRICES.clear()
     pricing._unpriced_warned.clear()
     pricing._PRICES.update(saved_prices)
+    pricing._SOURCES.update(saved_sources)
     pricing._CACHE_PRICES.update(saved_cache)
     pricing._unpriced_warned.update(saved_warned)
 

@@ -11,8 +11,7 @@ import json
 from typing import Optional
 
 from ..normalize import CanonicalRequest, CanonicalResponse
-from ..pricing import compute_cost
-from .base import build_request
+from .base import build_request, priced_response
 
 
 def _questions_text(questions: dict) -> str:
@@ -109,15 +108,9 @@ class DecisionsProvider:
         usage = body.get("usage") or {}
         tokens_in = usage.get("input_tokens")
         tokens_out = usage.get("output_tokens")
-        cost = usage.get("cost")
-        if not isinstance(cost, (int, float)):
-            cost = compute_cost(model_id, tokens_in, tokens_out, provider=self.name)
-        return CanonicalResponse(
+        return priced_response(
+            model_id, body.get("model"), self.name, usage,
             content=_answers_text(body.get("answers") or {}) or None,
-            tool_calls=None,
-            stop_reason="end_turn",
-            tokens_in=tokens_in,
-            tokens_out=tokens_out,
-            latency_ms=latency_ms,
-            cost_usd=float(cost) if cost is not None else None,
+            tool_calls=None, stop_reason="end_turn",
+            tokens_in=tokens_in, tokens_out=tokens_out, latency_ms=latency_ms,
         )

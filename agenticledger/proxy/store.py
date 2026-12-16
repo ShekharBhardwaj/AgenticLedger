@@ -26,6 +26,7 @@ from typing import Any, Optional
 
 from .history import Cursor, History, history_sql
 from .normalize import CanonicalRequest, CanonicalResponse
+from .pricing import has_price, price_evidence
 
 _MIGRATION_COLUMNS = [
     ("user_id",          "TEXT"),
@@ -44,6 +45,9 @@ _MIGRATION_COLUMNS = [
     ("error_detail",     "TEXT"),
     ("cache_read_tokens",  "INTEGER"),
     ("cache_write_tokens", "INTEGER"),
+    ("cache_write_1h_tokens", "INTEGER"),
+    ("reasoning_tokens", "INTEGER"),
+    ("pricing_evidence", "TEXT"),
     ("thinking",           "TEXT"),
     ("framework",          "TEXT"),
     ("thread_id",          "TEXT"),
@@ -64,6 +68,8 @@ _RUN_AGGREGATE_COLUMNS_BASE = """
                 run_id,
                 MAX(iteration)                AS iterations,
                 COUNT(*)                      AS call_count,
+                SUM(CASE WHEN cost_usd IS NULL AND COALESCE(error_detail, '') NOT LIKE 'blocked:%'
+                      THEN 1 ELSE 0 END) AS unpriced_calls,
                 COUNT(DISTINCT session_id)    AS session_count,
                 MIN(timestamp)                AS started_at,
                 MAX(timestamp)                AS last_call_at,
@@ -203,6 +209,8 @@ _HISTORY_INDEXES = (
 _SESSION_COLUMNS = f"""
                 session_id,
                 COUNT(*)         AS call_count,
+                SUM(CASE WHEN cost_usd IS NULL AND COALESCE(error_detail, '') NOT LIKE 'blocked:%'
+                      THEN 1 ELSE 0 END) AS unpriced_calls,
                 MIN(timestamp)   AS started_at,
                 MAX(timestamp)   AS last_call_at,
                 SUM(latency_ms)  AS total_latency_ms,
@@ -259,6 +267,8 @@ def _record_deletes(*, user: bool, pg: bool) -> dict[str, str]:
 _ITERATION_AGGREGATE_COLUMNS = f"""
                 iteration,
                 COUNT(*)                      AS call_count,
+                SUM(CASE WHEN cost_usd IS NULL AND COALESCE(error_detail, '') NOT LIKE 'blocked:%'
+                      THEN 1 ELSE 0 END) AS unpriced_calls,
                 COUNT(DISTINCT session_id)    AS session_count,
                 MIN(timestamp)                AS started_at,
                 MAX(timestamp)                AS last_call_at,
@@ -325,10 +335,43 @@ def _report_where(pg: bool, scoped: bool) -> str:
     return "timestamp >= ?" + (" AND session_id IN (SELECT value FROM json_each(?))" if scoped else "")
 
 
+_UNPRICED_CALLS = """
+    SELECT action_id, model_id, provider, tokens_in, tokens_out, cache_read_tokens,
+           cache_write_tokens, cache_write_1h_tokens, reasoning_tokens, pricing_evidence
+    FROM llm_calls WHERE cost_usd IS NULL AND
+        (tokens_in IS NOT NULL OR tokens_out IS NOT NULL OR cache_read_tokens > 0 OR cache_write_tokens > 0)
+"""
+
+
+def _repriced_calls(rows, price) -> list[tuple]:
+    updates = []
+    for row in rows:
+        prior = json.loads(row["pricing_evidence"] or "{}")
+        model = row["model_id"]
+        if not has_price(model):
+            model = prior.get("model_id") or model
+        cost = price(model, row["tokens_in"], row["tokens_out"], row["cache_read_tokens"],
+                     row["cache_write_tokens"], row["provider"],
+                     cache_write_1h_tokens=row["cache_write_1h_tokens"])
+        if cost is None:
+            continue
+        req = CanonicalRequest(messages=[], timestamp=0, model_id=model, provider=row["provider"])
+        resp = CanonicalResponse(
+            content=None, tool_calls=None, stop_reason=None, latency_ms=0, cost_usd=cost,
+            tokens_in=row["tokens_in"], tokens_out=row["tokens_out"],
+            cache_read_tokens=row["cache_read_tokens"], cache_write_tokens=row["cache_write_tokens"],
+            cache_write_1h_tokens=row["cache_write_1h_tokens"], reasoning_tokens=row["reasoning_tokens"],
+        )
+        updates.append((cost, json.dumps(price_evidence(req, resp)), row["action_id"]))
+    return updates
+
+
 def _report_sessions_sql(*, pg: bool, totals: bool, scoped: bool) -> str:
     # A scoped export resolves the same filing keys but has no projects table.
     extra = f"""
-        , COUNT(*) AS call_count, SUM(COALESCE(cost_usd, 0)) AS cost_usd,
+        , COUNT(*) AS call_count,
+          SUM(CASE WHEN cost_usd IS NULL AND COALESCE(error_detail, '') NOT LIKE 'blocked:%'
+                      THEN 1 ELSE 0 END) AS unpriced_calls, SUM(COALESCE(cost_usd, 0)) AS cost_usd,
           {_ERROR_COUNT_SQL} AS error_count,
           SUM(CASE WHEN error_detail LIKE 'blocked:%' THEN 1 ELSE 0 END) AS blocked_count
     """ if totals else ""
@@ -351,12 +394,16 @@ def _report_queries(*, pg: bool, scoped: bool, tz_offset_minutes: int, models_on
         latency = "report_latency(latency_ms)"
     latency += " FILTER (WHERE status_code = 200 AND latency_ms IS NOT NULL) AS latency"
     counts = """
+        SUM(CASE WHEN cost_usd IS NULL AND COALESCE(error_detail, '') NOT LIKE 'blocked:%'
+                      THEN 1 ELSE 0 END) AS unpriced_calls,
         COUNT(*) AS call_count, SUM(COALESCE(cost_usd, 0)) AS cost_usd"""
     tokens = """
         SUM(COALESCE(tokens_in, 0)) AS tokens_in,
         SUM(COALESCE(tokens_out, 0)) AS tokens_out,
         SUM(COALESCE(cache_read_tokens, 0)) AS cache_read_tokens,
-        SUM(COALESCE(cache_write_tokens, 0)) AS cache_write_tokens"""
+        SUM(COALESCE(cache_write_tokens, 0)) AS cache_write_tokens,
+        SUM(COALESCE(cache_write_1h_tokens, 0)) AS cache_write_1h_tokens,
+        SUM(COALESCE(reasoning_tokens, 0)) AS reasoning_tokens"""
     blocked = "SUM(CASE WHEN error_detail LIKE 'blocked:%' THEN 1 ELSE 0 END)"
     errors = f"{_ERROR_COUNT_SQL} AS error_calls, {blocked} AS blocked_calls"
     queries = {"models": f"""
@@ -1250,8 +1297,8 @@ class _SqliteStore(Store):
                  status_code, error_detail,
                  cache_read_tokens, cache_write_tokens, thinking, framework,
                  thread_id, step_index, turn_index, prev_action_id,
-                 run_id, iteration, loop_flags, team)
-            VALUES (?,?,?,?,?, ?,?,?,?,?, ?,?,?, ?,?,?,?,?, ?,?,?, ?,?,?,?, ?,?, ?,?,?,?, ?,?,?,?, ?,?,?,?)
+                 run_id, iteration, loop_flags, team, cache_write_1h_tokens, reasoning_tokens, pricing_evidence)
+            VALUES (?,?,?,?,?, ?,?,?,?,?, ?,?,?, ?,?,?,?,?, ?,?,?, ?,?,?,?, ?,?, ?,?,?,?, ?,?,?,?, ?,?,?,?, ?,?,?)
             """,
             (
                 action_id, session_id, req.timestamp, req.model_id, req.provider,
@@ -1269,6 +1316,8 @@ class _SqliteStore(Store):
                 framework,
                 thread_id, step_index, turn_index, prev_action_id,
                 run_id, iteration, loop_flags, team,
+                resp.cache_write_1h_tokens, resp.reasoning_tokens,
+                json.dumps(price_evidence(req, resp), separators=(",", ":")),
             ),
         )
         await self._db.commit()
@@ -1482,7 +1531,7 @@ class _SqliteStore(Store):
         async with self._db.execute(
             f"""
             SELECT model_id, provider, tokens_in, tokens_out,
-                   cache_read_tokens, cache_write_tokens, cost_usd, status_code
+                   cache_read_tokens, cache_write_tokens, cache_write_1h_tokens, cost_usd, status_code, error_detail
             FROM llm_calls WHERE {scope} = ?
             """,
             (value,),
@@ -1499,20 +1548,12 @@ class _SqliteStore(Store):
                     yield dict(row)
 
     async def reprice_unpriced(self, price) -> int:
-        async with self._db.execute(
-            "SELECT action_id, model_id, provider, tokens_in, tokens_out, "
-            "cache_read_tokens, cache_write_tokens FROM llm_calls "
-            "WHERE cost_usd IS NULL AND (tokens_in IS NOT NULL OR tokens_out IS NOT NULL)"
-        ) as cur:
-            rows = [dict(r) for r in await cur.fetchall()]
-        updates = []
-        for r in rows:
-            cost = price(r["model_id"], r["tokens_in"], r["tokens_out"],
-                         r["cache_read_tokens"], r["cache_write_tokens"], r["provider"] or "")
-            if cost is not None:
-                updates.append((cost, r["action_id"]))
+        async with self._db.execute(_UNPRICED_CALLS) as cur:
+            updates = _repriced_calls(await cur.fetchall(), price)
         if updates:
-            await self._db.executemany("UPDATE llm_calls SET cost_usd = ? WHERE action_id = ?", updates)
+            await self._db.executemany(
+                "UPDATE llm_calls SET cost_usd = ?, pricing_evidence = ? "
+                "WHERE action_id = ? AND cost_usd IS NULL", updates)
             await self._db.commit()
         return len(updates)
 
@@ -2042,10 +2083,12 @@ def _audit_filters(action, actor, target, since, until, before_seq, ph: str):
 
 def _sqlite_row(row) -> dict[str, Any]:
     d = dict(row)
-    for field in ("messages", "tools", "tool_calls", "tool_results"):
+    for field in ("messages", "tools", "tool_calls", "tool_results", "pricing_evidence"):
         if d.get(field):
             d[field] = json.loads(d[field])
     d["timestamp"] = _unix_to_iso(d["timestamp"])
+    if d.get("cost_usd") is None and (d.get("error_detail") or "").startswith("blocked:"):
+        d["cost_usd"] = 0.0  # local refusals before explicit zero-cost storage
     return d
 
 
@@ -2070,7 +2113,7 @@ def _event_only_session_row(d: dict) -> dict[str, Any]:
     started, last = d.get("started_at"), d.get("last_call_at")
     return {
         "session_id": d["session_id"],
-        "call_count": 0,
+        "call_count": 0, "unpriced_calls": 0,
         "event_count": int(d.get("event_count") or 0),
         "started_at": _unix_to_iso(started) if isinstance(started, (int, float)) else started,
         "last_call_at": _unix_to_iso(last) if isinstance(last, (int, float)) else last,
@@ -2376,7 +2419,7 @@ class _PostgresStore(Store):
                      status_code, error_detail,
                      cache_read_tokens, cache_write_tokens, thinking, framework,
                      thread_id, step_index, turn_index, prev_action_id,
-                     run_id, iteration, loop_flags, team)
+                     run_id, iteration, loop_flags, team, cache_write_1h_tokens, reasoning_tokens, pricing_evidence)
                 VALUES
                     ($1,$2,to_timestamp($3),$4,$5,
                      $6::jsonb,$7::jsonb,$8,$9::jsonb,$10,
@@ -2387,7 +2430,7 @@ class _PostgresStore(Store):
                      $26,$27,
                      $28,$29,$30,$31,
                      $32,$33,$34,$35,
-                     $36,$37,$38,$39)
+                     $36,$37,$38,$39,$40,$41,$42)
                 """,
                 action_id,
                 session_id,
@@ -2406,6 +2449,8 @@ class _PostgresStore(Store):
                 framework,
                 thread_id, step_index, turn_index, prev_action_id,
                 run_id, iteration, loop_flags, team,
+                resp.cache_write_1h_tokens, resp.reasoning_tokens,
+                json.dumps(price_evidence(req, resp), separators=(",", ":")),
             )
 
     async def history(self, request: History):
@@ -2624,7 +2669,7 @@ class _PostgresStore(Store):
             rows = await conn.fetch(
                 f"""
                 SELECT model_id, provider, tokens_in, tokens_out,
-                       cache_read_tokens, cache_write_tokens, cost_usd, status_code
+                       cache_read_tokens, cache_write_tokens, cache_write_1h_tokens, cost_usd, status_code, error_detail
                 FROM llm_calls WHERE {scope} = $1
                 """,
                 value,
@@ -2642,18 +2687,11 @@ class _PostgresStore(Store):
 
     async def reprice_unpriced(self, price) -> int:
         async with self._pool.acquire() as conn:
-            rows = await conn.fetch(
-                "SELECT action_id, model_id, provider, tokens_in, tokens_out, "
-                "cache_read_tokens, cache_write_tokens FROM llm_calls "
-                "WHERE cost_usd IS NULL AND (tokens_in IS NOT NULL OR tokens_out IS NOT NULL)")
-            updates = []
-            for r in rows:
-                cost = price(r["model_id"], r["tokens_in"], r["tokens_out"],
-                             r["cache_read_tokens"], r["cache_write_tokens"], r["provider"] or "")
-                if cost is not None:
-                    updates.append((cost, r["action_id"]))
+            updates = _repriced_calls(await conn.fetch(_UNPRICED_CALLS), price)
             if updates:
-                await conn.executemany("UPDATE llm_calls SET cost_usd = $1 WHERE action_id = $2", updates)
+                await conn.executemany(
+                    "UPDATE llm_calls SET cost_usd = $1, pricing_evidence = $2 "
+                    "WHERE action_id = $3 AND cost_usd IS NULL", updates)
         return len(updates)
 
     async def get_run_calls(self, run_id: str) -> list[dict[str, Any]]:
@@ -3148,9 +3186,11 @@ def _pg_row(row) -> dict[str, Any]:
     d = _pg_plain(row)
     # asyncpg hands JSONB back as text; SQLite's shaper parses its JSON
     # columns, so parse here too or the API shape depends on the backend.
-    for field in ("messages", "tools", "tool_calls", "tool_results"):
+    for field in ("messages", "tools", "tool_calls", "tool_results", "pricing_evidence"):
         if isinstance(d.get(field), str):
             d[field] = json.loads(d[field])
+    if d.get("cost_usd") is None and (d.get("error_detail") or "").startswith("blocked:"):
+        d["cost_usd"] = 0.0  # local refusals before explicit zero-cost storage
     return d
 
 

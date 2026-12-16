@@ -1,3 +1,4 @@
+import { amount, costLabel, CostGroup } from "../cost";
 import React from "react";
 import { useEffect, useState } from "react";
 import { downloadReportsCsv, fmtNum, fmtUsd, get, listProjects, liveUpdates, Run } from "../api";
@@ -7,7 +8,8 @@ import ProviderMark from "./ProviderMark";
 interface DailyRow {
   day: string;
   call_count: number;
-  cost_usd: number;
+  cost_usd: number | null;
+  unpriced_calls?: number;
   tokens_in: number;
   tokens_out: number;
   cache_read_tokens: number;
@@ -20,12 +22,13 @@ interface ModelRow {
   model_id: string;
   provider: string | null;
   call_count: number;
-  cost_usd: number;
+  cost_usd: number | null;
+  unpriced_calls?: number;
   tokens_in: number;
   tokens_out: number;
   cache_read_tokens: number;
   cache_write_tokens: number;
-  cache_savings_usd: number;
+  cache_savings_usd: number | null;
   error_calls: number;
   blocked_calls: number;
   p50_latency_ms: number | null;
@@ -36,7 +39,8 @@ interface ModelRow {
 interface TeamRow {
   team: string;
   call_count: number;
-  cost_usd: number;
+  cost_usd: number | null;
+  unpriced_calls?: number;
   session_count: number;
   error_count: number;
   blocked_count: number;
@@ -49,7 +53,8 @@ interface ProjectRow {
   project: string;
   call_count: number;
   session_count: number;
-  cost_usd: number;
+  cost_usd: number | null;
+  unpriced_calls?: number;
   error_count: number;
   blocked_count: number;
 }
@@ -57,7 +62,8 @@ interface ProjectRow {
 interface AgentRow {
   agent_name: string;
   call_count: number;
-  cost_usd: number;
+  cost_usd: number | null;
+  unpriced_calls?: number;
   session_count: number;
   error_calls: number;
   blocked_calls: number;
@@ -95,7 +101,8 @@ function BlockedCell({ n }: { n: number }) {
 interface Report {
   days: number;
   totals: {
-    total_cost_usd: number;
+    total_cost_usd: number | null;
+    unpriced_calls?: number;
     call_count: number;
     error_calls: number;
     blocked_calls: number;
@@ -103,7 +110,7 @@ interface Report {
     tokens_out: number;
     cache_read_tokens: number;
     cache_write_tokens: number;
-    cache_savings_usd: number;
+    cache_savings_usd: number | null;
   };
   daily: DailyRow[];
   models: ModelRow[];
@@ -177,23 +184,24 @@ export default function ReportsView() {
   // Spec 9: the axis is continuous. Zero-fill missing dates only because a
   // successful response established the window; past 31 buckets, aggregate
   // to labeled calendar weeks whose totals equal the daily totals.
+  type Bucket = CostGroup & { day: string; error_calls: number; span?: string };
   const chartBuckets = (() => {
-    if (report.daily.length === 0) return [] as { day: string; cost_usd: number; call_count: number; error_calls: number; span?: string }[];
+    if (report.daily.length === 0) return [] as Bucket[];
     const byDay = new Map(report.daily.map((d) => [d.day, d]));
     const first = report.daily[0].day;
     const last = report.daily[report.daily.length - 1].day;
-    const days: { day: string; cost_usd: number; call_count: number; error_calls: number; span?: string }[] = [];
+    const days: Bucket[] = [];
     const cur = new Date(first + "T00:00:00Z");
     const stop = new Date(last + "T00:00:00Z");
     while (cur <= stop) {
       const key = cur.toISOString().slice(0, 10);
       const d = byDay.get(key);
-      days.push(d ? { day: d.day, cost_usd: d.cost_usd || 0, call_count: d.call_count, error_calls: d.error_calls }
+      days.push(d ? { ...d, unpriced_calls: amount(d) == null ? d.call_count : d.unpriced_calls }
                   : { day: key, cost_usd: 0, call_count: 0, error_calls: 0 });
       cur.setUTCDate(cur.getUTCDate() + 1);
     }
     if (days.length <= 31) return days;
-    const weeks: { day: string; cost_usd: number; call_count: number; error_calls: number; span?: string }[] = [];
+    const weeks: Bucket[] = [];
     for (const d of days) {
       const dt = new Date(d.day + "T00:00:00Z");
       const monday = new Date(dt);
@@ -201,7 +209,9 @@ export default function ReportsView() {
       const wk = monday.toISOString().slice(0, 10);
       const bucket = weeks.find((w) => w.day === wk);
       if (bucket) {
-        bucket.cost_usd += d.cost_usd; bucket.call_count += d.call_count;
+        bucket.cost_usd = (amount(bucket) ?? 0) + (amount(d) ?? 0);
+        bucket.call_count += d.call_count;
+        bucket.unpriced_calls = (bucket.unpriced_calls ?? 0) + (d.unpriced_calls ?? 0);
         bucket.error_calls += d.error_calls; bucket.span = `${bucket.span!.split(" – ")[0]} – ${d.day}`;
       } else {
         weeks.push({ ...d, day: wk, span: `${d.day} – ${d.day}` });
@@ -209,8 +219,9 @@ export default function ReportsView() {
     }
     return weeks;
   })();
-  const weekly = report.daily.length > 31;
-  const maxDay = Math.max(...chartBuckets.map((d) => d.cost_usd || 0), 0.000001);
+  const weekly = chartBuckets[0]?.span != null;
+  const maxDay = Math.max(...chartBuckets.map((d) => amount(d) ?? 0), 0);
+  const scale = amount(t) == null ? "Unknown cost" : fmtUsd(maxDay);
   const cacheUsed = t.cache_read_tokens > 0 || t.cache_write_tokens > 0;
 
   return (
@@ -243,8 +254,9 @@ export default function ReportsView() {
 
       <div className="stats-row">
         <div className="stat">
-          <div className="v">{fmtUsd(t.total_cost_usd)}</div>
-          <div className="l">spend · {report.days}d</div>
+          <div className="v">{fmtUsd(amount(t))}</div>
+          <div className="l">spend · {report.days}d
+            {t.unpriced_calls ? ` · ${t.unpriced_calls} unpriced` : ""}</div>
         </div>
         <div className="stat">
           <div className="v">
@@ -265,29 +277,35 @@ export default function ReportsView() {
         </div>
         {cacheUsed && (
           <div className="stat" title="What your prompt-cache traffic would have cost at full input rates minus what it actually cost. Negative (red) means heavy cache writes were never read back: caching cost more than it saved.">
-            <div className="v" style={{ color: t.cache_savings_usd >= 0 ? "var(--green)" : "var(--red)" }}>
-              {t.cache_savings_usd >= 0 ? "" : "−"}{fmtUsd(Math.abs(t.cache_savings_usd))}
-            </div>
-            <div className="l">{t.cache_savings_usd >= 0 ? "cache saved" : "cache cost extra"}</div>
+            {t.cache_savings_usd == null ? <>
+              <div className="v">Unknown</div><div className="l">cache savings</div>
+            </> : <>
+              <div className="v" style={{ color: t.cache_savings_usd >= 0 ? "var(--green)" : "var(--red)" }}>
+                {t.cache_savings_usd >= 0 ? "" : "−"}{fmtUsd(Math.abs(t.cache_savings_usd))}
+              </div>
+              <div className="l">{t.cache_savings_usd >= 0 ? "cache saved" : "cache cost extra"}</div>
+            </>}
           </div>
         )}
       </div>
 
+      <p className="muted">Spend sums recorded call costs. Open a trace and select Pricing on a call to check its usage and rates.
+        {!!t.unpriced_calls && " Unpriced calls are excluded from the totals."}</p>
       {report.daily.length > 0 && (
         <>
           <div className="section-title"
                title="a continuous axis: days without spend show as zero; a red dot marks errors">
             {weekly ? "Spend per week" : "Spend per day"} ({tzOffset === 0 ? "UTC" : "your local time"})
           </div>
-          <div className="ribbon-scale">tallest bar = {fmtUsd(maxDay)}{weekly ? "/week" : "/day"}</div>
+          <div className="ribbon-scale">tallest bar = {scale}{weekly ? "/week" : "/day"}</div>
           <div className="ribbon" role="img"
-               aria-label={`${weekly ? "Weekly" : "Daily"} recorded spend, tallest ${fmtUsd(maxDay)}`}>
+               aria-label={`${weekly ? "Weekly" : "Daily"} recorded spend, tallest ${scale}`}>
             {chartBuckets.map((d) => (
               <div
                 key={d.day}
-                className={`bar ${d.error_calls ? "errored" : ""}`}
-                style={{ height: `${Math.max((100 * (d.cost_usd || 0)) / maxDay, d.call_count ? 3 : 1)}%` }}
-                title={`${d.span ?? d.day}: ${fmtUsd(d.cost_usd)}, ${d.call_count} calls`
+                className={`bar ${amount(d) == null ? "unpriced" : ""} ${d.error_calls ? "errored" : ""}`}
+                style={{ height: `${Math.max((100 * (amount(d) ?? 0)) / (maxDay || 1), d.call_count ? 3 : 1)}%` }}
+                title={`${d.span ?? d.day}: ${costLabel(d)}, ${d.call_count} calls`
                        + (d.error_calls ? ` (${d.error_calls} errored)` : "")}
               />
             ))}
@@ -302,7 +320,7 @@ export default function ReportsView() {
             <table className="rtable"><tbody>
               {chartBuckets.filter((d) => d.call_count > 0).map((d) => (
                 <tr key={d.day}><td className="mono">{d.span ?? d.day}</td>
-                  <td className="num">{fmtUsd(d.cost_usd)}</td>
+                  <td className="num">{costLabel(d)}</td>
                   <td className="num">{fmtNum(d.call_count)} calls</td>
                   <td className="num">{d.error_calls ? `${d.error_calls} errored` : ""}</td></tr>
               ))}
@@ -323,7 +341,8 @@ export default function ReportsView() {
         </button>
       </div>
       {(() => {
-        const denom = report.models.reduce((a, m) => a + (m.cost_usd || 0), 0);
+        const denom = report.models.some((m) => m.unpriced_calls || amount(m) == null)
+          ? 0 : report.models.reduce((a, m) => a + (amount(m) ?? 0), 0);
         return (
           <table className="rtable money-first">
             <thead>
@@ -347,8 +366,8 @@ export default function ReportsView() {
                         <ProviderMark provider={m.provider} model={m.model_id} />
                         {m.model_id}
                       </td>
-                      <td className="num">{fmtUsd(m.cost_usd)}</td>
-                      <td className="num">{denom > 0 ? `${(100 * (m.cost_usd || 0) / denom).toFixed(1)}%` : "unavailable"}</td>
+                      <td className="num">{costLabel(m)}</td>
+                      <td className="num">{denom > 0 ? `${(100 * (amount(m) ?? 0) / denom).toFixed(1)}%` : "unavailable"}</td>
                       <ErrorCell n={m.error_calls} />
                       <BlockedCell n={m.blocked_calls} />
                       <td className="num expand-cell">
@@ -366,8 +385,8 @@ export default function ReportsView() {
                           {" · "}tokens {fmtNum(m.tokens_in)} in / {fmtNum(m.tokens_out)} out
                           {" · "}cache {fmtNum(m.cache_read_tokens)} read / {fmtNum(m.cache_write_tokens)} written
                           {" · "}<span title="what cached traffic would have cost at full input rates minus what it actually cost, against that baseline; can validly exceed spend"
-                                  style={{ color: m.cache_savings_usd > 0 ? "var(--green)" : m.cache_savings_usd < 0 ? "var(--red)" : undefined }}>
-                            {m.cache_savings_usd > 0 ? `net cache savings ${fmtUsd(m.cache_savings_usd)}`
+                                  style={{ color: m.cache_savings_usd == null ? undefined : m.cache_savings_usd > 0 ? "var(--green)" : m.cache_savings_usd < 0 ? "var(--red)" : undefined }}>
+                            {m.cache_savings_usd == null ? "cache savings unknown" : m.cache_savings_usd > 0 ? `net cache savings ${fmtUsd(m.cache_savings_usd)}`
                               : m.cache_savings_usd < 0 ? `cache cost extra ${fmtUsd(Math.abs(m.cache_savings_usd))}`
                               : "no cache effect"}
                           </span>
@@ -402,11 +421,11 @@ export default function ReportsView() {
                   <ErrorCell n={t2.error_count} />
                   <BlockedCell n={t2.blocked_count} />
                   <td>{fmtNum(t2.session_count)}</td>
-                  <td>{fmtUsd(t2.cost_usd)}</td>
+                  <td>{costLabel(t2)}</td>
                   <td>
                     {t2.budget_daily == null ? "—" : (
                       <span style={{ color: t2.over_budget ? "var(--amber)" : undefined }}>
-                        {fmtUsd(t2.spent_today ?? 0)} / {fmtUsd(t2.budget_daily)} today
+                        {fmtUsd(t2.spent_today)} / {fmtUsd(t2.budget_daily)} today
                         {t2.over_budget ? " · blocked" : ""}
                       </span>
                     )}
@@ -437,7 +456,7 @@ export default function ReportsView() {
                   <ErrorCell n={p.error_count} />
                   <BlockedCell n={p.blocked_count} />
                   <td>{fmtNum(p.session_count)}</td>
-                  <td>{fmtUsd(p.cost_usd)}</td>
+                  <td>{costLabel(p)}</td>
                 </tr>
               ))}
             </tbody>
@@ -463,7 +482,7 @@ export default function ReportsView() {
               <BlockedCell n={a.blocked_calls} />
               <LatencyCell r={a} />
               <td>{fmtNum(a.session_count)}</td>
-              <td>{fmtUsd(a.cost_usd)}</td>
+              <td>{costLabel(a)}</td>
             </tr>
           ))}
         </tbody>

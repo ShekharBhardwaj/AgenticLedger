@@ -1,5 +1,6 @@
+import { costLabel } from "./cost";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AgentMatch, Call, fmtUsd, get, getPage, plural, Run, Session } from "./api";
+import { AgentMatch, Call, get, getPage, plural, Run, Session } from "./api";
 import ProviderMark from "./views/ProviderMark";
 
 /** One bar over everything the ledger knows. Cmd+K (Ctrl+K) opens it;
@@ -208,7 +209,7 @@ export default function CommandPalette({ onClose, onGoTab, onOpenRun, onOpenTrac
                   <span className="palette-kind">≡</span>
                   <span className="palette-text">{item.session.label || item.session.session_id}</span>
                   {item.session.agent_name && <span className="badge fw">{item.session.agent_name}</span>}
-                  <span className="palette-meta mono">{fmtUsd(item.session.total_cost_usd)}</span>
+                  <span className="palette-meta mono">{costLabel(item.session)}</span>
                 </>}
                 {item.kind === "agent" && <>
                   <span className="palette-kind">A</span>

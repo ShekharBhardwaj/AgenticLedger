@@ -1,3 +1,4 @@
+import { amount, costLabel } from "../cost";
 import { useEffect, useState } from "react";
 import { Call, fmtNum, fmtTime, fmtUsd, get, getRunCalls, Iteration, Run, RunCall } from "../api";
 import { LabelMark } from "../LabelMarks";
@@ -335,9 +336,11 @@ interface Row {
   b: number | null;
   fmt: (v: number) => string;
   lowerIsBetter?: boolean;
+  costs?: [Run | null, Run | null];
 }
 
 function DeltaCell({ row }: { row: Row }) {
+  if (row.costs?.some((run) => run?.unpriced_calls)) return <td>Incomplete pricing</td>;
   if (row.a == null || row.b == null) return <td>—</td>;
   const d = row.b - row.a;
   // "=" whenever the delta is invisible at display precision — a signed
@@ -368,9 +371,9 @@ function Ribbon({ id, run, iterations, maxCost, onOpenSession }: {
         {iterations.map((it) => (
           <div
             key={String(it.iteration)}
-            className={`bar ${it.error_calls ? "errored" : it.blocked_calls ? "blocked" : it.flagged_calls ? "flagged" : ""}`}
-            style={{ height: `${Math.max((100 * (it.cost_usd || 0)) / maxCost, 3)}%` }}
-            title={`iteration ${it.iteration}: ${fmtUsd(it.cost_usd)}, ${it.call_count} calls`}
+            className={`bar ${amount(it) == null ? "unpriced" : ""} ${it.error_calls ? "errored" : it.blocked_calls ? "blocked" : it.flagged_calls ? "flagged" : ""}`}
+            style={{ height: `${Math.max((100 * (amount(it) ?? 0)) / maxCost, 3)}%` }}
+            title={`iteration ${it.iteration}: ${costLabel(it)}, ${it.call_count} calls`}
             onClick={() => it.session_id && onOpenSession(it.session_id)}
           />
         ))}
@@ -392,13 +395,15 @@ export default function CompareView({ a, b, onClose, onSwap, onOpenSession }: {
 
   // One shared scale so bar heights are comparable across the two runs.
   const maxCost = Math.max(
-    ...ra.iterations.map((i) => i.cost_usd || 0),
-    ...rb.iterations.map((i) => i.cost_usd || 0),
+    ...ra.iterations.map((i) => amount(i) ?? 0),
+    ...rb.iterations.map((i) => amount(i) ?? 0),
     0.000001,
   );
 
   const rows: Row[] = [
-    { label: "total cost", a: ra.detail?.total_cost_usd ?? null, b: rb.detail?.total_cost_usd ?? null, fmt: fmtUsd, lowerIsBetter: true },
+    { label: "total cost", costs: [ra.detail, rb.detail],
+      a: ra.detail ? amount(ra.detail) : null, b: rb.detail ? amount(rb.detail) : null,
+      fmt: fmtUsd, lowerIsBetter: true },
     // Structural metrics describe a run's SHAPE, not its quality — a
     // 1-iteration ReAct run is not "better" than a 3-iteration Ralph run.
     // Only judgment metrics (money, time, flags) carry delta colors.
@@ -458,8 +463,8 @@ export default function CompareView({ a, b, onClose, onSwap, onOpenSession }: {
           {rows.map((row) => (
             <tr key={row.label}>
               <td>{row.label}</td>
-              <td>{row.a == null ? "—" : row.fmt(row.a)}</td>
-              <td>{row.b == null ? "—" : row.fmt(row.b)}</td>
+              <td>{row.costs?.[0] ? costLabel(row.costs[0]) : row.a == null ? "—" : row.fmt(row.a)}</td>
+              <td>{row.costs?.[1] ? costLabel(row.costs[1]) : row.b == null ? "—" : row.fmt(row.b)}</td>
               <DeltaCell row={row} />
             </tr>
           ))}

@@ -403,6 +403,8 @@ Every LLM call is stored with:
 |---|---|
 | `action_id` | UUID assigned at interception time |
 | `session_id` | Run grouping (from header) |
+| `pricing_evidence` | Effective model, rate source, token quantities and recorded charge on new calls. See [pricing](docs/pricing.md). |
+| `reasoning_tokens`, `cache_write_1h_tokens` | Optional subsets of output and cache writes. Each is billed once. |
 | `timestamp` | When the call was made |
 | `model_id` | Model used |
 | `provider` | `openai` or `anthropic` |

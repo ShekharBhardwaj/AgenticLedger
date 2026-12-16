@@ -61,6 +61,28 @@ class ReservationLedger:
 
     def __init__(self) -> None:
         self._held: dict[Key, float] = {}
+        self._reading: dict[Key, set] = {}
+
+    async def read_spend(self, key: Key, lookup, *args) -> float:
+        """Retry a stale DB snapshot if a hold cleared during the read.
+
+        A capture can commit after SELECT takes its snapshot and release its
+        hold before SELECT returns. In that case neither the snapshot nor
+        the remaining holds includes the call. Track only active reads.
+        """
+        while True:
+            readers = self._reading.setdefault(key, set())
+            token = object()
+            readers.add(token)
+            try:
+                spent = await lookup(*args)
+                if self._reading.get(key) is readers:
+                    return spent
+            finally:
+                readers.remove(token)
+                if not readers and self._reading.get(key) is readers:
+                    self._reading.pop(key)
+
 
     def held(self, key: Key) -> float:
         return self._held.get(key, 0.0)
@@ -76,6 +98,7 @@ class ReservationLedger:
             return
         reservation.released = True
         for key in reservation.keys:
+            self._reading.pop(key, None)
             left = self.held(key) - reservation.amount
             if left <= 1e-12:
                 self._held.pop(key, None)

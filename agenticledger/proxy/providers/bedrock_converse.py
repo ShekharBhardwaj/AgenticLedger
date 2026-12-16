@@ -34,9 +34,8 @@ from contextlib import suppress
 from typing import Iterator, Optional
 
 from ..normalize import CanonicalRequest, CanonicalResponse
-from ..pricing import compute_cost
 from . import eventstream
-from .base import build_request, empty_response
+from .base import build_request, empty_response, merge_usage, priced_response
 from .bedrock import _MARKER
 
 
@@ -136,24 +135,17 @@ class BedrockConverseProvider:
 
     def _finish(self, *, text, tool_calls, stop_reason, usage, latency_ms,
                 model_id) -> CanonicalResponse:
-        tokens_in = usage.get("inputTokens")
-        tokens_out = usage.get("outputTokens")
-        cache_read = usage.get("cacheReadInputTokens")
-        cache_write = usage.get("cacheWriteInputTokens")
-        return CanonicalResponse(
-            content=text,
-            tool_calls=tool_calls or None,
-            stop_reason=stop_reason,
-            tokens_in=tokens_in,
-            tokens_out=tokens_out,
-            latency_ms=latency_ms,
-            cost_usd=compute_cost(
-                model_id, tokens_in, tokens_out,
-                cache_read_tokens=cache_read, cache_write_tokens=cache_write,
-                provider="anthropic",  # Converse counts cache traffic apart, as Anthropic does
-            ),
-            cache_read_tokens=cache_read,
-            cache_write_tokens=cache_write,
+        details = usage.get("cacheDetails") or []
+        long_writes = sum(d["inputTokens"] for d in details if d.get("ttl") == "1h")
+        writes = usage.get("cacheWriteInputTokens")
+        if writes is None and details:
+            writes = sum(d["inputTokens"] for d in details)
+        return priced_response(
+            model_id, None, self.name, usage,
+            content=text, tool_calls=tool_calls or None, stop_reason=stop_reason,
+            latency_ms=latency_ms, tokens_in=usage.get("inputTokens"),
+            tokens_out=usage.get("outputTokens"), cache_read_tokens=usage.get("cacheReadInputTokens"),
+            cache_write_tokens=writes, cache_write_1h_tokens=long_writes if details else None,
         )
 
     def normalize_response(self, body: dict, latency_ms: float, model_id: str) -> CanonicalResponse:
@@ -214,7 +206,7 @@ class BedrockConverseProvider:
             elif etype == "messageStop":
                 stop_reason = body.get("stopReason")
             elif etype == "metadata":
-                usage = body.get("usage") or usage
+                merge_usage(usage, body.get("usage"))
         if not text_parts and not tool_calls and not usage:
             return empty_response(latency_ms)
         return self._finish(text="".join(text_parts) or None, tool_calls=tool_calls,

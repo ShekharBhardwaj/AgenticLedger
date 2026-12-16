@@ -495,6 +495,9 @@ def build_steps(calls: list[dict], events: list[dict], tool_executions: list[dic
     t0s = [s["t0"] for s in steps.values()]
     summary = {
         "steps": len(out),
+        "call_count": counts.get("call", 0),
+        "unpriced_calls": sum(r["kind"] == "call" and r["cost_usd"] is None
+                              and r["status"] != "blocked" for r in out),
         "kinds": counts,
         "sources": sorted(sources),
         "started_at": _iso(min(t0s)) if t0s else None,

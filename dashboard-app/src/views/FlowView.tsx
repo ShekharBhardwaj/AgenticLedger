@@ -1,4 +1,5 @@
-import { plural, Call, fmtUsd } from "../api";
+import { costLabel, recordedCost } from "../cost";
+import { plural, Call } from "../api";
 
 const PALETTE = ["#4ea1ff", "#a371f7", "#3fb950", "#d29922", "#f778ba", "#39c5bb", "#e3b341", "#7ee787"];
 
@@ -13,6 +14,7 @@ interface Node {
   name: string;
   calls: number;
   cost: number;
+  unpriced: number;
   latency: number;
   layer: number;
   slot: number;
@@ -35,14 +37,16 @@ export default function FlowView({ calls }: { calls: Call[] }) {
 
   for (const c of calls) {
     const name = c.agent_name ?? "unattributed";
-    const node = nodes.get(name) ?? { name, calls: 0, cost: 0, latency: 0, layer: 0, slot: 0 };
+    const node = nodes.get(name) ?? { name, calls: 0, cost: 0, unpriced: 0, latency: 0, layer: 0, slot: 0 };
     node.calls += 1;
-    node.cost += c.cost_usd ?? 0;
+    const price = recordedCost(c);
+    if (price == null) node.unpriced++;
+    else node.cost += price;
     node.latency += c.latency_ms ?? 0;
     nodes.set(name, node);
     if (c.handoff_from && c.handoff_to && c.handoff_from !== c.handoff_to) {
       for (const end of [c.handoff_from, c.handoff_to]) {
-        if (!nodes.has(end)) nodes.set(end, { name: end, calls: 0, cost: 0, latency: 0, layer: 0, slot: 0 });
+        if (!nodes.has(end)) nodes.set(end, { name: end, calls: 0, cost: 0, unpriced: 0, latency: 0, layer: 0, slot: 0 });
       }
       const key = `${c.handoff_from}→${c.handoff_to}`;
       edgeCount.set(key, (edgeCount.get(key) ?? 0) + 1);
@@ -119,7 +123,7 @@ export default function FlowView({ calls }: { calls: Call[] }) {
     byLayer.set(n.layer, [...(byLayer.get(n.layer) ?? []), n]);
   }
 
-  const BOX_W = 158, BOX_H = 60, GAP_X = 210, GAP_Y = 84, PAD = 24;
+  const BOX_W = 213, BOX_H = 60, GAP_X = 265, GAP_Y = 84, PAD = 24;
   const px = (n: Node) => PAD + n.layer * GAP_X;
   const py = (n: Node) => PAD + n.slot * GAP_Y;
   const W = PAD * 2 + (Math.max(...[...nodes.values()].map((n) => n.layer)) + 1) * GAP_X - (GAP_X - BOX_W);
@@ -196,7 +200,9 @@ export default function FlowView({ calls }: { calls: Call[] }) {
               {n.name.length > 15 ? n.name.slice(0, 14) + "…" : n.name}
             </text>
             <text x={px(n) + 14} y={py(n) + 40} fill="var(--text-dim)" fontSize="10" fontFamily="var(--mono)">
-              {plural(n.calls, "call")} · {fmtUsd(n.cost)}
+              {plural(n.calls, "call")}{n.calls > 0 && ` · ${costLabel({
+                cost_usd: n.cost, call_count: n.calls, unpriced_calls: n.unpriced,
+              })}`}
             </text>
             <text x={px(n) + 14} y={py(n) + 52} fill="var(--text-dim)" fontSize="10" fontFamily="var(--mono)">
               avg {n.calls ? Math.round(n.latency / n.calls) : 0}ms

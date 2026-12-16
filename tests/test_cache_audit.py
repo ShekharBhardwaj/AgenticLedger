@@ -40,6 +40,16 @@ def test_well_cached_says_you_are_fine():
     assert abs(result["received_usd"] - round(6000 * 2.7 / 1_000_000, 4)) < 1e-9
 
 
+def test_mixed_cache_lifetimes_and_unpriced_reads_are_distinct():
+    writes = {**_call(writes=3000), "cache_write_1h_tokens": 1000}
+    result = audit_run([writes, _call(reads=3000)])
+    assert result["received_usd"] == 0.0081
+    assert result["write_premium_usd"] == 0.0045
+    assert result["net_savings_usd"] == 0.0036
+    unknown = audit_run([writes, _call(reads=3000, model="unknown-model")])
+    assert unknown["received_usd"] is None and unknown["net_savings_usd"] is None
+
+
 def test_unstable_opening_shows_the_divergence():
     a = _call(system="run at 08:00 · " + BIG)
     b = _call(system="run at 08:05 · " + BIG)

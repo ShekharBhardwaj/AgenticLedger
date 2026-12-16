@@ -342,6 +342,8 @@ def finish_replay(job):
     scored = [st for st in steps if st.get("score")]
     job["report"] = {
         "replayed": len(scored),
+        "original_unpriced_calls": sum(st.get("original_cost_usd") is None for st in steps),
+        "replay_unpriced_calls": sum(st.get("replay_cost_usd") is None for st in scored),
         "matched": sum(1 for st in scored if st["score"]["match"]),
         "fumbles": [st["original_action_id"] for st in scored if not st["score"]["match"]],
         "skipped": sum(st["status"] == "skipped" for st in steps),

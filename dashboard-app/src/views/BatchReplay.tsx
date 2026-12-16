@@ -1,6 +1,7 @@
+import { costLabel } from "../cost";
 import { useEffect, useRef, useState } from "react";
 import {
-  BatchJob, fmtUsd, getReplayJob, listReplayJobs, replayModels, replayTargets,
+  BatchJob, getReplayJob, listReplayJobs, replayModels, replayTargets,
   ReplayTarget, startBatchReplay,
 } from "../api";
 
@@ -170,8 +171,12 @@ export default function BatchReplay({ scope, refId, onOpenSession, numberOf }: {
             move as the original. Nothing was executed.
           </div>
           <div className="muted">
-            cost: {fmtUsd(report.replay_cost_usd)} on {job!.model} vs{" "}
-            {fmtUsd(report.original_cost_usd)} original
+            {report.replayed > 0 && <>{costLabel({
+              cost_usd: report.replay_cost_usd, call_count: report.replayed, unpriced_calls: report.replay_unpriced_calls,
+            })} on {job!.model} vs{" "}</>}
+            {costLabel({
+              cost_usd: report.original_cost_usd, call_count: job!.steps.length, unpriced_calls: report.original_unpriced_calls,
+            })} original
             {onOpenSession && report.replayed > 0 && (
               <>
                 {" · "}

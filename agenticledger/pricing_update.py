@@ -10,6 +10,7 @@ installed; a bad or truncated response changes nothing.
 """
 
 import json
+import math
 import sys
 import urllib.request
 from pathlib import Path
@@ -25,6 +26,14 @@ class PackValidationError(ValueError):
     pass
 
 
+def valid_rate(value) -> bool:
+    """A JSON number that can safely serve as a nonnegative rate."""
+    try:
+        return type(value) in (int, float) and value >= 0 and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def validate_pack(name: str, pack: dict) -> int:
     """The same strictness the test suite applies to the repo's packs.
     Returns the model count; raises with the exact problem named."""
@@ -35,6 +44,8 @@ def validate_pack(name: str, pack: dict) -> int:
         raise PackValidationError(f"{name}: no models")
     for pattern, spec in models.items():
         where = f"{name}: {pattern!r}"
+        if not isinstance(pattern, str) or not pattern.strip():
+            raise PackValidationError(f"{where}: missing model pattern")
         if pattern != pattern.lower():
             raise PackValidationError(f"{where}: patterns are lowercase")
         if not isinstance(spec, dict):
@@ -42,8 +53,10 @@ def validate_pack(name: str, pack: dict) -> int:
         unknown = set(spec) - _ALLOWED_MODEL_KEYS
         if unknown:
             raise PackValidationError(f"{where}: unknown keys {sorted(unknown)}")
-        for key in ("input", "output"):
-            if not isinstance(spec.get(key), (int, float)) or spec[key] < 0:
+        for key in ("input", "output", "cache_read", "cache_write"):
+            if key.startswith("cache_") and key not in spec:
+                continue
+            if not valid_rate(spec.get(key)):
                 raise PackValidationError(f"{where}: bad {key}")
     return len(models)
 

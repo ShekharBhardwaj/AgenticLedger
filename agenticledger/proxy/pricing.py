@@ -28,17 +28,30 @@ import logging
 import os
 from typing import Optional
 
+from ..pricing_update import valid_rate, validate_pack
+from .normalize import CanonicalRequest, CanonicalResponse
+
 logger = logging.getLogger(__name__)
 
 # Prices per million tokens, loaded from agenticledger/pricing_data/*.json.
 _PRICES: dict[str, tuple[float, float]] = {}
+_SOURCES: dict[str, str] = {}
 
 # (cache_read_per_million, cache_write_per_million) in USD — explicit entries
 # only; models without one fall back to provider-convention multipliers in
 # compute_cost(). Populated from packs and 4-element pricing overrides.
-_CACHE_PRICES: dict[str, tuple[float, float]] = {}
+_CACHE_PRICES: dict[str, tuple[Optional[float], Optional[float]]] = {}
 
-_PACK_KEYS = {"input", "output", "cache_read", "cache_write", "note"}
+
+def _apply_pack(entry, source: str) -> None:
+    pack = json.loads(entry.read_text())
+    validate_pack(entry.name, pack)  # validate the whole pack before changing any rates
+    for pattern, spec in pack["models"].items():
+        _PRICES[pattern] = (float(spec["input"]), float(spec["output"]))
+        _SOURCES[pattern] = source
+        _CACHE_PRICES.pop(pattern, None)
+        if "cache_read" in spec or "cache_write" in spec:
+            _CACHE_PRICES[pattern] = (spec.get("cache_read"), spec.get("cache_write"))
 
 
 def _load_packs() -> None:
@@ -56,14 +69,7 @@ def _load_packs() -> None:
         if not entry.name.endswith(".json"):
             continue
         try:
-            pack = json.loads(entry.read_text())
-            for pattern, spec in pack.get("models", {}).items():
-                _PRICES[pattern.lower()] = (float(spec["input"]), float(spec["output"]))
-                if "cache_read" in spec or "cache_write" in spec:
-                    _CACHE_PRICES[pattern.lower()] = (
-                        float(spec.get("cache_read", 0.0)),
-                        float(spec.get("cache_write", 0.0)),
-                    )
+            _apply_pack(entry, "builtin")
         except Exception as exc:
             logger.warning("pricing pack %s could not be loaded: %s", entry.name, exc)
 
@@ -82,14 +88,7 @@ def _load_user_packs() -> None:
         return
     for entry in sorted(user_dir.glob("*.json")):
         try:
-            pack = json.loads(entry.read_text())
-            for pattern, spec in pack.get("models", {}).items():
-                _PRICES[pattern.lower()] = (float(spec["input"]), float(spec["output"]))
-                if "cache_read" in spec or "cache_write" in spec:
-                    _CACHE_PRICES[pattern.lower()] = (
-                        float(spec.get("cache_read", 0.0)),
-                        float(spec.get("cache_write", 0.0)),
-                    )
+            _apply_pack(entry, "user_pack")
         except Exception as exc:
             logger.warning("user pricing pack %s could not be loaded: %s",
                            entry.name, exc)
@@ -102,14 +101,30 @@ _CACHE_READ_MULT  = {"anthropic": 0.10, "openai": 0.50}
 _CACHE_WRITE_MULT = {"anthropic": 1.25, "openai": 0.0}
 
 
-def _load_overrides() -> None:
-    """Merge user-supplied pricing overrides into _PRICES at startup."""
-    overrides: dict[str, list] = {}
+def _apply_overrides(overrides: dict) -> None:
+    if not isinstance(overrides, dict):
+        raise ValueError("expected a model-to-rates object")
+    for model, values in overrides.items():
+        if not (model.strip() and isinstance(values, list) and len(values) in (2, 4)
+                and all(valid_rate(v) for v in values)):
+            logger.warning("Invalid pricing entry %r: expected two or four finite, "
+                           "nonnegative rates", model)
+            continue
+        pattern = model.lower()
+        _PRICES[pattern] = (float(values[0]), float(values[1]))
+        _SOURCES[pattern] = "override"
+        if len(values) == 4:
+            _CACHE_PRICES[pattern] = (float(values[2]), float(values[3]))
+        else:
+            _CACHE_PRICES.pop(pattern, None)
 
+
+def _load_overrides() -> None:
+    """File entries take precedence over inline entries only if valid."""
     env_json = os.environ.get("AGENTICLEDGER_PRICING", "").strip()
     if env_json:
         try:
-            overrides.update(json.loads(env_json))
+            _apply_overrides(json.loads(env_json))
         except Exception as exc:
             logger.warning("AGENTICLEDGER_PRICING is not valid JSON, ignoring: %s", exc)
 
@@ -117,20 +132,10 @@ def _load_overrides() -> None:
     if pricing_file:
         try:
             with open(pricing_file) as f:
-                overrides.update(json.load(f))
+                _apply_overrides(json.load(f))
         except Exception as exc:
             logger.warning("AGENTICLEDGER_PRICING_FILE could not be loaded, ignoring: %s", exc)
 
-    for model, price in overrides.items():
-        try:
-            _PRICES[model.lower()] = (float(price[0]), float(price[1]))
-            if len(price) >= 4:
-                _CACHE_PRICES[model.lower()] = (float(price[2]), float(price[3]))
-        except Exception:
-            logger.warning(
-                "Invalid pricing entry %r: %r — expected [input, output] or "
-                "[input, output, cache_read, cache_write]", model, price,
-            )
 
 _load_overrides()
 
@@ -138,31 +143,60 @@ _load_overrides()
 _unpriced_warned: set[str] = set()
 
 
-def lookup_rates(model_id: str, provider: str = "") -> Optional[dict]:
-    """The per-million-token rates for a model: input, output, cache_read,
-    cache_write. Same longest-substring matching as compute_cost, factored
-    out for the cache audit (#113), which prices hypotheticals — what a
-    repeated prefix WOULD cost cached — and must use the exact same table.
-    None when the model is not priced."""
-    model_lower = model_id.lower().replace(".", "-")
-    best_pattern: Optional[str] = None
-    best_len = -1
+_SOURCE_PRIORITY = {"builtin": 0, "user_pack": 1, "override": 2}
+
+
+def _pattern(model_id: str) -> Optional[str]:
+    """Match complete model names within gateway IDs and dated snapshots.
+
+    Require boundaries so a deployment like foo3 is not billed as o3.
+    Equivalent dotted/dashed spellings prefer the higher-precedence source.
+    """
+    model = (model_id or "").lower().replace(".", "-")
+    best = None
+    rank = (0, -1)
     for pattern in _PRICES:
-        if pattern.replace(".", "-") in model_lower and len(pattern) > best_len:
-            best_pattern = pattern
-            best_len = len(pattern)
-    if best_pattern is None:
-        return None
-    in_price, out_price = _PRICES[best_pattern]
-    explicit = _CACHE_PRICES.get(best_pattern)
-    if explicit is not None:
-        read_price, write_price = explicit
+        if len(pattern) < rank[0] or not pattern:
+            continue
+        alias = pattern.replace(".", "-")
+        start = model.find(alias)
+        while start >= 0:
+            end = start + len(alias)
+            if ((start == 0 or not model[start - 1].isalnum())
+                    and (end == len(model) or not model[end].isalnum())):
+                priority = (len(pattern), _SOURCE_PRIORITY.get(_SOURCES.get(pattern), 2))
+                if priority > rank:
+                    best, rank = pattern, priority
+                break
+            start = model.find(alias, start + 1)
+    return best
+
+
+def _convention(provider: str) -> str:
+    return "anthropic" if provider in ("anthropic", "bedrock") else "openai"
+
+
+def _rates(pattern: str, provider: str) -> dict[str, float]:
+    input_rate, output_rate = _PRICES[pattern]
+    convention = _convention(provider)
+    read, write = _CACHE_PRICES.get(pattern, (None, None))
+    if read is None:
+        read = input_rate * _CACHE_READ_MULT[convention]
+    # A custom write price applies to all writes. A read-only override
+    # preserves the provider's separate default rates for both lifetimes.
+    if write is None:
+        write = input_rate * _CACHE_WRITE_MULT[convention]
+        long_write = input_rate * 2 if convention == "anthropic" else write
     else:
-        conv = provider if provider in _CACHE_READ_MULT else "openai"
-        read_price = in_price * _CACHE_READ_MULT[conv]
-        write_price = in_price * _CACHE_WRITE_MULT[conv]
-    return {"input": in_price, "output": out_price,
-            "cache_read": read_price, "cache_write": write_price}
+        long_write = write
+    return {"input": input_rate, "output": output_rate, "cache_read": read,
+            "cache_write": write, "cache_write_1h": long_write}
+
+
+def lookup_rates(model_id: str, provider: str = "") -> Optional[dict]:
+    """USD per million tokens for estimates and the cache audit."""
+    pattern = _pattern(model_id)
+    return _rates(pattern, provider) if pattern is not None else None
 
 
 def compute_cost(
@@ -172,39 +206,22 @@ def compute_cost(
     cache_read_tokens: Optional[int] = None,
     cache_write_tokens: Optional[int] = None,
     provider: str = "",
+    *,
+    cache_write_1h_tokens: Optional[int] = None,
 ) -> Optional[float]:
-    """Return estimated cost in USD, or None if model is not in the pricing table.
+    """Return the estimated USD cost, preserving unknown versus actual zero.
 
-    Matches the model id against the pricing table by substring, preferring the
-    LONGEST (most specific) matching pattern. This ensures a model like
-    "gpt-4o-mini" is priced at its own rate rather than the more general
-    "gpt-4o" rate that is also a substring of its id.
-
-    Cache accounting follows the provider's reporting convention:
-    - "anthropic": usage.input_tokens EXCLUDES cache traffic, so cache reads
-      and writes are billed on top of tokens_in.
-    - "openai" (and default): cached tokens are a SUBSET of tokens_in, so the
-      cached portion is re-billed at the discounted rate instead.
+    Anthropic and Bedrock report reads and writes outside input. OpenAI
+    reports reads (and any separately priced writes) as subsets of input.
+    Reasoning is included in output on both OpenAI wires.
     """
-    if tokens_in is None and tokens_out is None:
+    if tokens_in is None and tokens_out is None and not (cache_read_tokens or cache_write_tokens):
         return None
-    # Gateways rewrite model ids ("anthropic/claude-3.5-sonnet" on OpenRouter,
-    # "us.anthropic.claude-3-5-sonnet-20241022-v2:0" on Bedrock). Substring
-    # matching absorbs prefixes/suffixes; unifying dots and dashes absorbs the
-    # punctuation variants ("claude-3.5-sonnet" vs "claude-3-5-sonnet").
-    model_lower = model_id.lower().replace(".", "-")
-    best_pattern: Optional[str] = None
-    best_len = -1
-    for pattern in _PRICES:
-        if pattern.replace(".", "-") in model_lower and len(pattern) > best_len:
-            best_pattern = pattern
-            best_len = len(pattern)
-    if best_pattern is None:
+    rates = lookup_rates(model_id, provider)
+    if rates is None:
         if model_id not in _unpriced_warned:
             _unpriced_warned.add(model_id)
-            # model_id arrives in the request body — strip newlines so a
-            # crafted id can't forge extra lines in the proxy log
-            safe_id = model_id.replace("\r", " ").replace("\n", " ")
+            safe_id = (model_id or "").replace("\r", " ").replace("\n", " ")
             logger.warning(
                 "No pricing for model %r — cost recorded as unknown (not $0). "
                 "Budgets and alerts will not see this spend. Add a rate via "
@@ -212,36 +229,64 @@ def compute_cost(
                 safe_id, safe_id,
             )
         return None
-    in_price, out_price = _PRICES[best_pattern]
+    return _at_rates(rates, tokens_in, tokens_out, cache_read_tokens, cache_write_tokens,
+                     cache_write_1h_tokens, provider)
 
-    explicit = _CACHE_PRICES.get(best_pattern)
-    if explicit is not None:
-        read_price, write_price = explicit
-    else:
-        conv = provider if provider in _CACHE_READ_MULT else "openai"
-        read_price = in_price * _CACHE_READ_MULT[conv]
-        write_price = in_price * _CACHE_WRITE_MULT[conv]
 
+def _at_rates(rates, tokens_in, tokens_out, cache_read_tokens, cache_write_tokens,
+              cache_write_1h_tokens, provider):
     reads = cache_read_tokens or 0
     writes = cache_write_tokens or 0
-    # Anthropic reports cache traffic outside tokens_in; OpenAI reports the
-    # cached subset inside it, so the base portion is tokens_in minus reads.
-    billable_in = (tokens_in or 0) if provider == "anthropic" else max((tokens_in or 0) - reads, 0)
-
+    long_writes = min(writes, cache_write_1h_tokens or 0)
+    fresh = tokens_in or 0
+    if _convention(provider) == "openai":
+        fresh = max(fresh - reads - (writes if rates["cache_write"] else 0), 0)
     cost = (
-        billable_in * in_price
-        + reads * read_price
-        + writes * write_price
-        + (tokens_out or 0) * out_price
+        fresh * rates["input"] + reads * rates["cache_read"]
+        + (writes - long_writes) * rates["cache_write"]
+        + long_writes * rates["cache_write_1h"]
+        + (tokens_out or 0) * rates["output"]
     ) / 1_000_000
     return round(cost, 8)
 
 
+def price_evidence(req: CanonicalRequest, resp: CanonicalResponse) -> dict:
+    """Snapshot the effective model, USD/MTok rates and inputs used at capture."""
+    model_id = resp.pricing_model_id or req.model_id
+    pattern = rates = None
+    if resp.provider_cost_usd is not None:
+        source = "provider_reported"
+    elif resp.stop_reason in ("count_tokens", "blocked"):
+        source = "free"
+    elif (resp.tokens_in is None and resp.tokens_out is None
+          and not (resp.cache_read_tokens or resp.cache_write_tokens)):
+        source = "missing_usage"
+    elif resp.cost_usd is None:
+        source = "unpriced"
+    else:
+        pattern = _pattern(model_id)
+        if pattern is not None:
+            rates = _rates(pattern, req.provider)
+        # Imported calls can carry an amount from another pricing system.
+        # Never present a current table match as proof of that amount.
+        if rates and resp.cost_usd == _at_rates(
+                rates, resp.tokens_in, resp.tokens_out, resp.cache_read_tokens,
+                resp.cache_write_tokens, resp.cache_write_1h_tokens, req.provider):
+            source = _SOURCES.get(pattern, "override")
+        else:
+            source = "recorded"
+            pattern = rates = None
+    return {
+        "source": source, "model_id": model_id, "pattern": pattern, "rates": rates,
+        "convention": _convention(req.provider), "cost_usd": resp.cost_usd,
+        "usage": {"input": resp.tokens_in, "output": resp.tokens_out,
+                  "cache_read": resp.cache_read_tokens, "cache_write": resp.cache_write_tokens,
+                  "cache_write_1h": resp.cache_write_1h_tokens, "reasoning": resp.reasoning_tokens},
+    }
+
+
 def has_price(model_id: str) -> bool:
-    """True when the pricing table knows this model id (substring match,
-    the same rule compute_cost uses)."""
-    model_lower = (model_id or "").lower().replace(".", "-")
-    return any(pattern.replace(".", "-") in model_lower for pattern in _PRICES)
+    return _pattern(model_id) is not None
 
 
 def infer_provider(model_id: str) -> str:

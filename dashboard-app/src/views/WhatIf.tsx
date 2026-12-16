@@ -6,7 +6,7 @@ interface WhatIfResult {
   calls: number;
   unpriced_calls: number;
   actual_cost_usd: number | null;
-  estimated_cost_usd: number;
+  estimated_cost_usd: number | null;
   delta_usd: number | null;
   note: string;
 }
@@ -43,7 +43,8 @@ export default function WhatIf({ params }: { params: string }) {
         {busy ? "…" : "estimate"}
       </button>
       {error && <span className="replay-error">{error}</span>}
-      {result && (
+      {result && !result.calls && <span className="whatif-result">No recorded usage to estimate.</span>}
+      {result && result.calls > 0 && (
         <span className="whatif-result" title={result.note}>
           <strong>{fmtUsd(result.estimated_cost_usd)}</strong>
           {result.delta_usd == null ? (

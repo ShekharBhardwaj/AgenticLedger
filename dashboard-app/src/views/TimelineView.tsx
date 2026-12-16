@@ -1,3 +1,4 @@
+import { costText, recordedCost, summarizeCost } from "../cost";
 import { useMemo, useState } from "react";
 import { Step, StepSummary, fmtNum, fmtUsd, plural } from "../api";
 import ProviderMark from "./ProviderMark";
@@ -85,6 +86,8 @@ export default function TimelineView({ steps, summary, sessionId, rootName, onOp
   if (steps.length === 0) return <div className="empty">No steps in this trace.</div>;
 
   const k = summary.kinds;
+  const total = summarizeCost(steps.filter((s) => s.kind === "call"));
+  const totalLabel = costText(total.cost, total.unpriced);
   const parts = [
     k.call ? plural(k.call, "model call") : null,
     k.tool ? plural(k.tool, "tool run") : null,
@@ -106,7 +109,7 @@ export default function TimelineView({ steps, summary, sessionId, rootName, onOp
     <div className="timeline">
       <div className="timeline-summary muted">
         {parts.join(", ")} · {fmtDur(summary.duration_ms)}
-        {summary.cost_usd > 0 && <> · {fmtUsd(summary.cost_usd)}</>}
+        {!!k.call && <> · {totalLabel}</>}
         {" · from "}{sources.join(" and ")}
         {summary.placed_by_time > 0 && (
           <span className="timeline-note" title="These steps carried no parent id, so they were placed inside the step whose time window held them.">
@@ -133,6 +136,7 @@ export default function TimelineView({ steps, summary, sessionId, rootName, onOp
           const wire = !isRoot && s.kind === "tool" && s.source === "proxy";
           const tokens = s.kind === "call" || isRoot
             ? (s.tokens_in ?? 0) + (s.tokens_out ?? 0) : null;
+          const price = isRoot && k.call ? totalLabel : s.kind === "call" ? fmtUsd(recordedCost(s)) : "";
           const start = s.started_at ? +new Date(s.started_at) - t0 : 0;
           const left = Math.min(Math.max(start / span, 0), 1) * 100;
           const width = Math.max(Math.min((s.duration_ms || 0) / span, 1 - left / 100) * 100, 0.25);
@@ -163,9 +167,9 @@ export default function TimelineView({ steps, summary, sessionId, rootName, onOp
                     {s.status === "asked" && <span className="badge flagged">asked</span>}
                     {s.status === "running" && <span className="badge">running</span>}
                   </button>
-                  {tokens !== null && tokens > 0 && (
-                    <span className="timeline-stat mono" title={`${fmtNum(s.tokens_in ?? 0)} in / ${fmtNum(s.tokens_out ?? 0)} out${s.cost_usd ? ` · ${fmtUsd(s.cost_usd)}` : ""}`}>
-                      {fmtNum(tokens)} tok{s.cost_usd ? ` · ${fmtUsd(s.cost_usd)}` : ""}
+                  {price && (
+                    <span className="timeline-stat mono" title={`${fmtNum(s.tokens_in)} in / ${fmtNum(s.tokens_out)} out · ${price}`}>
+                      {!!tokens && `${fmtNum(tokens)} tok · `}{price}
                     </span>
                   )}
                   {wire && (
@@ -184,7 +188,7 @@ export default function TimelineView({ steps, summary, sessionId, rootName, onOp
                     {kindLabel} · {fmtClock(s.started_at)} to {fmtClock(s.ended_at)} · {fmtDur(s.duration_ms)}
                     {s.model && <> · {s.model}</>}
                     {s.tokens_in != null && <> · {fmtNum(s.tokens_in)} in / {fmtNum(s.tokens_out ?? 0)} out</>}
-                    {s.cost_usd != null && s.cost_usd > 0 && <> · {fmtUsd(s.cost_usd)}</>}
+                    {price && <> · {price}</>}
                     {s.source && <>{" · from "}{s.source === "proxy" ? "the proxy" : s.source === "hook" ? "hooks" : s.source === "otel" ? "telemetry" : s.source}</>}
                     {wire && <> · <span title={WIRE_TITLE}>wire time, issued to answered</span></>}
                     {s.link === "time" && <> · <span className="timeline-note">placed by time, no parent id in the data</span></>}

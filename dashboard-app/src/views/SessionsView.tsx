@@ -1,3 +1,5 @@
+import PricingEvidence from "../PricingEvidence";
+import { costLabel, promptTokens, recordedCost } from "../cost";
 import { useRef, useCallback, useEffect, useMemo, useState } from "react";
 import {
   Call, del, flagBadgeClass, flagInfo, fmtAgo, fmtNum, fmtTime, fmtUsd, get,
@@ -294,7 +296,8 @@ function CallCard({ call, num, onOpenSession, focused, onFocus }: {
   }, [focused]);
   const [replaying, setReplaying] = useState(false);
   // Inspector opens on the response (or the relevant error, shown first).
-  const [itab, setItab] = useState<"response" | "tools" | "prompt" | "raw">("response");
+  const [itab, setItab] = useState<"response" | "tools" | "prompt" | "pricing" | "raw">("response");
+  const cost = recordedCost(call);
   const blocked = call.error_detail?.startsWith("blocked:") ?? false;
   const transient = call.error_detail?.startsWith("transient:") ?? false;
   const probe = call.error_detail?.startsWith("probe:") ?? false;
@@ -346,10 +349,10 @@ function CallCard({ call, num, onOpenSession, focused, onFocus }: {
         </span>
         <span className={`call-status badge ${status.cls}`} title={statusTitle}>{status.text}</span>
         <span className="call-latency mono dim">{call.latency_ms != null ? `${call.latency_ms}ms` : ""}</span>
-        <span className="call-cost mono" title={call.cost_usd == null
-          ? "no price is on record for this call's model; budgets do not see this spend"
-          : undefined}>
-          {call.cost_usd == null ? "Unknown" : fmtUsd(call.cost_usd)}
+        <span className="call-cost mono" title={cost == null
+          ? "No cost was recorded. Open Pricing for usage and available rates."
+          : "Open Pricing for recorded usage and rates."}>
+          {cost == null ? "Unknown" : fmtUsd(cost)}
         </span>
       </div>
       {open && (
@@ -366,11 +369,8 @@ function CallCard({ call, num, onOpenSession, focused, onFocus }: {
             {call.step_index != null && <span className="dim">step {call.step_index}</span>}
             {call.iteration != null && <span className="dim">iter {call.iteration}</span>}
             <span className="dim mono"
-                  title={`input: ${fmtNum(call.tokens_in)} new` +
-                    (call.cache_read_tokens ? ` + ${fmtNum(call.cache_read_tokens)} cache reads` : "") +
-                    (call.cache_write_tokens ? ` + ${fmtNum(call.cache_write_tokens)} cache writes` : "") +
-                    ` · output: ${fmtNum(call.tokens_out)}`}>
-              {fmtNum((call.tokens_in ?? 0) + (call.cache_read_tokens ?? 0) + (call.cache_write_tokens ?? 0))}
+                  title={`reported input ${fmtNum(call.tokens_in)} · output ${fmtNum(call.tokens_out)}`}>
+              {fmtNum(promptTokens(call))}
               {" → "}{fmtNum(call.tokens_out)} tok
             </span>
             {(call.cache_read_tokens ?? 0) > 0 && (
@@ -399,14 +399,15 @@ function CallCard({ call, num, onOpenSession, focused, onFocus }: {
           </div>
           {replaying && <ReplayPanel call={call} />}
           <div role="tablist" aria-label="Call detail" className="subtabs inspector-tabs">
-            {(["response", "tools", "prompt", "raw"] as const).map((t) => (
+            {(["response", "tools", "prompt", "pricing", "raw"] as const).map((t) => (
               <button key={t} role="tab" aria-selected={itab === t}
                       className={`subtab ${itab === t ? "active" : ""}`}
                       onClick={(e) => { e.stopPropagation(); setItab(t); }}>
-                {t === "response" ? "Response" : t === "tools" ? "Tools" : t === "prompt" ? "Prompt" : "Raw"}
+                {t === "response" ? "Response" : t === "tools" ? "Tools" : t === "prompt" ? "Prompt" : t === "pricing" ? "Pricing" : "Raw"}
               </button>
             ))}
           </div>
+          {itab === "pricing" && <PricingEvidence actionId={call.action_id} />}
           {itab === "response" && (
             <>
               {call.error_detail && (<><h4>{failed ? "Error" : "Refusal / note"}</h4><pre>{call.error_detail}</pre></>)}
@@ -685,7 +686,7 @@ export default function SessionsView({ focusSession, focusCall, onOpenRun, onSel
             <div className="card-meta-row">
               <span className="dim">{fmtAgo(s.last_call_at ?? s.started_at)}</span>
               <span className="dim">{s.call_count === 0 && s.event_count ? plural(s.event_count, "event") : `${s.call_count} calls`}</span>
-              <span className="card-cost">{fmtUsd(s.total_cost_usd)}</span>
+              <span className="card-cost">{costLabel(s)}</span>
             </div>
             <div className="card-sub">
               {s.session_id.startsWith("replay-") && (
@@ -774,8 +775,8 @@ export default function SessionsView({ focusSession, focusCall, onOpenRun, onSel
         {results === null && selected && mode === "overview" && calls.length > 0 && (
           <>
             <CostChart title="Cost per call" unit="Call" points={calls.map((c, i) => ({
-              id: c.action_id, label: String(i + 1), cost: c.cost_usd,
-              detail: c.model_id,
+              id: c.action_id, label: String(i + 1), cost: recordedCost(c),
+              detail: c.model_id, onOpen: () => onCallFocused?.(selected, c.action_id),
               tone: c.error_detail?.startsWith("blocked:") ? "blocked" : undefined,
             }))} />
             <div className="section-heading"><h3>Captured calls</h3><span>Most recent first</span></div>

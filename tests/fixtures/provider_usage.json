@@ -1,0 +1,56 @@
+{
+  "chat": {
+    "id": "chatcmpl-synthetic",
+    "object": "chat.completion",
+    "model": "gpt-5-mini-2025-08-07",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
+    "usage": {
+      "prompt_tokens": 2000, "prompt_tokens_details": {"cached_tokens": 1500},
+      "completion_tokens": 240, "completion_tokens_details": {"reasoning_tokens": 230},
+      "total_tokens": 2240
+    }
+  },
+  "responses": {
+    "id": "resp_synthetic",
+    "object": "response",
+    "model": "gpt-5-mini-2025-08-07",
+    "status": "incomplete",
+    "incomplete_details": {"reason": "max_output_tokens"},
+    "output": [{"type": "reasoning", "id": "rs_synthetic", "summary": []}],
+    "usage": {
+      "input_tokens": 2000, "input_tokens_details": {"cached_tokens": 1500},
+      "output_tokens": 240, "output_tokens_details": {"reasoning_tokens": 240},
+      "total_tokens": 2240
+    }
+  },
+  "messages": {
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-sonnet-4-5",
+    "content": [],
+    "stop_reason": "max_tokens",
+    "usage": {
+      "input_tokens": 80, "output_tokens": 55,
+      "cache_read_input_tokens": 4000, "cache_creation_input_tokens": 1500,
+      "cache_creation": {"ephemeral_1h_input_tokens": 1000, "ephemeral_5m_input_tokens": 500}
+    }
+  },
+  "converse": {
+    "output": {"message": {"role": "assistant", "content": [{"text": "OK"}]}},
+    "stopReason": "end_turn",
+    "usage": {
+      "inputTokens": 80, "outputTokens": 55,
+      "cacheReadInputTokens": 4000, "cacheWriteInputTokens": 1500,
+      "cacheDetails": [{"ttl": "1h", "inputTokens": 1000}, {"ttl": "5m", "inputTokens": 500}]
+    }
+  },
+  "gateway": {
+    "model": "vendor/example-model",
+    "choices": [{"message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
+    "usage": {
+      "prompt_tokens": 2500, "prompt_tokens_details": {"cached_tokens": 500, "cache_write_tokens": 1000},
+      "completion_tokens": 120, "completion_tokens_details": {"reasoning_tokens": 100},
+      "total_tokens": 2620, "cost": 0.00445
+    }
+  }
+}

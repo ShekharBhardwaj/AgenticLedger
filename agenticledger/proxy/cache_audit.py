@@ -26,7 +26,7 @@ Verdicts, each with its reason and its one-line fix:
     not_auditable    capture level strips prompts, or too few calls
 """
 
-from typing import Any
+from typing import Any, Optional
 
 from .pricing import lookup_rates
 
@@ -73,10 +73,11 @@ def audit_run(calls: list[dict[str, Any]]) -> dict[str, Any]:
     stored rows: provider, model_id, system_prompt, cache_read_tokens,
     cache_write_tokens per call."""
     ok = [c for c in calls if c.get("status_code") == 200]
+    savings = _cache_benefits(ok)
     if len(ok) < 2:
         return {"verdict": "not_auditable",
                 "reason": "fewer than two successful calls; repetition needs a repeat",
-                "fix": None, "received_usd": _received(ok), "eligible": None}
+                "fix": None, **savings, "eligible": None}
 
     prompts = [c.get("system_prompt") or "" for c in ok]
     if not any(prompts):
@@ -84,12 +85,10 @@ def audit_run(calls: list[dict[str, Any]]) -> dict[str, Any]:
                 "reason": "the capture level strips prompts, so repetition "
                           "cannot be verified from the record",
                 "fix": "raise the capture level to audit caching",
-                "received_usd": _received(ok), "eligible": None}
+                **savings, "eligible": None}
 
     provider = ok[-1].get("provider") or ""
-    model_id = ok[-1].get("model_id") or ""
-    rates = lookup_rates(model_id, provider)
-    received_usd = _received(ok)
+    rates = _rates_for_call(ok[-1])
     reads = sum(c.get("cache_read_tokens") or 0 for c in ok)
     writes = sum(c.get("cache_write_tokens") or 0 for c in ok)
 
@@ -112,7 +111,7 @@ def audit_run(calls: list[dict[str, Any]]) -> dict[str, Any]:
             return {"verdict": "well_cached",
                     "reason": f"cache reads on record ({reads:,} tokens); the "
                               "repeat-discount is being received",
-                    "fix": None, "received_usd": received_usd, "eligible": None}
+                    "fix": None, **savings, "eligible": None}
         missing = expected - reads
         eligible = None
         if rates is not None:
@@ -130,7 +129,7 @@ def audit_run(calls: list[dict[str, Any]]) -> dict[str, Any]:
                            f"repeats ({reads:,} of ~{expected:,} expected repeat-tokens); "
                            "part of the traffic misses the discount"),
                 "fix": _fix_for(provider),
-                "received_usd": received_usd, "eligible": eligible}
+                **savings, "eligible": eligible}
 
     if occurrences < 2:
         # No identical prompts, and no cache traffic: the openings differ.
@@ -141,7 +140,7 @@ def audit_run(calls: list[dict[str, Any]]) -> dict[str, Any]:
                            f"at character {pos:,}: …{snippet}…), which voids the "
                            "provider's prefix match"),
                 "fix": "move the changing part below the stable prefix",
-                "received_usd": received_usd, "eligible": None}
+                **savings, "eligible": None}
 
     est_tokens = _estimate_tokens(repeated_text)
     if est_tokens < _MIN_CACHEABLE_TOKENS:
@@ -149,7 +148,7 @@ def audit_run(calls: list[dict[str, Any]]) -> dict[str, Any]:
                 "reason": (f"the repeated prompt is ~{est_tokens:,} tokens "
                            f"(estimated at {_CHARS_PER_TOKEN} chars/token), below "
                            f"the ~{_MIN_CACHEABLE_TOKENS:,}-token cache minimum"),
-                "fix": None, "received_usd": received_usd, "eligible": None}
+                "fix": None, **savings, "eligible": None}
 
     eligible = None
     if rates is not None:
@@ -178,19 +177,39 @@ def audit_run(calls: list[dict[str, Any]]) -> dict[str, Any]:
     return {"verdict": "never_requested",
             "reason": reason,
             "fix": _fix_for(provider),
-            "received_usd": received_usd,
+            **savings,
             "eligible": eligible}
 
 
-def _received(calls: list[dict[str, Any]]) -> float:
-    """EXACT dollars the run's cache reads saved versus full input price."""
-    total = 0.0
+def _rates_for_call(call: dict) -> Optional[dict]:
+    evidence = call.get("pricing_evidence")
+    if evidence is not None:
+        return evidence.get("rates")
+    # Legacy calls predate pricing evidence.
+    return lookup_rates(call.get("model_id") or "", call.get("provider") or "")
+
+
+def _cache_benefits(calls: list[dict[str, Any]]) -> dict:
+    """Keep the gross read discount distinct from savings after writes."""
+    discount = premium = 0.0
+    reads_known = writes_known = True
     for c in calls:
         reads = c.get("cache_read_tokens") or 0
-        if not reads:
+        writes = c.get("cache_write_tokens") or 0
+        if not (reads or writes):
             continue
-        rates = lookup_rates(c.get("model_id") or "", c.get("provider") or "")
+        rates = _rates_for_call(c)
         if rates is None:
+            reads_known &= not reads
+            writes_known &= not writes
             continue
-        total += reads * (rates["input"] - rates["cache_read"]) / 1_000_000
-    return round(total, 4)
+        discount += reads * (rates["input"] - rates["cache_read"])
+        if writes and (rates["cache_write"] or c.get("provider") in _OPT_IN):
+            long_writes = min(writes, c.get("cache_write_1h_tokens") or 0)
+            premium += (writes - long_writes) * (rates["cache_write"] - rates["input"])
+            premium += long_writes * (rates["cache_write_1h"] - rates["input"])
+    return {
+        "received_usd": round(discount / 1e6, 4) if reads_known else None,
+        "write_premium_usd": round(premium / 1e6, 4) if writes_known else None,
+        "net_savings_usd": round((discount - premium) / 1e6, 4) if reads_known and writes_known else None,
+    }

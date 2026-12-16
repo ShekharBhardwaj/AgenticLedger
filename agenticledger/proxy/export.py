@@ -38,6 +38,7 @@ def build_export(session_id: str, calls: list[dict[str, Any]]) -> dict[str, Any]
     calls_json = json.dumps(calls, sort_keys=True, default=str)
     integrity = _integrity_tag(calls_json)
 
+    unknown = sum(c.get("cost_usd") is None for c in calls)
     total_cost = sum(c.get("cost_usd") or 0 for c in calls)
     total_tokens_in = sum(c.get("tokens_in") or 0 for c in calls)
     total_tokens_out = sum(c.get("tokens_out") or 0 for c in calls)
@@ -66,7 +67,8 @@ def build_export(session_id: str, calls: list[dict[str, Any]]) -> dict[str, Any]
             "total_tokens_in": total_tokens_in,
             "total_tokens_out": total_tokens_out,
             "total_latency_ms": round(total_latency_ms),
-            "total_cost_usd":  round(total_cost, 8) if total_cost else None,
+            "unpriced_calls": unknown,
+            "total_cost_usd": round(total_cost, 8) if total_cost or (calls and not unknown) else None,
         },
         "calls": calls,
     }
@@ -242,6 +244,7 @@ def render_html_report(export: dict[str, Any]) -> str:
   <div><strong>Agents:</strong> {esc(', '.join(session['agents']) if session['agents'] else '—')}</div>
   <div><strong>Tokens in / out:</strong> {esc(session['total_tokens_in'])} / {esc(session['total_tokens_out'])}</div>
   <div><strong>Total cost:</strong> {fmt_cost(session['total_cost_usd'])}</div>
+  <div><strong>Unpriced calls</strong> {esc(session.get('unpriced_calls', 0))}</div>
   <div><strong>Total latency:</strong> {fmt_ms(session['total_latency_ms'])}</div>
 </div>
 

@@ -11,7 +11,9 @@ calls with that instruction instead of sending them to api.openai.com.
 
 from typing import Optional
 
+from ..normalize import CanonicalRequest
 from .openai import OpenAIProvider
+from .responses import ResponsesProvider
 
 _MARKER = "openai/deployments/"
 
@@ -41,6 +43,14 @@ class AzureProvider(OpenAIProvider):
 
     def upstream_default(self) -> Optional[str]:
         return None  # your resource, nobody's default
+
+    def normalize_request(self, body: dict, path: str) -> CanonicalRequest:
+        if path.rstrip("/").endswith("/responses"):
+            req = ResponsesProvider().normalize_request(body, path)
+            req.provider = self.name
+            req.model_id = self._model_id(body, path)
+            return req
+        return super().normalize_request(body, path)
 
     def _model_id(self, body: dict, path: str) -> str:
         if body.get("model"):

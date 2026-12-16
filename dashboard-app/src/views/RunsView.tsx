@@ -1,3 +1,4 @@
+import { amount, costLabel, recordedCost, sumGroups } from "../cost";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { plural,
   del as apiDel,
@@ -187,7 +188,9 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
   }, [selected]);
   interface CacheAudit {
     verdict: string; reason: string; fix: string | null;
-    received_usd: number;
+    received_usd: number | null;
+    write_premium_usd?: number | null;
+    net_savings_usd?: number | null;
     eligible: { estimated_usd: number; estimated_tokens: number;
                 occurrences: number; prompt_chars: number; method: string } | null;
   }
@@ -254,7 +257,7 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
     [runs, projectFilter, oldestFirst]);
   // The costliest loaded run sets the scale for the thin cost bar every
   // card wears, so the eye finds the money without reading numbers.
-  const maxCardCost = Math.max(...ordered.map((r) => r.total_cost_usd || 0), 0);
+  const maxCardCost = ordered.reduce((max, r) => Math.max(max, amount(r) ?? 0), 0);
   const stepOlder = async () => {
     const added = await loadOlder();
     if (selectedRef.current === selected && added.length) setSelected(added[0].run_id);
@@ -326,7 +329,7 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
             <div className="card-meta-row">
               <span className={`badge ${r.status}`} title={runStatusInfo(r.status)}>{STATUS_LABEL[r.status] ?? r.status}</span>
               <RunMascot status={r.status} small />
-              <span className="card-cost">{fmtUsd(r.total_cost_usd)}</span>
+              <span className="card-cost">{costLabel(r)}</span>
             </div>
             {r.label && r.label !== r.run_id && <div className="card-id mono">{r.run_id}</div>}
             {editing === r.run_id && (
@@ -358,10 +361,10 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
                 </span>
               )}
             </div>
-            {maxCardCost > 0 && r.total_cost_usd > 0 && (
+            {maxCardCost > 0 && (amount(r) ?? 0) > 0 && (
               <span className="card-costbar" aria-hidden="true"
-                    title={`${fmtUsd(r.total_cost_usd)} of ${fmtUsd(maxCardCost)}, the costliest loaded run`}>
-                <i style={{ width: `${Math.max((r.total_cost_usd / maxCardCost) * 100, 2)}%` }} />
+                    title={`${costLabel(r)} of ${fmtUsd(maxCardCost)}, the highest known subtotal`}>
+                <i style={{ width: `${Math.max(((amount(r) ?? 0) / maxCardCost) * 100, 2)}%` }} />
               </span>
             )}
           </div>
@@ -435,8 +438,8 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
               const active = scoped.filter((r) => r.status === "running");
               const recent = scoped.filter((r) =>
                 !attention.includes(r) && !blocked.includes(r) && !active.includes(r)).slice(0, 25);
-              const spend = scoped.reduce((a, r) => a + (r.total_cost_usd || 0), 0);
-              const calls = scoped.reduce((a, r) => a + (r.call_count || 0), 0);
+              const spend = sumGroups(scoped);
+              const calls = spend.call_count;
               const attentionRow = (r: Run, what: string) => (
                 <div key={r.run_id} className="landing-row" role="button" tabIndex={0}
                      onClick={() => setSelected(r.run_id)}
@@ -460,8 +463,9 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
                   </div>
                   <div className="landing-summary">
                     <div className="ls-metric">
-                      <div className="ls-value mono">{fmtUsd(spend)}</div>
-                      <div className="ls-label">recorded spend</div>
+                      <div className="ls-value mono">{fmtUsd(amount(spend))}</div>
+                      <div className="ls-label">recorded spend{spend.unpriced_calls
+                        ? ` · ${plural(spend.unpriced_calls, "unpriced call")}` : ""}</div>
                     </div>
                     <div className="ls-metric">
                       <div className="ls-value mono">{fmtNum(calls)}</div>
@@ -483,12 +487,12 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
                   {(() => {
                     // Where the money went, from the runs already loaded:
                     // no extra request, and each bar opens its run.
-                    const top = [...runs].filter((r) => matchesFilter(r, projectFilter) && r.total_cost_usd > 0)
-                      .sort((a, b) => b.total_cost_usd - a.total_cost_usd).slice(0, 8);
+                    const top = [...runs].filter((r) => matchesFilter(r, projectFilter) && (amount(r) ?? 0) > 0)
+                      .sort((a, b) => (amount(b) ?? 0) - (amount(a) ?? 0)).slice(0, 8);
                     return top.length >= 2 ? (
                       <CostChart title="Where the money went · loaded runs" unit="Run"
                                  points={top.map((r) => ({
-                                   id: r.run_id, label: r.label || r.run_id, cost: r.total_cost_usd,
+                                   id: r.run_id, label: r.label || r.run_id, cost: amount(r), unpriced: r.unpriced_calls,
                                    detail: plural(r.call_count, "call"),
                                    tone: r.flagged_calls ? "flagged" : undefined,
                                    onOpen: () => setSelected(r.run_id),
@@ -507,7 +511,7 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
                             <tr key={r.run_id} className="landing-trow" onClick={() => setSelected(r.run_id)}>
                               <td className="lt-name"><LabelMark icon={r.icon} color={r.color} size={14} />{r.label ?? r.run_id}</td>
                               <td><span className="badge stopped">Calls blocked</span></td>
-                              <td className="num mono">{fmtUsd(r.total_cost_usd)}</td>
+                              <td className="num mono">{costLabel(r)}</td>
                               <td className="num mono">{fmtNum(r.call_count)}</td>
                               <td className="lt-when dim">blocked, last activity {fmtAgo(r.last_call_at)}</td>
                             </tr>
@@ -526,7 +530,7 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
                             <tr key={r.run_id} className="landing-trow" onClick={() => setSelected(r.run_id)}>
                               <td className="lt-name"><LabelMark icon={r.icon} color={r.color} size={14} />{r.label ?? r.run_id}</td>
                               <td><span className={`badge ${r.status}`}>{STATUS_LABEL[r.status] ?? r.status}</span></td>
-                              <td className="num mono">{fmtUsd(r.total_cost_usd)}</td>
+                              <td className="num mono">{costLabel(r)}</td>
                               <td className="num mono">{fmtNum(r.call_count)}</td>
                               <td className="lt-when dim">{fmtAgo(r.last_call_at)}</td>
                             </tr>
@@ -549,7 +553,7 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
                             <tr key={r.run_id} className="landing-trow" onClick={() => setSelected(r.run_id)}>
                               <td className="lt-name"><LabelMark icon={r.icon} color={r.color} size={14} />{r.label ?? r.run_id}</td>
                               <td><span className={`badge ${r.status}`}>{STATUS_LABEL[r.status] ?? r.status}</span></td>
-                              <td className="num mono">{fmtUsd(r.total_cost_usd)}</td>
+                              <td className="num mono">{costLabel(r)}</td>
                               <td className="num mono">{fmtNum(r.call_count)}</td>
                               <td className="lt-when dim">{fmtAgo(r.last_call_at)}</td>
                             </tr>
@@ -697,14 +701,14 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
             {(() => {
               const burn = detail.burn_last_hour_usd ?? 0;
               const ceiling = detail.budget_usd ?? null;
-              const spent = detail.total_cost_usd || 0;
+              const spent = amount(detail);
               const liveNow = detail.status === "running" || detail.status === "flagged";
               const morning = new Date();
               morning.setHours(8, 0, 0, 0);
               if (morning.getTime() <= Date.now()) morning.setDate(morning.getDate() + 1);
               const hoursToMorning = (morning.getTime() - Date.now()) / 3_600_000;
-              const projected = spent + burn * hoursToMorning;
-              const frac = ceiling ? Math.min(spent / ceiling, 1) : 0;
+              const projected = spent == null || detail.unpriced_calls ? null : spent + burn * hoursToMorning;
+              const frac = ceiling && spent != null ? Math.min(spent / ceiling, 1) : 0;
               const saveCeiling = (v: number) => {
                 setCeilingState("saving");
                 setLabel("run", detail.run_id, { budget_usd: v })
@@ -729,7 +733,10 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
                   <div className="metric">
                     <div className="metric-label">Recorded spend</div>
                     <div className="metric-primary mono">{fmtUsd(spent)}</div>
-                    {liveNow && burn > 0 && (
+                    {!!detail.unpriced_calls && <div className="metric-sub">
+                      {plural(detail.unpriced_calls, "unpriced call")}{spent != null && " excluded"}
+                    </div>}
+                    {liveNow && burn > 0 && projected != null && (
                       <div className="metric-sub"
                            title="the last hour's recorded spend projected forward unchanged; not a predicted invoice">
                         At the recent pace: {fmtUsd(projected)} by{" "}
@@ -742,10 +749,10 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
                     {ceiling ? (
                       <>
                         <div className="metric-secondary mono">{fmtUsd(ceiling)}</div>
-                        <span className={`meter-track ${frac >= 1 ? "at" : frac >= 0.8 ? "near" : ""}`}
+                        {spent != null && <span className={`meter-track ${frac >= 1 ? "at" : frac >= 0.8 ? "near" : ""}`}
                               title={`recorded spend over the configured ceiling; an accounting display, not proof of remaining admission`}>
                           <span className="meter-fill" style={{ width: `${frac * 100}%` }} />
-                        </span>
+                        </span>}
                         <div className="metric-sub">
                           <button className="link-btn" onClick={() => setCeilingEdit(String(ceiling))}>Edit</button>
                           <button className="link-btn" title="Remove run ceiling: this run's calls stop being refused by it. Other agent/team/daily limits still apply."
@@ -783,7 +790,7 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
                     {ceilingState && ceilingState !== "saving" && (
                       <div className="ceiling-error">{ceilingState}</div>
                     )}
-                    {ceiling !== null && ceiling < spent && (
+                    {ceiling !== null && spent != null && ceiling < spent && (
                       <div className="metric-sub" style={{ color: "var(--amber)" }}>
                         below recorded spend: future requests may be refused
                       </div>
@@ -831,12 +838,18 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
                 </div>
                 <div className="cache-line">{audit.reason}.</div>
                 {audit.fix && <div className="cache-line">Fix: {audit.fix}.</div>}
-                {audit.received_usd > 0 && (
-                  <div className="cache-line muted"
-                       title="exact, from provider-reported cache reads; the discount received versus full input price. Not net savings after cache-write charges.">
-                    Cache-read discount received: {fmtUsd(audit.received_usd)}
-                  </div>
-                )}
+                {audit.received_usd !== 0 && <div className="cache-line muted">
+                  Cache-read discount {audit.received_usd == null ? "unknown" : fmtUsd(audit.received_usd)}
+                </div>}
+                {audit.write_premium_usd !== undefined && audit.write_premium_usd !== 0 &&
+                  <div className="cache-line muted">
+                    Cache-write premium {audit.write_premium_usd == null ? "unknown" : fmtUsd(audit.write_premium_usd)}
+                  </div>}
+                {audit.net_savings_usd !== undefined && <div className="cache-line muted">
+                  {audit.net_savings_usd == null ? "Net cache savings unknown"
+                    : audit.net_savings_usd < 0 ? `Net cache cost ${fmtUsd(Math.abs(audit.net_savings_usd))}`
+                    : `Net cache savings ${fmtUsd(audit.net_savings_usd)}`}
+                </div>}
                 {audit.eligible && (
                   <details className="cache-method">
                     <summary>How the estimate is computed</summary>
@@ -883,7 +896,7 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
                         </span>
                         <span className="mono live-num">{fmtNum(ev.tokens_in)} / {fmtNum(ev.tokens_out)} tok</span>
                         <span className="mono live-num">{ev.latency_ms ? `${Math.round(ev.latency_ms)} ms` : ""}</span>
-                        <span className="mono live-num">{ev.cost_usd == null ? "Unknown" : fmtUsd(ev.cost_usd)}</span>
+                        <span className="mono live-num">{fmtUsd(recordedCost(ev))}</span>
                         <span className="live-verdict">
                           {ev.blocked ? <span className="badge blocked">blocked</span>
                             : ev.error ? <span className="badge error">error</span>
@@ -915,7 +928,7 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
                 <div className="run-overview-grid">
                   <CostChart title="Cost per iteration" unit="Iteration" points={iterations.map((it) => ({
                     id: String(it.iteration), label: it.iteration == null ? "—" : String(it.iteration),
-                    cost: it.cost_usd, detail: `${plural(it.call_count, "call")}${it.session_count > 1 ? ` · ${plural(it.session_count, "session")}` : ""}`,
+                    cost: amount(it), unpriced: it.unpriced_calls, detail: `${plural(it.call_count, "call")}${it.session_count > 1 ? ` · ${plural(it.session_count, "session")}` : ""}`,
                     tone: it.error_calls ? "errored" : it.blocked_calls ? "blocked" : it.flagged_calls ? "flagged" : undefined,
                     onOpen: it.session_id && it.session_count <= 1 ? () => onOpenSession(it.session_id!) : undefined,
                   }))} />
@@ -951,7 +964,7 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
                           ? <span title="the wall: these calls were refused before any iteration ran">⊘</span>
                           : "—")}</td>
                         <td>{it.call_count}</td>
-                        <td>{fmtUsd(it.cost_usd)}</td>
+                        <td>{costLabel(it)}</td>
                         <td>{fmtNum(it.tokens_in)} / {fmtNum(it.tokens_out)}</td>
                         <td>{fmtNum(it.cache_read_tokens)}</td>
                         <td>{it.flagged_calls ? <span className="badge flagged">{it.flagged_calls}</span> : "—"}</td>

@@ -130,8 +130,8 @@ def test_gpt_4o_mini_output_uses_its_own_rate():
 
 
 def test_o1_mini_uses_its_own_rate():
-    """o1-mini must use its own 3.00 input price, not o1's 15.00."""
-    assert pricing.compute_cost("o1-mini", 1_000_000, 0) == 3.00
+    """The model card lists $1.10/M for o1-mini, distinct from o1's $15/M."""
+    assert pricing.compute_cost("o1-mini", 1_000_000, 0) == 1.10
 
 
 def test_o1_uses_its_own_rate():
@@ -221,6 +221,45 @@ def test_invalid_inline_json_is_ignored(restore_prices, monkeypatch):
 
     # Built-in table is untouched.
     assert pricing.compute_cost("gpt-4o", 1_000_000, 0) == 2.50
+
+
+@pytest.mark.parametrize("bad", [
+    [-1, 0], [True, 0], [float("nan"), 1], [1, float("inf")],
+    [1, 2, -1, 0], [1, 2, 0, float("-inf")], [1, 2, 3], "12",
+])
+def test_invalid_override_does_not_replace_rates_or_cache_metadata(monkeypatch, tmp_path, bad):
+    monkeypatch.setenv("AGENTICLEDGER_PRICING", json.dumps({"gpt-4.1": [1, 2, 0.1, 0]}))
+    path = tmp_path / "bad.json"
+    path.write_text(json.dumps({"gpt-4.1": bad, "": [1, 1], "good-model": [0, 0]}))
+    monkeypatch.setenv("AGENTICLEDGER_PRICING_FILE", str(path))
+    pricing._load_overrides()
+    assert pricing.compute_cost("gpt-4.1", 1_000_000, 0, cache_read_tokens=500_000) == 0.55
+    assert pricing.compute_cost("good-model", 5, 1) == 0
+    assert not pricing.has_price("an-unrelated-model")
+
+
+@pytest.mark.parametrize("model", ["demo1", "foo3", "o3x", "gpt-50", "xgpt-4o", "objectjev"])
+def test_model_name_inside_unrelated_identifier_is_unpriced(model):
+    assert not pricing.has_price(model)
+    assert pricing.lookup_rates(model) is None
+    assert pricing.compute_cost(model, 10, 20) is None
+
+
+def test_evidence_and_default_cache_rates_use_winning_override_pattern(monkeypatch):
+    from agenticledger.proxy.normalize import normalize_request, normalize_response
+
+    monkeypatch.setenv("AGENTICLEDGER_PRICING", '{"gpt-4-1": [9, 19]}')
+    pricing._load_overrides()
+    req = normalize_request({"model": "gateway/gpt-4.1-2025-04-14"}, "/v1/chat/completions")
+    resp = normalize_response({"choices": [], "usage": {
+        "prompt_tokens": 1000, "completion_tokens": 20, "prompt_tokens_details": {"cached_tokens": 600}
+    }}, 1, req.model_id)
+    evidence = pricing.price_evidence(req, resp)
+    assert evidence["source"] == "override" and evidence["pattern"] == "gpt-4-1"
+    assert evidence["rates"]["cache_read"] == 4.5
+    assert evidence["cost_usd"] == resp.cost_usd == (400 * 9 + 600 * 4.5 + 20 * 19) / 1e6
+    # A more specific model still wins over the shorter override.
+    assert pricing.lookup_rates("gpt-4.1-mini")["input"] == 0.40
 
 
 def test_malformed_entry_is_skipped_others_applied(restore_prices, monkeypatch):
@@ -396,7 +435,7 @@ def test_unpriced_model_warns_once(caplog):
 def test_claude_5_family_priced():
     assert pricing.compute_cost("claude-opus-5", 1_000_000, 0) == 5.00
     assert pricing.compute_cost("claude-fable-5", 1_000_000, 0) == 10.00
-    assert pricing.compute_cost("claude-sonnet-5", 1_000_000, 0) == 3.00
+    assert pricing.compute_cost("claude-sonnet-5", 1_000_000, 0) == 2.00
     # 4.6-4.8 take the repriced rate, not the claude-opus-4 legacy rate
     assert pricing.compute_cost("claude-opus-4-8", 1_000_000, 0) == 5.00
     assert pricing.compute_cost("claude-opus-4-1", 1_000_000, 0) == 15.00

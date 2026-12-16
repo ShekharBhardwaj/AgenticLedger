@@ -1,3 +1,5 @@
+import PricingEvidence from "./PricingEvidence";
+import { recordedCost, summarizeCost } from "./cost";
 import { useMemo, useState } from "react";
 import { fmtNum, fmtUsd, plural, Run, RunCall } from "./api";
 import ProviderMark from "./views/ProviderMark";
@@ -31,25 +33,6 @@ function flagNames(call: RunCall): string[] {
   }
 }
 
-// The ledger declines wall calls before forwarding. Their stored cost
-// can be null even though no provider could have charged for them.
-function recordedCost(call: RunCall) {
-  return call.cost_usd ?? (call.wall ? 0 : null);
-}
-
-// A recorded zero is a price. A missing price makes the sum a subtotal,
-// and a group with no prices has no dollar amount to show.
-function summarizeCost(calls: RunCall[]) {
-  let subtotal = 0;
-  let unpriced = 0;
-  for (const call of calls) {
-    const cost = recordedCost(call);
-    if (cost == null) unpriced++;
-    else subtotal += cost;
-  }
-  return { cost: unpriced === calls.length ? null : subtotal, unpriced };
-}
-
 interface Row {
   key: string;
   kind: "root" | "iteration" | "call";
@@ -72,6 +55,7 @@ export default function RunStrip({ run, calls, onOpenSession, anatomyOpen, onTog
   anatomyOpen: boolean;
   onToggleAnatomy: () => void;
 }) {
+  const [pricing, setPricing] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
 
   const { rows, t0, span, total, flagged } = useMemo(() => {
@@ -206,7 +190,11 @@ export default function RunStrip({ run, calls, onOpenSession, anatomyOpen, onTog
                   </button>
                   <span className="timeline-stat mono">
                     {r.tokens > 0 && `${fmtNum(r.tokens)} tok · `}
-                    {r.cost == null ? "Unknown cost" : fmtUsd(r.cost)}
+                    {call ? <button type="button" className="price-link" aria-expanded={pricing === call.action_id}
+                      title="Show recorded usage and pricing"
+                      onClick={() => setPricing(pricing === call.action_id ? null : call.action_id)}>
+                      {fmtUsd(r.cost)}
+                    </button> : fmtUsd(r.cost)}
                     {r.cost != null && r.unpriced > 0 && ` + ${r.unpriced} unpriced`}
                   </span>
                 </div>
@@ -216,6 +204,7 @@ export default function RunStrip({ run, calls, onOpenSession, anatomyOpen, onTog
                   <span className="timeline-dur mono" style={{ left: `${Math.min(left + width, 100)}%` }}>{fmtDur(r.end - r.start)}</span>
                 </div>
               </div>
+              {call && pricing === call.action_id && <PricingEvidence actionId={call.action_id} />}
             </li>
           );
         })}

@@ -1,3 +1,4 @@
+import { costText, promptTokens, summarizeCost } from "./cost";
 import { Call, FlaggedCall, flagInfo, fmtNum, fmtTime, fmtUsd, plural, Run } from "./api";
 import { LabelMark } from "./LabelMarks";
 
@@ -34,6 +35,7 @@ export function Breadcrumb({ area, project, name, icon, color }: {
 
 export interface CostPoint {
   id: string; label: string; cost: number | null; detail: string;
+  unpriced?: number;
   tone?: "flagged" | "blocked" | "errored"; onOpen?: () => void;
 }
 
@@ -41,37 +43,40 @@ export interface CostPoint {
  * unknown; zero-cost refusals get a baseline marker, not invented spend. */
 export function CostChart({ title, points, unit }: { title: string; points: CostPoint[]; unit: string }) {
   const max = points.reduce((highest, point) => Math.max(highest, point.cost ?? 0), 0);
+  const priced = points.some((p) => p.cost != null);
+  const price = (p: CostPoint) => costText(p.cost, p.unpriced);
   const labelEvery = Math.max(1, Math.ceil(points.length / 12));
   return <section className="cost-chart" aria-label={title}>
     <div className="panel-heading"><h3>{title}</h3><span className="chart-legend"><i /> Recorded cost</span></div>
     <div className="cost-plot">
-      <div className="cost-axis" aria-hidden="true"><span>{fmtUsd(max)}</span><span>{fmtUsd(max / 2)}</span><span>$0</span></div>
+      <div className="cost-axis" aria-hidden="true">{priced && <>
+        <span>{fmtUsd(max)}</span><span>{fmtUsd(max / 2)}</span><span>$0</span>
+      </>}</div>
       <div className="cost-scroll">
         <div className="cost-columns" style={{ minWidth: points.length * 8 }}>
           {points.map((p, i) => <div className="cost-column" key={p.id}>
             <button type="button" className={`cost-bar ${p.tone ?? ""} ${p.cost === null ? "unpriced" : ""}`}
               style={{ height: p.cost === null ? "5px" : `${max > 0 ? Math.max(0, (p.cost ?? 0) / max * 100) : 0}%` }}
               disabled={!p.onOpen} onClick={p.onOpen}
-              aria-label={`${unit} ${p.label}: ${p.cost === null ? "Unknown cost" : fmtUsd(p.cost)}. ${p.detail}`}
-              title={`${unit} ${p.label} · ${p.cost === null ? "Unknown cost" : fmtUsd(p.cost)} · ${p.detail}`} />
+              aria-label={`${unit} ${p.label}: ${price(p)}. ${p.detail}`}
+              title={`${unit} ${p.label} · ${price(p)} · ${p.detail}`} />
             {((i % labelEvery === 0 && i < points.length - Math.ceil(labelEvery / 2)) || i === points.length - 1) && <span className="cost-tick" aria-hidden="true">{p.label}</span>}
           </div>)}
         </div>
       </div>
     </div>
-    <div className="chart-caption">{plural(points.length, unit.toLowerCase())} · {points.some((p) => p.onOpen) ? `Select a bar to open its ${unit === "Run" ? "run" : "session"}` : "In recorded order"}</div>
+    <div className="chart-caption">{plural(points.length, unit.toLowerCase())} · {points.some((p) => p.onOpen) ? `Select a bar to open its ${unit === "Run" ? "run" : unit === "Call" ? "call" : "session"}` : "In recorded order"}</div>
   </section>;
 }
 
 export function SessionMetrics({ calls }: { calls: Call[] }) {
-  const cost = calls.reduce((sum, c) => sum + (c.cost_usd ?? 0), 0);
-  const unpriced = calls.filter((c) => c.cost_usd == null).length;
-  const tokIn = calls.reduce((sum, c) => sum + (c.tokens_in ?? 0) + (c.cache_read_tokens ?? 0) + (c.cache_write_tokens ?? 0), 0);
+  const { cost, unpriced } = summarizeCost(calls);
+  const tokIn = calls.reduce((sum, c) => sum + (promptTokens(c) ?? 0), 0);
   const tokOut = calls.reduce((sum, c) => sum + (c.tokens_out ?? 0), 0);
   return <div className="metric-strip session-metrics">
     <div className="metric"><div className="metric-label">Recorded cost</div>
       <div className="metric-primary">{fmtUsd(cost)}</div>
-      <div className="metric-sub">{unpriced ? `${plural(unpriced, "unpriced call")} excluded` : "Cache-aware pricing"}</div></div>
+      <div className="metric-sub">{unpriced ? `${plural(unpriced, "unpriced call")}${cost == null ? "" : " excluded"}` : "Open a call for pricing"}</div></div>
     <div className="metric"><div className="metric-label">Captured calls</div>
       <div className="metric-primary">{fmtNum(calls.length)}</div>
       <div className="metric-sub">Prompts, responses &amp; tool calls</div></div>
