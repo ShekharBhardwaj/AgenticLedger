@@ -17,6 +17,15 @@ SCHEMA = (
         FOREIGN KEY (dataset_id, version) REFERENCES eval_versions(dataset_id, version) ON DELETE CASCADE
     )""",
     "CREATE INDEX IF NOT EXISTS eval_cases_source_idx ON eval_cases(action_id)",
+    """CREATE TABLE IF NOT EXISTS eval_reviews (
+        review_id TEXT PRIMARY KEY, job_id TEXT NOT NULL, position_in_job INTEGER NOT NULL,
+        dataset_id TEXT NOT NULL, version INTEGER NOT NULL, created_at DOUBLE PRECISION NOT NULL,
+        result TEXT NOT NULL,
+        FOREIGN KEY (dataset_id, version) REFERENCES eval_versions(dataset_id, version) ON DELETE CASCADE,
+        FOREIGN KEY (job_id, position_in_job) REFERENCES replay_steps(job_id, position_in_job) ON DELETE CASCADE
+    )""",
+    "CREATE INDEX IF NOT EXISTS eval_reviews_job_idx ON eval_reviews(job_id, position_in_job)",
+    "CREATE INDEX IF NOT EXISTS eval_reviews_version_idx ON eval_reviews(dataset_id, version)",
 )
 
 
@@ -55,7 +64,34 @@ _REPORT_FIELDS = """SELECT c.action_id, c.session_id, c.parent_action_id, c.fram
                     c.cost_usd, c.stop_reason, c.error_detail, c.status_code FROM llm_calls c """
 
 
+_REVIEW_INSERT = """INSERT INTO eval_reviews
+    (review_id, job_id, position_in_job, dataset_id, version, created_at, result)
+    SELECT ?, s.job_id, s.position_in_job, s.ref_id, s.dataset_version, ?, ?
+    FROM replay_steps s JOIN eval_versions v ON s.ref_id=v.dataset_id AND s.dataset_version=v.version
+    WHERE s.job_id=? AND s.position_in_job=? AND s.replay_action_id=? AND s.scope='dataset'"""
+
+
 class DatasetReads:
+    async def review_input(self, job_id, action_id):
+        rows = await self._dataset_read(
+            """SELECT s.position_in_job, s.replay_action_id, e.document, e.position_in_set,
+                      c.content, c.stop_reason, c.status_code, c.error_detail
+               FROM replay_steps s JOIN llm_calls c ON c.action_id=s.replay_action_id
+               JOIN eval_cases e ON e.dataset_id=s.ref_id AND e.version=s.dataset_version
+                    AND e.action_id=s.original_action_id
+               WHERE s.job_id=? AND s.original_action_id=? AND s.scope='dataset'
+                    AND s.status='ok' AND e.verified=1""", [job_id, action_id])
+        return rows[0] if rows else None
+
+    async def review_history(self, job_id):
+        rows = await self._dataset_read(
+            """SELECT r.created_at, r.result, s.original_action_id
+               FROM eval_reviews r JOIN replay_steps s
+               ON s.job_id=r.job_id AND s.position_in_job=r.position_in_job
+               WHERE r.job_id=? ORDER BY r.created_at, r.review_id""", [job_id])
+        return [dict(json.loads(r["result"]), created_at=r["created_at"], action_id=r["original_action_id"])
+                for r in rows]
+
     async def dataset_versions(self, dataset_id=None):
         where = ("v.dataset_id=?" if dataset_id else
                  "v.version=(SELECT MAX(version) FROM eval_versions WHERE dataset_id=v.dataset_id)")
@@ -138,6 +174,11 @@ class DatasetReads:
 
 
 class SQLiteDatasets(DatasetReads):
+    async def save_review(self, *values):
+        cur = await self._db.execute(_REVIEW_INSERT, values)
+        await self._db.commit()
+        return cur.rowcount == 1
+
     async def _dataset_read(self, query, args):
         async with self._db.execute(query, args) as cur:
             return [dict(r) for r in await cur.fetchall()]
@@ -171,6 +212,9 @@ class SQLiteDatasets(DatasetReads):
 
 
 class PostgresDatasets(DatasetReads):
+    async def save_review(self, *values):
+        return await self._pool.execute(_sql(_REVIEW_INSERT), *values) == "INSERT 0 1"
+
     async def _dataset_read(self, query, args):
         return [dict(r) for r in await self._pool.fetch(_sql(query), *args)]
 

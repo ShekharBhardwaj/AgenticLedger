@@ -75,6 +75,9 @@ def _case(raw, previous, clean, actor, now, importing):
     note = clean(_text(raw.get("note", ""), "a note", 2000, optional=True))
     case.update(case_id=key, checks=safe, source=source, note=note)
     old = previous.get(key, {})
+    rubric = clean(_text(raw.get("rubric", old.get("rubric", "")), "a rubric", 1600, optional=True))
+    if rubric:
+        case["rubric"] = rubric
     critical = raw.get("critical", old.get("critical", False))
     if type(critical) is not bool:
         raise ValueError("critical must be a boolean.")
@@ -86,12 +89,14 @@ def _case(raw, previous, clean, actor, now, importing):
     if verify is True:
         if not positive_expectation(safe):
             raise ValueError("Set an expected answer, phrase, fields or tool before verifying.")
-        if checks != safe or ("input" in raw and raw["input"].strip() != case["input"]):
+        if (checks != safe or ("input" in raw and raw["input"].strip() != case["input"])
+                or ("rubric" in raw and raw["rubric"].strip() != rubric)):
             raise ValueError("Save a draft first to review redacted content.")
         if source in ("business_rule", "outcome", "external") and not note:
             raise ValueError("Record the rule, outcome or validation evidence in the note.")
         case.update(verified_by=actor, verified_at=now)
-    elif verify is None and old.get("verified_by") and critical == old.get("critical", False):
+    elif (verify is None and old.get("verified_by") and critical == old.get("critical", False)
+          and rubric == old.get("rubric", "")):
         # JSON booleans and numbers compare equal in Python. A type change needs review.
         prior = {k: old.get(k) for k in case}
         if json.dumps(prior, sort_keys=True) == json.dumps(case, sort_keys=True):

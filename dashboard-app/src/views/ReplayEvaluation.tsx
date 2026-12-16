@@ -1,3 +1,4 @@
+import ConfidenceSummary, { Confidence } from "./Confidence";
 import { datasets, Revision, Thresholds } from "../datasets";
 import { ThresholdFields, ThresholdReport, ThresholdResults, ThresholdSummary, thresholdValues } from "./Thresholds";
 import { useEffect, useMemo, useState } from "react";
@@ -13,6 +14,7 @@ interface Check {
 }
 
 export interface Evaluation {
+  confidence?: Confidence | null;
   dataset?: Pick<Revision, "dataset_id" | "name" | "version" | "case_count">;
   thresholds: ThresholdReport;
   original_p95_latency_ms: number | null;
@@ -97,6 +99,7 @@ export function EvaluationResult({ result: r, model, indices, select, reference 
     <h4 role="status">{verdict[r.recommendation]}</h4>
     <p>{r.reason} No model settings were changed.</p>
     <ThresholdResults report={r.thresholds} />
+    <ConfidenceSummary value={r.confidence} metric={reference ? "agreement" : "success"} />
     <div className="muted">Evaluated {r.evaluated} of {r.total} steps. A step passes when all of its checks pass.</div>
     {(r.regressions > 0 || r.improvements > 0) && <p>{r.regressions} newly failing · {r.improvements} newly passing</p>}
     <div className="eval-table">

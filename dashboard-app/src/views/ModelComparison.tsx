@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { fmtUsd, JobSummary, post } from "../api";
 
+import ConfidenceSummary, { Confidence } from "./Confidence";
+
 interface Metrics {
   passed: number;
   cost_usd: number | null;
@@ -11,6 +13,7 @@ interface Metrics {
 }
 
 interface CandidateResult {
+  confidence?: Confidence | null;
   job_id: string;
   model: string;
   provider: string;
@@ -165,6 +168,7 @@ export default function ModelComparison({ history, initial, datasetId, version, 
           {outcomes[c.metrics.recommendation]} · {c.metrics.regressions} newly failing · {c.metrics.improvements} newly passing
         </b>}
         {c.reason && <div>{c.reason}</div>}
+        <ConfidenceSummary value={c.confidence} />
       </div>)}
     </>}
   </section>;

@@ -19,7 +19,8 @@ from pathlib import Path
 import httpx2 as httpx
 import uvicorn
 
-RATES = {"demo-original": [3, 12], "demo-fast": [0.3, 1.2], "demo-balanced": [1.2, 4.8]}
+RATES = {"demo-original": [3, 12], "demo-fast": [0.3, 1.2], "demo-balanced": [1.2, 4.8],
+         "demo-judge": [2, 6], "demo-embed": [0.5, 0]}
 CASES = {
     "returns-4821": (
         "Return window · Order 4821",
@@ -71,12 +72,27 @@ def reply(model, messages):
 
 async def simulate(request):
     if request.url.path == "/v1/models":
-        return httpx.Response(200, json={"data": [{"id": model} for model in RATES if model != "demo-original"]})
+        return httpx.Response(200, json={"data": [{"id": "demo-fast"}, {"id": "demo-balanced"}]})
+    if request.url.path == "/v1/embeddings":
+        data = json.loads(request.content)
+        if data["model"] == "demo-embed":
+            expected, answer = data["input"]
+            # Illustrate how topically similar text can contain a wrong dollar amount.
+            vector = [1.0, 0.05] if expected in answer else [0.95, 0.3]
+            return httpx.Response(200, json={"usage": {"prompt_tokens": 35}, "data": [
+                {"index": 0, "embedding": [1.0, 0]}, {"index": 1, "embedding": vector}]})
     if request.url.path == "/v1/chat/completions":
         try:
             data = json.loads(request.content)
             model = data["model"]
-            if model in RATES:
+            if model == "demo-judge":
+                payload = json.loads(data["messages"][-1]["content"])
+                expected = payload["expectation"].get("contains") or payload["expectation"].get("exact")
+                verdict = "pass" if expected and expected in payload["answer"] else "contradiction"
+                message = {"role": "assistant", "content": json.dumps({"verdict": verdict})}
+                return httpx.Response(200, json={"model": model, "usage": {"prompt_tokens": 158, "completion_tokens": 10},
+                                                  "choices": [{"finish_reason": "stop", "message": message}]})
+            if model in ("demo-original", "demo-fast", "demo-balanced"):
                 result = reply(model, data["messages"])
                 await asyncio.sleep(0.18 if model == "demo-fast" else 0.36)
                 return httpx.Response(200, json=result)
@@ -149,6 +165,7 @@ async def seed(store):
         action = trace + "-1"
         support.append(dict(case_id=action, action_id=action, checks={"contains": phrase},
                             critical=trace == "refund-7332",
+                            rubric="The reply must reflect the confirmed order facts. " + evidence,
                             source="outcome", note=evidence, verified_at=reviewed,
                             verified_by="Simulated reviewer"))
     await store.save_dataset(dict(
@@ -162,7 +179,8 @@ async def seed(store):
 def demo_app(dsn, url):
     from agenticledger.proxy.app import create_app
 
-    app = create_app(upstream_url=url, dsn=dsn, replay_targets={"openai": {"url": url, "key": "demo"}})
+    target = dict(url=url, key="demo", review_models={"judge": "demo-judge", "similarity": "demo-embed"})
+    app = create_app(upstream_url=url, dsn=dsn, replay_targets={"openai": target})
     startup = app.router.lifespan_context
 
     @asynccontextmanager

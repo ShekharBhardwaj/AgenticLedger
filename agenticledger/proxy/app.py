@@ -69,7 +69,7 @@ from fastapi.responses import (
     StreamingResponse,
 )
 
-from . import bulk_replay, comparisons, providers, regression
+from . import bulk_replay, comparisons, providers, regression, reviews
 from .alerts import AlertConfig, check_and_fire
 from .attribution import AttributionResolver
 from .auth import (
@@ -3121,6 +3121,9 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                 if job:
                     return job
         raise HTTPException(status_code=404, detail="job not found")
+
+    reviews.install_reviews(app, _require, _audit, _read_replay, replay_targets or {},
+                            _fleet_policy, _redactor, _capture_level)
 
     @app.post("/api/replay/regression")
     async def api_regression(request: Request) -> JSONResponse:

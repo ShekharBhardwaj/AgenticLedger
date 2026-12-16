@@ -76,6 +76,7 @@ def summarize(job):
     row["metrics"].update({key: evaluation[key] for key in (
         "savings_usd", "recommendation", "regressions", "improvements")})
     row["metrics"]["thresholds"] = evaluation["thresholds"]["status"]
+    row["confidence"] = evaluation["confidence"]
     row["reason"] = evaluation["reason"]
     return row
 

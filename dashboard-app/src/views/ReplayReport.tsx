@@ -1,4 +1,5 @@
 import { useRef, useState } from "react";
+import AnswerReview from "./AnswerReview";
 import { BatchJob, BatchStep, fmtUsd, plural } from "../api";
 import { costLabel } from "../cost";
 import ReplayEvaluation, { EvaluationResult } from "./ReplayEvaluation";
@@ -59,6 +60,7 @@ export default function ReplayReport({ job, onOpenSession, numberOf }: {
   job: BatchJob; onOpenSession?: (sid: string) => void;
   numberOf?: (id: string) => number | null;
 }) {
+  const [reviewing, setReviewing] = useState("");
   const [onlyChanges, setOnlyChanges] = useState(false);
   const [limit, setLimit] = useState(20);
   const report = job.report!;
@@ -166,6 +168,15 @@ export default function ReplayReport({ job, onOpenSession, numberOf }: {
             " · Same arguments" : " · Different arguments")}
           {score.text_similarity != null && (tools ? " · " : "") + Math.round(score.text_similarity * 100) + "% text overlap"}
         </div>}
+        {grade?.replay_complete && s.replay_content && grade.checks.some(c => ["contains", "exact", "json"].includes(c.kind)) &&
+          <div className="answer-review">
+            <button className="link-btn" aria-expanded={reviewing === s.original_action_id}
+              onClick={() => setReviewing(reviewing === s.original_action_id ? "" : s.original_action_id)}>
+              Review meaning
+            </button>
+            {reviewing === s.original_action_id &&
+              <AnswerReview jobId={job.job_id} actionId={s.original_action_id} />}
+          </div>}
       </article>;
     })}
     {shown.length > limit && <button className="link-btn" onClick={() => setLimit(limit + 20)}>Show more steps</button>}

@@ -84,7 +84,8 @@ def grade(data, originals, candidate, baseline=None):
                for name, prefix in (("previous", "original"), ("current", "replay"))}
     return dict(status="block" if reasons else "pass", evaluated=len(ids), excluded=len(data["cases"]) - len(ids),
                 regressions=regressions, improvements=result["improvements"], critical_failures=critical,
-                thresholds=thresholds, reasons=reasons, failures=failures, **metrics)
+                thresholds=thresholds, reasons=reasons, failures=failures,
+                confidence=result["confidence"], **metrics)
 
 
 async def check(request, body, read_dataset, read_replay):

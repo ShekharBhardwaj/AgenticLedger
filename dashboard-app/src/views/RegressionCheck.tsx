@@ -2,6 +2,8 @@ import { useState } from "react";
 import { fmtUsd, JobSummary, post } from "../api";
 import { ThresholdReport, ThresholdResults } from "./Thresholds";
 
+import ConfidenceSummary, { Confidence } from "./Confidence";
+
 interface Measures {
   passed: number;
   success_rate: number;
@@ -13,6 +15,7 @@ interface Measures {
 }
 
 interface Report {
+  confidence?: Confidence | null;
   status: "pass" | "block";
   previous: Measures;
   current: Measures;
@@ -102,6 +105,7 @@ export default function RegressionCheck({ history, datasetId, version, selected 
           )}</tbody>
         </table>
       </div>
+      <ConfidenceSummary value={report.confidence} baseline="Previous" />
       <ThresholdResults report={report.thresholds} />
       {report.failures.length > 0 && <details open>
         <summary>Cases to review ({report.failures.length})</summary>

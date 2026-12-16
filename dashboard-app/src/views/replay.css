@@ -123,3 +123,10 @@
 .compare-body .compare-confirm { margin-top: 12px; }
 .datasets .compare-body label.saved-choice { display: flex; align-items: center; gap: 8px; }
 .compare-body [role=group] + [role=group] { border-top: 1px solid var(--border); margin-top: 12px; }
+.confidence { margin-bottom: 12px; }
+.answer-review > section { padding: 12px; background: var(--bg-panel); border: 1px solid var(--border); border-radius: 8px; }
+.answer-review .review-text { white-space: pre-wrap; padding: 10px; max-height: 220px; overflow: auto; background: var(--bg-input); }
+.answer-review .review-history { margin: 14px 0; max-height: 300px; overflow-y: auto; }
+.answer-review .review-history .compare-title { padding: 8px 0; border-bottom: 1px solid var(--border); }
+.answer-review .compare-row { align-items: center; }
+.answer-review .compare-title strong { font-weight: 600; }

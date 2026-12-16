@@ -72,6 +72,13 @@ choose **Compare another model**.
    errors. Choose **Compare saved models** to return to the table
    without replaying the cases again.
 
+## Investigate a changed answer
+
+[Review the refund example](answer-reviews.md#try-the-refund-example) to see
+how a factually incorrect reply can score highly on semantic similarity.
+Open the confidence interval in a report to inspect the uncertainty in
+a small sample.
+
 ## Start a comparison on your own data
 
 Choose **Compare another model** if a report is already open. Pick a

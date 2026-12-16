@@ -101,6 +101,13 @@ requires no provider requests.
 
 [Try the two-model demo](replay-evaluation.md#compare-two-models-together).
 
+## Review meaning
+
+Use the optional `rubric` field for grading guidance. Changing the rubric
+requires new verification. [Review a replayed answer](answer-reviews.md)
+to compare human decisions, judge verdicts and semantic similarity. The
+original verified checks continue to control release decisions.
+
 ## Check a release
 
 Mark a linked case **Critical case** to block releases whenever it fails.

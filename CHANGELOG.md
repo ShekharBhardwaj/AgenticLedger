@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Replay evaluation
+- [Review answer meaning and confidence](docs/answer-reviews.md). Compare
+  optional model judgments with human decisions, measure semantic similarity
+  and inspect statistical uncertainty without changing release checks.
 - [Check releases in the dashboard and CI](docs/regression-testing.md).
   Compare saved jobs or fresh outputs against reviewed cases, flag critical
   failures and return a nonzero exit code for blocked or unavailable checks.

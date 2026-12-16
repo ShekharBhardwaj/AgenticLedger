@@ -6,6 +6,7 @@ import re
 from collections import Counter
 from typing import Optional
 
+from .confidence import confidence
 from .stream import is_stream_error
 from .thresholds import assess_thresholds, p95_latency, validate_thresholds
 
@@ -249,6 +250,7 @@ def evaluate_replay(pairs: dict, total: int, payload, *, known_size=True) -> dic
     positive = all(positive_expectation(rule) for rule in payload["checks"])
     valid_reference = all(not rule.get("reference") or step["original_passed"]
                           for rule, step in zip(payload["checks"], steps, strict=True))
+    result["confidence"] = confidence(result) if enough and complete and positive and valid_reference else None
     result["thresholds"] = assess_thresholds(
         result, thresholds, complete=enough and complete and positive and valid_reference)
     recommendation = "insufficient"
