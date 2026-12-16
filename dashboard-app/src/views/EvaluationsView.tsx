@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Call, del, get, getCall, post, put } from "../api";
 import { Catalog, Dataset, datasets, eligible, Example, promptText, Revision } from "../datasets";
+import { ThresholdFields, ThresholdSummary, thresholdValues } from "./Thresholds";
 import "./datasets.css";
 
 const home = "#/evaluations";
@@ -12,7 +13,7 @@ const urlFor = (trace: string) => "#/traces/" + encodeURIComponent(trace);
 
 function snapshot(data: Dataset, cases: unknown[] = data.cases) {
   const { name, tags, version } = data;
-  return { name, tags, version, cases };
+  return { name, tags, version, cases, thresholds: data.thresholds };
 }
 
 function useOperation() {
@@ -171,10 +172,16 @@ function Review({ data, index, editable, refresh }: {
         if (mode === "exact") rules.exact = answer; else rules.contains = answer;
       }
       if (checks.exact && checks.contains && values.get("additional")) rules.contains = String(values.get("additional"));
+      if (values.get("excludes")) rules.excludes = String(values.get("excludes"));
       if (tools === "none") rules.expected_tools = [];
       if (tools === "names") {
         rules.expected_tools = split(String(values.get("names")));
         if (!rules.expected_tools.length) throw new Error("Enter the required tool names.");
+        const args = String(values.get("arguments") || "").trim();
+        if (args) {
+          try { rules.expected_arguments = JSON.parse(args); }
+          catch { throw new Error("Enter one JSON array with the arguments for each tool."); }
+        }
       }
       const fields = String(values.get("fields") || "").trim();
       if (fields) {
@@ -214,12 +221,18 @@ function Review({ data, index, editable, refresh }: {
           </label>
           {checks.exact && checks.contains && <label>Additional required phrase<input name="additional" defaultValue={checks.contains} /></label>}
           <small>{mode === "exact" ? "JSON formatting and key order may differ." : "Use a distinctive phrase. A partial match alone cannot prove correctness."}</small>
-          <details open={!!checks.expected_tools || !!checks.expected_json}>
-            <summary>Tools and structured fields (optional)</summary>
+          <details open={!!checks.expected_tools || !!checks.expected_json || !!checks.excludes}>
+            <summary>Tools, forbidden phrases and structured fields (optional)</summary>
+            <label>Forbidden phrase<input name="excludes" defaultValue={checks.excludes} /></label>
             <label>Tool use<select value={tools} onChange={e => setTools(e.target.value)}>
               <option value="any">Any tools are fine</option><option value="names">Require specific tools</option><option value="none">No tools allowed</option>
             </select></label>
             {tools === "names" && <label>Tool names, separated by commas<input name="names" defaultValue={checks.expected_tools?.join(", ")} /></label>}
+            {tools === "names" && <label>Exact tool arguments (optional)
+              <textarea name="arguments" defaultValue={checks.expected_arguments ? JSON.stringify(checks.expected_arguments) : ""}
+                placeholder='[{"order_id":"4821"}]' />
+              <small>Use one object per tool, in the expected order. Leave empty to check names only.</small>
+            </label>}
             <label>Required fields in a JSON answer<textarea name="fields" rows={2}
               defaultValue={checks.expected_json ? JSON.stringify(checks.expected_json) : ""} /></label>
             <small>Extra fields are allowed. Leave this empty for plain text.</small>
@@ -283,6 +296,21 @@ function Detail({ data, canEdit, initial }: { data: Dataset; canEdit: boolean; i
     <p>{data.verified_count} of {data.case_count} verified. Use <b>Compare models</b> on the source trace to check a replay against verified cases in the latest version.</p>
     {data.version !== data.versions[0].version && <p>Historical version · <a href={link(data)}>Open latest version</a></p>}
     {data.case_count < data.original_count && <p role="alert">Some source calls were erased or expired. Save a new version with the remaining cases to evaluate again.</p>}
+    <ThresholdSummary values={data.thresholds} />
+    {editable && <details>
+      <summary>Set replay thresholds</summary>
+      <form onSubmit={e => {
+        e.preventDefault();
+        const thresholds = thresholdValues(new FormData(e.currentTarget));
+        void run(async () => {
+          await put(path(data), { ...snapshot(data), thresholds });
+          refresh(index);
+        });
+      }}>
+        <ThresholdFields values={data.thresholds} />
+        <button className="compare-primary" disabled={busy || !data.case_count}>Save thresholds as a new version</button>
+      </form>
+    </details>}
     {editable && <details>
       <summary>Manage dataset</summary>
       <form onSubmit={e => {

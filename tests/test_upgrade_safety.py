@@ -117,6 +117,11 @@ async def test_a_0_8_2_postgres_db_migrates_ids_and_precision(tmp_path):
         "DROP TABLE IF EXISTS eval_cases, eval_versions, replay_steps, llm_calls, api_tokens, audit_log,"
         " tool_executions, run_markers, labels")
     await conn.execute(PG_0_8_2_DDL)
+    # Exercise the separate upgrade from the first version of evaluation datasets.
+    await conn.execute("""CREATE TABLE eval_versions (dataset_id TEXT, version INTEGER, name TEXT,
+        project TEXT, tags TEXT, created_at DOUBLE PRECISION, created_by TEXT, original_count INTEGER,
+        PRIMARY KEY (dataset_id, version))""")
+    await conn.execute("INSERT INTO eval_versions VALUES ('set',1,'Existing',NULL,'[]',1,'editor',0)")
     await conn.execute(
         "INSERT INTO llm_calls (action_id, session_id, timestamp, model_id,"
         " provider, messages, content, tokens_in, tokens_out, cost_usd)"
@@ -128,6 +133,8 @@ async def test_a_0_8_2_postgres_db_migrates_ids_and_precision(tmp_path):
 
     store = await Store.connect(PG_DSN)
     try:
+        previous = (await store.dataset_versions("set"))[0]
+        assert previous["name"] == "Existing" and previous["thresholds"] == {}
         # The UUID row is still readable, by its string id.
         old = await store.get("9e107d9d-3721-4a41-8451-2ee12c58cadb")
         assert old is not None and old["content"] == "answer"

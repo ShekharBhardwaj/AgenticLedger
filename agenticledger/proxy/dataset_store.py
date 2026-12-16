@@ -6,7 +6,7 @@ SCHEMA = (
     """CREATE TABLE IF NOT EXISTS eval_versions (
         dataset_id TEXT NOT NULL, version INTEGER NOT NULL, name TEXT NOT NULL,
         project TEXT, tags TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL,
-        created_by TEXT NOT NULL, original_count INTEGER NOT NULL,
+        created_by TEXT NOT NULL, original_count INTEGER NOT NULL, thresholds TEXT NOT NULL DEFAULT '{}',
         PRIMARY KEY (dataset_id, version)
     )""",
     """CREATE TABLE IF NOT EXISTS eval_cases (
@@ -31,8 +31,8 @@ def _sql(query):
 
 
 _VERSION = """INSERT INTO eval_versions
-    (dataset_id, version, name, project, tags, created_at, created_by, original_count)
-    SELECT ?,?,?,?,?,?,?,?
+    (dataset_id, version, name, project, tags, created_at, created_by, original_count, thresholds)
+    SELECT ?,?,?,?,?,?,?,?,?
     WHERE COALESCE((SELECT MAX(version) FROM eval_versions WHERE dataset_id=?), 0)=?
     ON CONFLICT DO NOTHING"""
 _CASE = """INSERT INTO eval_cases
@@ -44,7 +44,8 @@ _DELETE = """DELETE FROM eval_versions WHERE dataset_id=?
 def _rows(data):
     did, rev, cases = data["dataset_id"], data["version"], data["cases"]
     header = (did, rev, data["name"], data["project"], json.dumps(data["tags"]),
-              data["created_at"], data["created_by"], len(cases), did, rev - 1)
+              data["created_at"], data["created_by"], len(cases),
+              json.dumps(data.get("thresholds", {}), allow_nan=False), did, rev - 1)
     return header, [(did, rev, i, case.get("action_id"), int(bool(case.get("verified_by"))),
                      json.dumps(case, allow_nan=False)) for i, case in enumerate(cases)]
 
@@ -60,7 +61,7 @@ class DatasetReads:
              AND c.verified=1) AS verified_count
             FROM eval_versions v WHERE {where} ORDER BY {order}"""
         rows = await self._dataset_read(query, [dataset_id] if dataset_id else [])
-        return [dict(row, tags=json.loads(row["tags"])) for row in rows]
+        return [dict(row, tags=json.loads(row["tags"]), thresholds=json.loads(row["thresholds"])) for row in rows]
 
     async def dataset_cases(self, dataset_id, version):
         rows = await self._dataset_read(

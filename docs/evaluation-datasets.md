@@ -49,6 +49,15 @@ All model calls, reviewers, prices and orders in this demo are simulated.
    Each evaluation uses the selected version and only matching, completed
    steps. Full replay coverage is required for a trial recommendation.
 
+## Decide when to trial a replay
+
+Use **Set replay thresholds** on a dataset to save limits for quality,
+cost, latency and sample size. The [threshold guide](replay-evaluation.md#set-acceptance-thresholds)
+walks through a replay that passes every correctness check and misses a
+latency target. Each version keeps its own thresholds, including on export
+and import. When updating a dataset via API, omit `thresholds` to preserve
+the current limits or send `{}` to clear them.
+
 ## Versioning and data handling
 
 - Each save creates a snapshot. Select an older version to inspect or
@@ -88,7 +97,8 @@ All model calls, reviewers, prices and orders in this demo are simulated.
 | `POST /api/replay/jobs/{job_id}/evaluate` | Send `dataset_id` and integer `version` together to pin a review. |
 
 A case has either an `action_id` or standalone `input`. Supported checks are
-`contains`, `exact`, `expected_tools` and `expected_json`. Sources are
+`contains`, `excludes`, `exact`, `expected_tools`, `expected_arguments` and
+`expected_json`. Sources are
 `human`, `business_rule`, `outcome`, `external` and `import`. Send
 `verify: true` to approve or `verify: false` to revoke. Omit it to preserve
 an unchanged review. The server supplies the reviewer and timestamp.

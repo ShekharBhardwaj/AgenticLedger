@@ -1,16 +1,24 @@
-import { datasets, Revision } from "../datasets";
+import { datasets, Revision, Thresholds } from "../datasets";
+import { ThresholdFields, ThresholdReport, ThresholdResults, ThresholdSummary, thresholdValues } from "./Thresholds";
 import { useEffect, useMemo, useState } from "react";
 import { BatchJob, fmtUsd, post } from "../api";
 
 interface Check {
   action_id: string;
   contains?: string;
+  excludes?: string;
+  expected_arguments?: Record<string, unknown>[];
   expected_tools?: string[];
   expected_json?: Record<string, unknown>;
 }
 
 interface Result {
   dataset?: Pick<Revision, "dataset_id" | "name" | "version" | "case_count">;
+  thresholds: ThresholdReport;
+  original_p95_latency_ms: number | null;
+  replay_p95_latency_ms: number | null;
+  regressions: number;
+  improvements: number;
   evaluated: number;
   total: number;
   original_passed: number;
@@ -27,21 +35,25 @@ interface Result {
   reason: string;
   steps: {
     action_id: string;
+    original_complete: boolean;
+    replay_complete: boolean;
     original_passed: boolean;
     replay_passed: boolean;
-    checks: { kind: "exact" | "contains" | "tools" | "json" | "response" | "arguments"; original: boolean; replay: boolean }[];
+    checks: { kind: "excludes" | "exact" | "contains" | "tools" | "json" | "response" | "arguments"; original: boolean; replay: boolean }[];
   }[];
 }
 
 interface Draft {
   text: string;
+  excludes: string;
+  args: string;
   tools: "ignore" | "none" | "names";
   names: string;
   json: string;
 }
 
-const empty: Draft = { text: "", tools: "ignore", names: "", json: "" };
-const configured = (d: Draft) => !!(d.text.trim() || d.tools !== "ignore" || d.json.trim());
+const empty: Draft = { text: "", excludes: "", args: "", tools: "ignore", names: "", json: "" };
+const configured = (d: Draft) => !!(d.text.trim() || d.excludes.trim() || d.tools !== "ignore" || d.json.trim());
 const percent = (n: number | null) => n == null ? "Not assessed" : `${Number((n * 100).toFixed(1))}%`;
 const fraction = (n: number, total: number) => total ? `${n} / ${total}` : "Not assessed";
 const costPerPass = (cost: number | null, passed: number) =>
@@ -50,11 +62,16 @@ const costPerPass = (cost: number | null, passed: number) =>
 function makeCheck(action_id: string, draft: Draft, step: number) {
   const check: Check = { action_id };
   if (draft.text.trim()) check.contains = draft.text;
+  if (draft.excludes.trim()) check.excludes = draft.excludes;
   if (draft.tools === "none") check.expected_tools = [];
   if (draft.tools === "names") {
     const names = draft.names.split(",").map((s) => s.trim());
     if (names.some((n) => !n)) throw new Error(`Enter the tool names for step ${step}.`);
     check.expected_tools = names;
+    if (draft.args.trim()) {
+      try { check.expected_arguments = JSON.parse(draft.args); }
+      catch { throw new Error(`Enter one JSON array of tool arguments for step ${step}.`); }
+    }
   }
   if (draft.json.trim()) {
     try {
@@ -69,7 +86,8 @@ function makeCheck(action_id: string, draft: Draft, step: number) {
 }
 
 const verdict = { review: "Review both answers", trial: "Trial the replay model", keep: "Keep the original model", insufficient: "Insufficient evidence" };
-const labels = { exact: "Answer", response: "Response", arguments: "Arguments", contains: "Text", tools: "Tools", json: "JSON" };
+const latency = (ms: number | null) => ms == null ? "Unknown" : Number(ms.toFixed(2)) + " ms";
+const labels = { excludes: "Forbidden phrase check", exact: "Answer", response: "Response", arguments: "Arguments", contains: "Text", tools: "Tools", json: "JSON" };
 
 function EvaluationResult({ result: r, model, indices, select, reference }: {
   reference: boolean;
@@ -78,7 +96,9 @@ function EvaluationResult({ result: r, model, indices, select, reference }: {
   return <section aria-label="Replay evaluation results" className="eval-result">
     <h4 role="status">{verdict[r.recommendation]}</h4>
     <p>{r.reason} No model settings were changed.</p>
+    <ThresholdResults report={r.thresholds} />
     <div className="muted">Evaluated {r.evaluated} of {r.total} steps. A step passes when all of its checks pass.</div>
+    {(r.regressions > 0 || r.improvements > 0) && <p>{r.regressions} newly failing · {r.improvements} newly passing</p>}
     <div className="eval-table">
       <table className="grid">
         <thead><tr><th>Measure</th><th>Original</th><th>{model}</th></tr></thead>
@@ -86,6 +106,7 @@ function EvaluationResult({ result: r, model, indices, select, reference }: {
           <tr><th>{reference ? "Matching steps" : "Task success"}</th><td>{fraction(r.original_passed, r.evaluated)}</td><td>{fraction(r.replay_passed, r.evaluated)}</td></tr>
           <tr><th>{reference ? "Checks matched" : "Quality · checks passed"}</th><td>{percent(r.original_quality)}</td><td>{percent(r.replay_quality)}</td></tr>
           <tr><th>{reference ? "Tool selection matches" : "Tool selection accuracy"}</th><td>{fraction(r.original_tools_correct, r.tools_evaluated)}</td><td>{fraction(r.replay_tools_correct, r.tools_evaluated)}</td></tr>
+          <tr><th>P95 latency</th><td>{latency(r.original_p95_latency_ms)}</td><td>{latency(r.replay_p95_latency_ms)}</td></tr>
           <tr><th>Evaluated cost</th><td>{fmtUsd(r.original_cost_usd)}</td><td>{fmtUsd(r.replay_cost_usd)}</td></tr>
           <tr><th>Cost per passed step</th><td>{costPerPass(r.original_cost_usd, r.original_passed)}</td><td>{costPerPass(r.replay_cost_usd, r.replay_passed)}</td></tr>
         </tbody>
@@ -103,6 +124,7 @@ function EvaluationResult({ result: r, model, indices, select, reference }: {
             <td><button type="button" className="link-btn" onClick={() => select(s.action_id)}>Step {indices.get(s.action_id)}</button></td>
             {(["original", "replay"] as const).map((side) => <td key={side}>
               <strong>{s[side === "original" ? "original_passed" : "replay_passed"] ? "Pass" : "Fail"}</strong>
+              {s[side === "original" ? "original_complete" : "replay_complete"] === false && <div>Incomplete response</div>}
               <div className="muted">{s.checks.map((c) => `${labels[c.kind]} ${c[side] ? "passed" : "failed"}`).join(" · ")}</div>
             </td>)}
           </tr>)}</tbody>
@@ -149,7 +171,7 @@ export default function ReplayEvaluation({ job }: { job: BatchJob }) {
     setResult(null);
     setError("");
   };
-  const evaluate = async (reference = false, dataset?: Revision) => {
+  const evaluate = async (reference = false, dataset?: Revision, thresholds?: Thresholds) => {
     setError("");
     setBusy(true);
     setResult(null);
@@ -159,7 +181,7 @@ export default function ReplayEvaluation({ job }: { job: BatchJob }) {
         ? eligible.map((s) => ({ action_id: s.original_action_id, reference: true }))
         : Array.from(drafts, ([id, values]) => makeCheck(id, values, indices.get(id)!));
       const data = await post<Result>(`/api/replay/jobs/${encodeURIComponent(job.job_id)}/evaluate`,
-        dataset ? { dataset_id: dataset.dataset_id, version: dataset.version } : { checks });
+        dataset ? { dataset_id: dataset.dataset_id, version: dataset.version } : { checks, thresholds });
       setResult(data);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Evaluation failed.");
@@ -180,6 +202,7 @@ export default function ReplayEvaluation({ job }: { job: BatchJob }) {
         <button className="compare-primary" disabled={busy} onClick={() => evaluate(false, chosen)}>Check against dataset</button>
         <a href={"#/evaluations?id=" + chosen.dataset_id + "&version=" + chosen.version}>Review cases</a>
       </div>
+      <ThresholdSummary values={chosen.thresholds} />
       <p>Only verified cases linked to completed steps in this replay count.</p>
     </>}
     <div className="compare-title">
@@ -192,7 +215,10 @@ export default function ReplayEvaluation({ job }: { job: BatchJob }) {
       JSON formatting can differ. Use custom checks if other wording is acceptable.</p>
     <details open={expanded} onToggle={(e) => setExpanded(e.currentTarget.open)}>
       <summary>Advanced evaluation criteria</summary>
-      {expanded && <>
+      <form onSubmit={e => {
+        e.preventDefault();
+        void evaluate(false, undefined, thresholdValues(new FormData(e.currentTarget)));
+      }}>
         <p>Choose only what matters to your task. These checks use saved responses and are discarded when you leave.</p>
         <fieldset disabled={busy}>
           <label>Step to evaluate
@@ -215,6 +241,9 @@ export default function ReplayEvaluation({ job }: { job: BatchJob }) {
             <button type="button" className="link-btn" disabled={!!draft.json.trim()}
               onClick={() => change({ json: draft.text, text: "" })}>Move to JSON fields</button>
           </div> : <span className="muted">Matches a phrase anywhere, ignoring capitalization.</span>}
+          <label>Forbidden phrase (optional)
+            <input value={draft.excludes} onChange={e => change({ excludes: e.target.value })} />
+          </label>
           <label>Expected tools
             <select value={draft.tools} onChange={(e) => change({ tools: e.target.value as Draft["tools"] })}>
               <option value="ignore">Any tools are fine</option>
@@ -225,6 +254,10 @@ export default function ReplayEvaluation({ job }: { job: BatchJob }) {
           {draft.tools === "names" && <label>Tool names, separated by commas
             <input value={draft.names} onChange={(e) => change({ names: e.target.value })} />
           </label>}
+          {draft.tools === "names" && <label>Exact tool arguments (optional)
+            <textarea rows={2} value={draft.args} placeholder='[{"order_id":"4821"}]' onChange={e => change({ args: e.target.value })} />
+            <span className="muted">Enter a JSON array with one object per tool in order. Leave empty to check names only.</span>
+          </label>}
           {tools.length > 0 && <button type="button" className="link-btn"
             onClick={() => change({ tools: "names", names: tools.join(", ") })}>Use original tool names · {tools.join(", ")}</button>}
           <label>Required JSON fields · structured responses only
@@ -232,19 +265,23 @@ export default function ReplayEvaluation({ job }: { job: BatchJob }) {
               onChange={(e) => change({ json: e.target.value })} />
           </label>
           <div className="muted">Checks field values, ignoring extra fields, spacing and key order.</div>
+          <details onChange={() => { setResult(null); setError(""); }}>
+            <summary>Replay thresholds for these checks</summary>
+            <ThresholdFields />
+          </details>
           <div className="replay-controls">
             <button type="button" className="link-btn" disabled={!configured(draft)}
               onClick={() => change(empty)}>Clear step</button>
             {eligible.length > 1 && <button type="button" className="link-btn"
               disabled={!configured(draft) || drafts.size === eligible.length}
               onClick={() => change({}, true)}>Apply to unchecked steps</button>}
-            <button type="button" className="compare-primary" disabled={!drafts.size} onClick={() => evaluate()}>
+            <button type="submit" className="compare-primary" disabled={!drafts.size}>
               {busy ? "Evaluating…" : "Evaluate checks"}
             </button>
             <span className="muted">{drafts.size} / {eligible.length} replayed steps configured</span>
           </div>
         </fieldset>
-      </>}
+      </form>
     </details>
     {error && <div className="replay-error" role="alert">{error}</div>}
     {result && <>

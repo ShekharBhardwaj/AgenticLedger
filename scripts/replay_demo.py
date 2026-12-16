@@ -127,7 +127,7 @@ async def seed(store):
     reviewed = time.time()
     cases = []
     for index, (checks, note) in enumerate([
-        ({"expected_tools": ["lookup_order"]}, "Look up the order before advising on returns."),
+        ({"expected_tools": ["lookup_order"], "expected_arguments": [{"order_id": "4821"}]}, "Look up the order before advising on returns."),
         ({"contains": "18 days left"}, "30-day policy minus 12 days since delivery leaves 18 days."),
     ]):
         action = f"returns-4821-{index}"
@@ -136,6 +136,7 @@ async def seed(store):
     await store.save_dataset(dict(
         dataset_id="1a7d90b1-3882-4b78-af8a-7147bc2aa984", version=1, project=None,
         name="Return window", tags=["support", "simulated"], cases=cases,
+        thresholds={"min_success_pct": 100, "min_savings_pct": 50, "max_p95_latency_ms": 500},
         created_at=reviewed, created_by="Simulated reviewer",
     ))
 

@@ -971,3 +971,57 @@ test("standalone import on a phone always starts with a draft", async ({ page })
   await page.getByRole("button", { name: "Export JSON" }).click();
   expect((await event).suggestedFilename()).toMatch(/-v1.json$/);
 });
+
+test("saved replay thresholds block an otherwise cheaper model and preserve the prior version", async ({ page }) => {
+  await page.goto("/app#/traces/delivery-check");
+  await page.getByRole("link", { name: "Add to dataset" }).click();
+  await page.getByLabel("Dataset name").fill("Delivery latency");
+  await page.getByRole("button", { name: "Create dataset" }).click();
+  await page.getByLabel("Required phrase", { exact: true }).fill("delivered");
+  await page.getByRole("button", { name: "Verify and save" }).click();
+  await expect(page.getByText(/Verified by open/)).toBeVisible();
+  await page.getByText("Set replay thresholds").click();
+  await page.getByLabel("Minimum cost savings").fill("25");
+  await page.getByLabel("Maximum p95 latency").fill("500");
+  await page.getByRole("button", { name: "Save thresholds as a new version" }).click();
+  await expect(page.getByText("P95 latency ≤ 500 ms")).toBeVisible();
+  await page.getByLabel("Dataset version").selectOption("2");
+  await expect(page.getByText(/Historical version/)).toBeVisible();
+  await expect(page.getByText("P95 latency ≤ 500 ms")).toHaveCount(0);
+  await page.getByText("Open trace →").click();
+  await page.getByRole("button", { name: /Compare models/ }).click();
+  await page.getByLabel("Verified dataset").selectOption({label: "Delivery latency · v3"});
+  await page.getByRole("button", { name: "Check against dataset" }).click();
+  const thresholds = page.getByRole("region", { name: "Replay thresholds" });
+  await expect(thresholds).toContainText("Thresholds missed");
+  await expect(thresholds.getByRole("row", {name:/P95 latency/})).toContainText("600 ms");
+  await expect(thresholds.getByRole("row", {name:/Cost savings/})).toContainText("Pass");
+  await expect(page.getByText("Keep the original model")).toBeVisible();
+  await page.getByText("Review cases").click();
+  await page.getByText("Manage dataset").click();
+  page.once("dialog", dialog => dialog.accept());
+  await page.getByRole("button", { name: "Delete dataset" }).click();
+  await expect(page.getByRole("heading", { name: "Evaluation datasets" })).toBeVisible();
+});
+
+test("custom thresholds show missing metrics and never leave stale results on mobile", async ({ page }) => {
+  await page.setViewportSize({width: 360, height: 800});
+  await page.goto("/app#/traces/delivery-check");
+  await page.getByRole("button", { name: /Compare models/ }).click();
+  await page.getByText("Advanced evaluation criteria").click();
+  await page.getByLabel("Required text").fill("delivered");
+  await page.getByLabel("Forbidden phrase").fill("returned");
+  await page.getByText("Replay thresholds for these checks").click();
+  await page.getByLabel("Minimum tool selection accuracy").fill("100");
+  await page.getByRole("button", { name: "Evaluate checks" }).click();
+  const thresholds = page.getByRole("region", { name: "Replay thresholds" });
+  await expect(thresholds).toContainText("Thresholds inconclusive");
+  await expect(thresholds).toContainText("Unavailable");
+  await page.getByLabel("Minimum tool selection accuracy").fill("");
+  await expect(thresholds).toHaveCount(0);
+  await page.getByLabel("Maximum p95 latency").fill("600");
+  await page.getByRole("button", { name: "Evaluate checks" }).click();
+  await expect(thresholds).toContainText("All thresholds met");
+  await expect(page.getByText("Trial the replay model")).toBeVisible();
+  expect(await page.locator(".compare-box").evaluate(box => box.scrollWidth <= box.clientWidth + 1)).toBe(true);
+});

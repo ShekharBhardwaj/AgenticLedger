@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Replay evaluation
+- Set versioned replay thresholds for step success, quality, tool accuracy,
+  savings, cost per pass, P95 latency and sample size. Inspect missed targets,
+  changed outcomes, forbidden phrases and exact tool arguments offline.
 - Save versioned, project-scoped [evaluation datasets](docs/evaluation-datasets.md)
   from captured calls, review expectations and check saved replays. Imports
   start unverified. The support demo includes a simulated policy review.

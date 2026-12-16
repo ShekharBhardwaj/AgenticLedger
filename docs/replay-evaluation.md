@@ -70,6 +70,45 @@ usage is available.
 - **Review both answers** means both sides failed a requirement on the
   same step. Revisit the task and expectations before deciding to switch.
 
+## Set acceptance thresholds
+
+Choose **Evaluations**, open a dataset and select **Set replay thresholds**.
+Enter the limits that matter for your workload. Saving them creates a new
+version and preserves unchanged case approvals. Every comparison pinned
+to a version uses its own limits. Earlier datasets start without limits.
+To experiment on one saved replay, open **Advanced evaluation criteria**
+and expand **Replay thresholds for these checks**. These one-time limits
+apply only to **Evaluate checks**.
+
+In the simulated returns demo, **Check against dataset** requires 100%
+step success, at least 50% cost savings and P95 latency at most 500 ms.
+The fast replay saves more money but fails the return calculation. The
+balanced replay meets all three targets. Try changing the latency limit
+to 300 ms in a new dataset version. Reopen the balanced replay and evaluate
+again. Its answers still pass, but its 360 ms latency misses the target.
+
+| Threshold key | What the replay must achieve |
+| --- | --- |
+| `min_success_pct` | Minimum percentage of evaluated steps passing every check. |
+| `min_quality_pct` | Minimum percentage of individual checks passed. Steps with more checks contribute more. |
+| `min_tool_accuracy_pct` | Minimum percentage of tool selection checks passed. Argument checks count separately toward quality. |
+| `min_savings_pct` | Minimum percentage saved against the cost of the original calls. |
+| `max_p95_latency_ms` | Maximum 95th-percentile call latency, using nearest rank. For 20 calls this is the 19th fastest. |
+| `max_cost_per_pass_usd` | Maximum total evaluated cost divided by the number of passed steps. Failed steps still cost money. |
+| `min_steps` | Minimum number of evaluated steps in this replay. |
+
+Limits are inclusive. Percentages range from 0 to 100. Use a positive integer
+for the step count and nonnegative numbers for cost and latency. Omit unused
+keys. A missing latency, zero original cost for savings, no passed steps
+for cost per pass or no tool checks for accuracy leaves that metric unavailable.
+The report shows each target, observed value and status.
+
+An incomplete replay, a missing positive expectation or unknown original
+batch size makes the threshold decision inconclusive. A definite missed
+target on a complete replay fails the thresholds. Otherwise a required
+but unavailable metric makes them inconclusive. Even when the thresholds
+pass, every individual replay step must pass before a trial is recommended.
+
 ## What the results mean
 
 - A step passes if its response passes every supplied check. Failed and
@@ -86,7 +125,7 @@ usage is available.
   the savings calculation. An explicit zero is a known cost.
 - A trial recommendation requires a complete batch of known size, a positive
   expectation for every step, all replay checks passing, a different model
-  or provider, and lower recorded cost. A missing result, erased step,
+  or provider, lower recorded cost and all configured thresholds met. A missing result, erased step,
   unknown charge or incomplete response prevents a trial recommendation.
   Older jobs with no original step count can still be inspected and scored.
   No setting is changed automatically.
@@ -110,6 +149,7 @@ action IDs from the saved job.
 
 ```json
 {
+  "thresholds": {"min_success_pct": 100, "max_p95_latency_ms": 750},
   "checks": [
     {
       "action_id": "delivery-original",
@@ -128,7 +168,22 @@ a literal case-insensitive substring. JSON objects may contain extra keys.
 Arrays must have the expected length and order. An omitted tool check
 ignores tools. An empty list requires an answer without tools.
 
+The optional `excludes` check fails on empty text or a case-insensitive
+occurrence of a forbidden phrase. By itself it cannot establish success.
+For strict tool validation, supply `expected_tools` and a matching array
+of `expected_arguments` objects. Tool order, names, object fields and
+values must match. Object key order and generated call IDs are ignored.
+No tools run. For example, use `"expected_tools":["lookup_order"]` with
+`"expected_arguments":[{"order_id":"4821"}]`.
+
+To evaluate a dataset, supply only `dataset_id` and `version`. The server
+loads the saved thresholds and rejects request-time overrides. The response
+includes `thresholds.status` (pass, fail, insufficient or not_configured)
+and `thresholds.results`. Each metric has a target, operator, actual value
+and status. The fields `regressions` and `improvements` count steps moving
+from pass to fail and fail to pass, respectively.
+
 The response includes per-step check outcomes, passed-step counts, quality,
 tool accuracy counts, compared costs, savings, a recommendation and its
-reason. The server does not save expectations or include copies of the
+reason. The server does not save ad hoc expectations or include copies of the
 response bodies in the evaluation result.

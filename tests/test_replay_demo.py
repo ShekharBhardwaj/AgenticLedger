@@ -30,6 +30,10 @@ def test_support_demo_saved_and_new_comparisons():
             report = client.post(f"/api/replay/jobs/4821-{model}/evaluate", json=pin).json()
             assert report["evaluated"] == report["original_passed"] == 2
             assert report["recommendation"] == expected
+            assert report["thresholds"]["status"] == ("pass" if expected == "trial" else "fail")
+            assert report["replay_p95_latency_ms"] == (360 if expected == "trial" else 180)
+            assert client.post(f"/api/replay/jobs/4821-{model}/evaluate",
+                               json=dict(pin, thresholds={})).status_code == 400
         assert check("5183-demo-fast")["recommendation"] == "trial"
         opts = {"session_id": "refund-7332", "provider": "openai", "model": "demo-fast"}
         preview = client.get("/api/replay/preview", params=opts).json()

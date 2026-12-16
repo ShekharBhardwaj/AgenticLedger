@@ -1311,6 +1311,10 @@ class _SqliteStore(dataset_store.SQLiteDatasets, Store):
             await db.execute(statement)
         for statement in _REPLAY_SCHEMA + dataset_store.SCHEMA:
             await db.execute(statement)
+        async with db.execute("PRAGMA table_info(eval_versions)") as cur:
+            upgrade_thresholds = "thresholds" not in {r[1] for r in await cur.fetchall()}
+        if upgrade_thresholds:
+            await db.execute("ALTER TABLE eval_versions ADD COLUMN thresholds TEXT NOT NULL DEFAULT '{}'")
         async with db.execute("PRAGMA table_info(replay_steps)") as cur:
             upgrade_replay = "initial_total" not in {r[1] for r in await cur.fetchall()}
         if upgrade_replay:
@@ -2261,6 +2265,7 @@ class _PostgresStore(dataset_store.PostgresDatasets, Store):
                 await conn.execute("ALTER TABLE llm_calls ALTER COLUMN action_id TYPE TEXT")
             for statement in _REPLAY_SCHEMA + dataset_store.SCHEMA:
                 await conn.execute(statement)
+            await conn.execute("ALTER TABLE eval_versions ADD COLUMN IF NOT EXISTS thresholds TEXT NOT NULL DEFAULT '{}'")
             await conn.execute("ALTER TABLE replay_steps ADD COLUMN IF NOT EXISTS initial_total INTEGER")
             await conn.execute("ALTER TABLE llm_calls ALTER COLUMN latency_ms TYPE DOUBLE PRECISION")
             for col, col_type in _MIGRATION_COLUMNS:

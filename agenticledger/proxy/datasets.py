@@ -10,9 +10,10 @@ from fastapi.responses import JSONResponse
 
 from .auth import ROLE_EDITOR, ROLE_VIEWER, role_satisfies
 from .dataset_store import VersionConflict
-from .evaluation import validate_rule
+from .evaluation import positive_expectation, validate_rule
 from .redact import CAPTURE_FULL, build_redactor
 from .replay import replayable_reason
+from .thresholds import validate_thresholds
 
 _FORMAT = "agenticledger.dataset.v1"
 _DEFAULT = build_redactor("all")
@@ -76,7 +77,7 @@ def _case(raw, previous, clean, actor, now, importing):
     old = previous.get(key, {})
     verify = False if importing else raw.get("verify")
     if verify is True:
-        if not safe or safe == {"expected_tools": []}:
+        if not positive_expectation(safe):
             raise ValueError("Set an expected answer, phrase, fields or tool before verifying.")
         if checks != safe or ("input" in raw and raw["input"].strip() != case["input"]):
             raise ValueError("Save a draft first to review redacted content.")
@@ -165,7 +166,7 @@ def install_datasets(app, require, scope_for, audit, redactor, capture_level):
                  for case in data["cases"]]
         # Never copy the raw prompt, recorded answer, identity or review status into an export.
         return _response(dict(format=_FORMAT, name=data["name"], tags=data["tags"],
-                              project=data["project"], cases=cases))
+                              project=data["project"], thresholds=data["thresholds"], cases=cases))
 
     async def save(request, dataset_id=None, *, importing=False):
         principal = await require(request, ROLE_EDITOR)
@@ -189,6 +190,8 @@ def install_datasets(app, require, scope_for, audit, redactor, capture_level):
         try:
             if importing and data.get("format") != _FORMAT:
                 raise ValueError("Choose an Agentic Ledger dataset v1 file.")
+            thresholds = data.get("thresholds", latest["thresholds"] if version else {})
+            validate_thresholds(thresholds)
             name = clean(_text(data.get("name"), "a dataset name", 120))
             tags = data.get("tags", [])
             if not isinstance(tags, list) or len(tags) > 20:
@@ -221,7 +224,7 @@ def install_datasets(app, require, scope_for, audit, redactor, capture_level):
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
         result = dict(dataset_id=dataset_id, version=version + 1, name=name, project=project,
-                      tags=tags, cases=cases, created_by=actor, created_at=now)
+                      tags=tags, cases=cases, thresholds=thresholds, created_by=actor, created_at=now)
         await audit(principal, request, "dataset_import" if importing else "dataset_save",
                     dataset_id, f"version={version + 1} cases={len(cases)}")
         try:
@@ -263,6 +266,7 @@ def install_datasets(app, require, scope_for, audit, redactor, capture_level):
                   if c.get("verified_by") and c.get("action_id") in pairs]
         if not checks:
             raise ValueError("No verified cases match the completed calls in this replay.")
-        return {"checks": checks}, {k: data[k] for k in ("dataset_id", "name", "version", "case_count")}
+        metadata = {k: data[k] for k in ("dataset_id", "name", "version", "case_count")}
+        return {"checks": checks, "thresholds": data["thresholds"]}, metadata
 
     return dataset_checks

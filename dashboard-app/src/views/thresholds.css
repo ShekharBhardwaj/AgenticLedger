@@ -1,0 +1,20 @@
+.threshold-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 0 18px;
+}
+.threshold-fields label { align-content: start; min-width: 0; }
+.threshold-fields input { width: 100%; }
+.threshold-fields small { color: var(--text-dim); font-weight: 400; }
+.threshold-summary { display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 0; }
+.threshold-summary span {
+  padding: 4px 9px; border-radius: 6px; font-size: 12px;
+  color: var(--text); background: var(--bg-input); border: 1px solid var(--border);
+}
+.threshold-results { margin-block: 14px; }
+.threshold-results [data-status=fail] { color: var(--red); }
+.threshold-results [data-status=pass] { color: var(--green); }
+.threshold-results [data-status=unavailable] { color: var(--amber); }
+@container (max-width: 480px) {
+  .compare-box .threshold-results table.grid th:first-child { width: 30%; }
+}

@@ -2,7 +2,11 @@ import { Call } from "./api";
 
 export const datasets = "/api/datasets";
 
+export type Thresholds = Partial<Record<"min_steps" | "min_success_pct" | "min_quality_pct"
+  | "min_tool_accuracy_pct" | "min_savings_pct" | "max_p95_latency_ms" | "max_cost_per_pass_usd", number>>;
+
 export interface Revision {
+  thresholds?: Thresholds;
   dataset_id: string;
   version: number;
   name: string;
@@ -30,6 +34,8 @@ export interface Example {
   checks: {
     exact?: string;
     contains?: string;
+    excludes?: string;
+    expected_arguments?: Record<string, unknown>[];
     expected_json?: Record<string, unknown>;
     expected_tools?: string[];
   };
