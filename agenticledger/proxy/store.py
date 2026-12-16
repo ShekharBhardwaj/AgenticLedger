@@ -24,6 +24,7 @@ from collections.abc import AsyncIterator
 from functools import cache
 from typing import Any, Optional
 
+from . import dataset_store
 from .history import Cursor, History, hidden_members, history_sql
 from .normalize import CanonicalRequest, CanonicalResponse
 from .pricing import has_price, price_evidence
@@ -1098,7 +1099,7 @@ class Store(ABC):
 
 # ── SQLite ───────────────────────────────────────────────────────────────────
 
-class _SqliteStore(Store):
+class _SqliteStore(dataset_store.SQLiteDatasets, Store):
 
     def __init__(self, db) -> None:
         self._db = db
@@ -1308,7 +1309,7 @@ class _SqliteStore(Store):
                 await db.execute(f"ALTER TABLE labels ADD COLUMN {col} TEXT")
         for statement in _HISTORY_INDEXES:
             await db.execute(statement)
-        for statement in _REPLAY_SCHEMA:
+        for statement in _REPLAY_SCHEMA + dataset_store.SCHEMA:
             await db.execute(statement)
         async with db.execute("PRAGMA table_info(replay_steps)") as cur:
             upgrade_replay = "initial_total" not in {r[1] for r in await cur.fetchall()}
@@ -2217,7 +2218,7 @@ def _unix_to_iso(ts: float) -> str:
 
 # ── Postgres ─────────────────────────────────────────────────────────────────
 
-class _PostgresStore(Store):
+class _PostgresStore(dataset_store.PostgresDatasets, Store):
 
     def __init__(self, pool) -> None:
         self._pool = pool
@@ -2258,7 +2259,7 @@ class _PostgresStore(Store):
                 "WHERE table_schema = current_schema() AND table_name = 'llm_calls' AND column_name = 'action_id'"
             ) != "text":
                 await conn.execute("ALTER TABLE llm_calls ALTER COLUMN action_id TYPE TEXT")
-            for statement in _REPLAY_SCHEMA:
+            for statement in _REPLAY_SCHEMA + dataset_store.SCHEMA:
                 await conn.execute(statement)
             await conn.execute("ALTER TABLE replay_steps ADD COLUMN IF NOT EXISTS initial_total INTEGER")
             await conn.execute("ALTER TABLE llm_calls ALTER COLUMN latency_ms TYPE DOUBLE PRECISION")

@@ -23,6 +23,13 @@ def test_support_demo_saved_and_new_comparisons():
 
         assert check("4821-demo-fast")["recommendation"] == "keep"
         assert check("4821-demo-balanced")["recommendation"] == "trial"
+        dataset = client.get("/api/datasets").json()["datasets"][0]
+        assert dataset["verified_count"] == 2
+        pin = {"dataset_id": dataset["dataset_id"], "version": dataset["version"]}
+        for model, expected in [("demo-fast", "keep"), ("demo-balanced", "trial")]:
+            report = client.post(f"/api/replay/jobs/4821-{model}/evaluate", json=pin).json()
+            assert report["evaluated"] == report["original_passed"] == 2
+            assert report["recommendation"] == expected
         assert check("5183-demo-fast")["recommendation"] == "trial"
         opts = {"session_id": "refund-7332", "provider": "openai", "model": "demo-fast"}
         preview = client.get("/api/replay/preview", params=opts).json()

@@ -4,7 +4,8 @@ set -euo pipefail
 mode=${1:?test or publish}
 archive=${2:?absolute directory containing candidate.tar}
 expected=${3:?expected BuildKit digest}
-tool=quay.io/skopeo/stable@sha256:1d35e56b5f531834678917db7c6602108b73f15e49ec4013fafc8e8406e0b572
+# Skopeo v1.25.1-immutable (the rolling stable digest can disappear).
+tool=quay.io/skopeo/stable@sha256:497c4983a5dd1bfb85d953edabb534f6d34ddee7db19871d45a3f8eff0173281
 src=oci-archive:/archive/candidate.tar
 mount="$archive:/archive"
 actual=$(docker run --rm -v "$mount:ro" "$tool" inspect --raw "$src" | sha256sum)

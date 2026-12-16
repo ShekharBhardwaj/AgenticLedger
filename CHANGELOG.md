@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Replay evaluation
+- Save versioned, project-scoped [evaluation datasets](docs/evaluation-datasets.md)
+  from captured calls, review expectations and check saved replays. Imports
+  start unverified. The support demo includes a simulated policy review.
 - Compare tool order, arguments and response overlap on a saved replay.
   Set task checks for text, JSON and expected tools and see costs per
   passed step. Trial recommendations require complete, priced comparisons.

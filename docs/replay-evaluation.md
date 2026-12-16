@@ -54,6 +54,8 @@ usage is available.
 
 ## Decide what counts as success
 
+- **Check against dataset** compares both answers against the same verified
+  expectations. [Try the return policy example](evaluation-datasets.md).
 - **Check against original** uses the original as a reference for every
   retained replayed step. It compares full text exactly, JSON objects and
   arrays structurally, and tools in order with their arguments. Different

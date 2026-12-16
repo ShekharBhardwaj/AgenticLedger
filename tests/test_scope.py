@@ -348,3 +348,28 @@ def test_replay_preview_respects_project_visibility(world):
     assert client.get(prefix + "session_id=s-alpha").json()["eligible"] == 1
     for selector in ("session_id=s-beta", "run_id=run-beta", "session_id=s-none"):
         assert client.get(prefix + selector).json() == client.get(prefix + "session_id=absent").json()
+
+
+def test_dataset_scopes_follow_source_calls_across_revisions(world):
+    client = _erin(world)
+    same = {"sec-fetch-site": "same-origin"}
+    aid = client.get("/session/s-alpha").json()[0]["action_id"]
+    data = {"name": "Alpha", "cases": [{"action_id": aid}]}
+    root = "/api/datasets"
+    assert client.post(root, json=data).status_code == 403
+    created = client.post(root, json=data, headers=same)
+    assert created.is_success, created.text
+    url = root + "/" + created.json()["dataset_id"]
+    assert client.get(url).json()["project"] == "alpha"
+    assert client.put(url, json=dict(data, version=1, cases=[{"input": "new"}]), headers=same).is_success
+    assert client.post(root, json=dict(data, project="beta"), headers=same).status_code == 403
+    client.cookies.clear()
+    sign_in(client, world[1], "alice")
+    assert client.put("/api/labels/session/s-alpha", json={"project": "beta"}, headers=same).is_success
+    client.cookies.clear()
+    _erin(world)
+    assert client.get(root).json()["datasets"] == []
+    assert client.get(url + "/export?version=1").status_code == 404
+    assert client.get(url).status_code == 404
+    assert client.post(root, json=data, headers=same).status_code == 404
+    assert client.delete(url + "?version=2", headers=same).status_code == 404

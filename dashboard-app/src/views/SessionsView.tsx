@@ -1,3 +1,4 @@
+import { eligible } from "../datasets";
 import PricingEvidence from "../PricingEvidence";
 import { costLabel, promptTokens, recordedCost } from "../cost";
 import { useRef, useCallback, useEffect, useMemo, useState } from "react";
@@ -746,6 +747,8 @@ export default function SessionsView({ focusSession, focusCall, onOpenRun, onSel
               sessionId={selected}
               onOpenSession={(sid) => { setQuery(""); setSelected(sid); }}
             />
+            {calls.some(eligible) && <a className="link-btn dataset-add"
+              href={`#/evaluations?trace=${encodeURIComponent(selected)}`}>Add to dataset</a>}
             <BatchReplay key={selected} scope="session" refId={selected}
                          numberOf={(aid) => {
                            const i = calls.findIndex((c) => c.action_id === aid);

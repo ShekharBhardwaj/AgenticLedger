@@ -123,6 +123,22 @@ async def seed(store):
                 if replay:
                     await store.record_replay(job_id, i, {"status": "ok", "replay_action_id": action})
 
+    # A simulated policy review, independent of either model's recorded response.
+    reviewed = time.time()
+    cases = []
+    for index, (checks, note) in enumerate([
+        ({"expected_tools": ["lookup_order"]}, "Look up the order before advising on returns."),
+        ({"contains": "18 days left"}, "30-day policy minus 12 days since delivery leaves 18 days."),
+    ]):
+        action = f"returns-4821-{index}"
+        cases.append(dict(case_id=action, action_id=action, checks=checks, source="business_rule",
+                          note=note, verified_at=reviewed, verified_by="Simulated reviewer"))
+    await store.save_dataset(dict(
+        dataset_id="1a7d90b1-3882-4b78-af8a-7147bc2aa984", version=1, project=None,
+        name="Return window", tags=["support", "simulated"], cases=cases,
+        created_at=reviewed, created_by="Simulated reviewer",
+    ))
+
 
 def demo_app(dsn, url):
     from agenticledger.proxy.app import create_app

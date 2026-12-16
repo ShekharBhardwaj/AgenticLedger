@@ -3,11 +3,12 @@ import { expect, test } from "@playwright/test";
 // A floor, not an empire: each test asserts that a whole surface
 // renders real seeded data, nothing about pixels.
 
-test("the app boots with its three tabs", async ({ page }) => {
+test("the app boots with its four tabs", async ({ page }) => {
   await page.goto("/app");
   await expect(page.getByRole("button", { name: "Runs" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Traces" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Reports" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Evaluations" })).toBeVisible();
 });
 
 for (const method of ["fragment link", "manual entry"]) {
@@ -922,4 +923,51 @@ test("phone comparison fits the screen and highlights a changed answer", async (
   await page.getByText("Advanced evaluation criteria").click();
   await expect(page.getByLabel("Required JSON fields")).toBeVisible();
   expect(await page.locator(".compare-box").evaluate(box => box.scrollWidth <= box.clientWidth + 1)).toBe(true);
+});
+
+test("verify a trace against a saved dataset and review its original draft", async ({ page }) => {
+  await page.goto("/app#/traces/delivery-check");
+  await page.getByRole("link", { name: "Add to dataset" }).click();
+  await page.getByLabel("Dataset name").fill("Shipping checks");
+  await page.getByLabel("Tags (optional").fill("support, orders");
+  await page.getByRole("button", { name: "Create dataset" }).click();
+  await expect(page.getByText("Needs review", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Copy answer for review" }).click();
+  await expect(page.getByLabel("Expected answer")).toHaveValue(/delivered/);
+  await page.getByLabel("How do you know").selectOption("outcome");
+  await page.getByLabel("Review note").fill("Confirmed three delivered items in the shipping manifest");
+  await page.getByRole("button", { name: "Verify and save" }).click();
+  await expect(page.getByText(/Verified by open/)).toBeVisible();
+  await page.getByLabel("Dataset version").selectOption("1");
+  await expect(page.getByText(/Historical version/)).toBeVisible();
+  await expect(page.getByLabel("Required phrase")).toBeDisabled();
+  await page.getByText("Open latest version").click();
+  await expect(page.getByText(/Verified by open/)).toBeVisible();
+  await page.getByText("Open trace →").click();
+  await page.getByRole("button", { name: /Compare models/ }).click();
+  await page.getByRole("button", { name: "Check against dataset" }).click();
+  await expect(page.getByText("Checked against Shipping checks · v2")).toBeVisible();
+  await expect(page.getByText("Trial the replay model")).toBeVisible();
+  await page.getByRole("button", { name: "Evaluations" }).click();
+  await page.getByRole("link", { name: /Shipping checks/ }).first().click();
+  await page.getByText("Manage dataset").click();
+  page.once("dialog", dialog => dialog.accept());
+  await page.getByRole("button", { name: "Delete dataset" }).click();
+  await expect(page.getByRole("heading", { name: "Evaluation datasets" })).toBeVisible();
+});
+
+test("standalone import on a phone always starts with a draft", async ({ page }) => {
+  await page.setViewportSize({width: 360, height: 800});
+  await page.goto("/app#/evaluations");
+  await page.getByText("Import a dataset").click();
+  await page.getByLabel("Dataset file").setInputFiles({ name: "returns.json", mimeType: "application/json",
+    buffer: Buffer.from(JSON.stringify({format: "agenticledger.dataset.v1", name: "Mobile review",
+      cases: [{input: "How many days do I have left?", checks: {contains: "18 days"}, verify: true}]})) });
+  await expect(page.getByText("Needs review", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("Required phrase")).toHaveValue("18 days");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  expect(await page.locator(".datasets").evaluate(box => box.scrollWidth <= box.clientWidth + 1)).toBe(true);
+  const event = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Export JSON" }).click();
+  expect((await event).suggestedFilename()).toMatch(/-v1.json$/);
 });

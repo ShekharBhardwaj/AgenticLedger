@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { datasets, Revision } from "../datasets";
+import { useEffect, useMemo, useState } from "react";
 import { BatchJob, fmtUsd, post } from "../api";
 
 interface Check {
@@ -9,6 +10,7 @@ interface Check {
 }
 
 interface Result {
+  dataset?: Pick<Revision, "dataset_id" | "name" | "version" | "case_count">;
   evaluated: number;
   total: number;
   original_passed: number;
@@ -27,7 +29,7 @@ interface Result {
     action_id: string;
     original_passed: boolean;
     replay_passed: boolean;
-    checks: { kind: "contains" | "tools" | "json" | "response" | "arguments"; original: boolean; replay: boolean }[];
+    checks: { kind: "exact" | "contains" | "tools" | "json" | "response" | "arguments"; original: boolean; replay: boolean }[];
   }[];
 }
 
@@ -67,7 +69,7 @@ function makeCheck(action_id: string, draft: Draft, step: number) {
 }
 
 const verdict = { review: "Review both answers", trial: "Trial the replay model", keep: "Keep the original model", insufficient: "Insufficient evidence" };
-const labels = { response: "Response", arguments: "Arguments", contains: "Text", tools: "Tools", json: "JSON" };
+const labels = { exact: "Answer", response: "Response", arguments: "Arguments", contains: "Text", tools: "Tools", json: "JSON" };
 
 function EvaluationResult({ result: r, model, indices, select, reference }: {
   reference: boolean;
@@ -122,6 +124,16 @@ export default function ReplayEvaluation({ job }: { job: BatchJob }) {
   const [referenceResult, setReferenceResult] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [available, setAvailable] = useState<Revision[]>([]);
+  const [datasetId, setDatasetId] = useState("");
+  useEffect(() => {
+    let active = true;
+    post<Revision[]>(datasets + "/matches", { action_ids: eligible.map(s => s.original_action_id) })
+      .then(items => { if (active) setAvailable(items); })
+      .catch(() => { if (active) setError("Could not load verified datasets."); });
+    return () => { active = false; };
+  }, [eligible]);
+  const chosen = available.find(d => d.dataset_id === datasetId) ?? available[0];
   const step = eligible.find((s) => s.original_action_id === selected);
   if (!step) return null;
   const draft = drafts.get(selected) ?? empty;
@@ -137,16 +149,17 @@ export default function ReplayEvaluation({ job }: { job: BatchJob }) {
     setResult(null);
     setError("");
   };
-  const evaluate = async (reference = false) => {
+  const evaluate = async (reference = false, dataset?: Revision) => {
     setError("");
     setBusy(true);
     setResult(null);
     setReferenceResult(reference);
     try {
-      const checks = reference
+      const checks = dataset ? [] : reference
         ? eligible.map((s) => ({ action_id: s.original_action_id, reference: true }))
         : Array.from(drafts, ([id, values]) => makeCheck(id, values, indices.get(id)!));
-      const data = await post<Result>(`/api/replay/jobs/${encodeURIComponent(job.job_id)}/evaluate`, { checks });
+      const data = await post<Result>(`/api/replay/jobs/${encodeURIComponent(job.job_id)}/evaluate`,
+        dataset ? { dataset_id: dataset.dataset_id, version: dataset.version } : { checks });
       setResult(data);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Evaluation failed.");
@@ -157,6 +170,18 @@ export default function ReplayEvaluation({ job }: { job: BatchJob }) {
   const looksLikeJson = /^\s*\{/.test(draft.text);
   const tools = step.score?.orig_tools || [];
   return <div className="eval-panel">
+    {chosen && <>
+      <h4>Check both models against a verified outcome</h4>
+      <div className="compare-row">
+        <select aria-label="Verified dataset" disabled={busy} value={chosen.dataset_id}
+          onChange={e => { setDatasetId(e.target.value); setResult(null); }}>
+          {available.map(d => <option key={d.dataset_id} value={d.dataset_id}>{d.name} · v{d.version}</option>)}
+        </select>
+        <button className="compare-primary" disabled={busy} onClick={() => evaluate(false, chosen)}>Check against dataset</button>
+        <a href={"#/evaluations?id=" + chosen.dataset_id + "&version=" + chosen.version}>Review cases</a>
+      </div>
+      <p>Only verified cases linked to completed steps in this replay count.</p>
+    </>}
     <div className="compare-title">
       <h4>Use the original as the expected answer</h4>
       <button className="compare-primary" disabled={busy} onClick={() => evaluate(true)}>
@@ -223,7 +248,7 @@ export default function ReplayEvaluation({ job }: { job: BatchJob }) {
     </details>
     {error && <div className="replay-error" role="alert">{error}</div>}
     {result && <>
-      <strong className="result-source">{referenceResult ? "Checked against the original" : "Checked against your criteria"}</strong>
+      <strong className="result-source">{result.dataset ? "Checked against " + result.dataset.name + " · v" + result.dataset.version : referenceResult ? "Checked against the original" : "Checked against your criteria"}</strong>
       <EvaluationResult result={result} reference={referenceResult} model={job.model} indices={indices}
         select={(id) => { setSelected(id); setExpanded(true); }} />
     </>}

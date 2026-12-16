@@ -86,6 +86,7 @@ from .auth import (
     valid_role,
 )
 from .bedrock_auth import BedrockSigner
+from .datasets import install_datasets
 from .detect import detect_agent
 from .evaluation import evaluate_replay
 from .export import build_export, render_html_report
@@ -2976,6 +2977,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
     async def api_replay_job(job_id: str, request: Request) -> JSONResponse:
         return JSONResponse(await _read_replay(job_id, request))
 
+    dataset_checks = install_datasets(app, _require, _scope_for, _audit, _redactor, _capture_level)
+
     @app.post("/api/replay/jobs/{job_id}/evaluate")
     async def api_replay_evaluate(job_id: str, request: Request) -> JSONResponse:
         """Evaluate the stored pair, including text beyond the preview.
@@ -2983,9 +2986,15 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         pairs = {}
         job = await _read_replay(job_id, request, pairs=pairs)
         try:
+            payload = await request.json()
+            dataset = None
+            if isinstance(payload, dict) and "dataset_id" in payload:
+                payload, dataset = await dataset_checks(request, payload, pairs)
             result = evaluate_replay(
-                pairs, job.get("initial_total") or job["total"], await request.json(),
+                pairs, job.get("initial_total") or job["total"], payload,
                 known_size=job.get("initial_total") is not None)
+            if dataset:
+                result["dataset"] = dataset
         except (json.JSONDecodeError, UnicodeError, RecursionError):
             raise HTTPException(status_code=400, detail="Invalid evaluation JSON.") from None
         except ValueError as exc:

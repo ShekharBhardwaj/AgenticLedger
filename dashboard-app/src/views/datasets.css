@@ -1,0 +1,39 @@
+.dataset-add { float: right; margin: 0 0 8px 10px; position: relative; z-index: 1; }
+.compare-box .eval-panel select { max-width: 100%; }
+.datasets { color: var(--text); font: 14px/1.55 var(--sans); overflow-wrap: anywhere; }
+.dataset-inner { max-width: 1080px; margin: 12px auto 48px; }
+.datasets h2 { font-size: 23px; margin: 12px 0; letter-spacing: -.5px; }
+.datasets h3 { font-size: 15px; margin: 8px 0; }
+.datasets small, .datasets p { color: var(--text-dim); }
+.datasets small { display: block; font-size: 13px; margin: 4px 0; }
+.datasets .replay-error { color: var(--red); }
+.datasets a:not(.compare-primary), .datasets summary, .dataset-approved { color: var(--accent); cursor: pointer; }
+.datasets summary { margin: 14px 0; }
+.datasets fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+.datasets label { display: grid; gap: 5px; margin: 12px 0; font-weight: 500; }
+.datasets input:not([type=checkbox]), .datasets textarea, .datasets select {
+  min-width: 0; max-width: 100%; padding: 9px; font: inherit; color: var(--text);
+  border-radius: 7px; background: var(--bg-input); border: 1px solid var(--border-control);
+}
+.datasets textarea { resize: vertical; }
+.datasets .compare-row { margin: 10px 0; min-width: 0; }
+.datasets .link-btn { margin: 8px 8px 8px 0; }
+.dataset-row, .dataset-card, .datasets label.dataset-choice {
+  display: flex; flex-wrap: wrap; gap: 10px; padding: 16px 18px; margin: 12px 0;
+  background: var(--bg-panel); border: 1px solid var(--border); border-radius: 10px;
+}
+.dataset-row { justify-content: space-between; }
+.dataset-row:hover, .datasets label.dataset-choice:has(:checked) { border-color: var(--accent); }
+.datasets label.dataset-choice { cursor: pointer; flex-wrap: nowrap; }
+.dataset-card { display: block; min-width: 0; }
+.dataset-card pre { font: inherit; white-space: pre-wrap; max-height: 320px; overflow: auto; margin-bottom: 24px; }
+.dataset-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; align-items: start; }
+@media (max-width: 860px) {
+  .dataset-grid { display: block; }
+  .dataset-add { float: none; display: inline-block; margin: 12px 0 0; }
+  .tabs .tab svg { display: none; }
+}
+@media (max-width: 430px) {
+  .tabs .tab { padding: 6px 3px; }
+  .dataset-card { padding: 12px; }
+}

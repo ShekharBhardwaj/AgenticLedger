@@ -102,6 +102,8 @@ def _grade(call, rule):
     text = call.get("content") or ""
     tools = [name for name, _ in _tool_calls(call.get("tool_calls"))]
     results = {}
+    if "exact" in rule:
+        results["exact"] = same_response(rule["exact"], text)
     if "contains" in rule:
         results["contains"] = rule["contains"].casefold() in text.casefold()
     if "expected_tools" in rule:
@@ -133,13 +135,15 @@ def _reference_checks(original, candidate, *, check_text):
     return results
 
 
-def _validate_rule(rule):
+def validate_rule(rule):
     if not isinstance(rule, dict) or not isinstance(rule.get("action_id"), str):
         raise ValueError("Each step needs its original action_id.")
     if set(rule) == {"action_id", "reference"} and rule["reference"] is True:
         return
-    if len(rule) == 1 or rule.keys() - {"action_id", "contains", "expected_tools", "expected_json"}:
+    if len(rule) == 1 or rule.keys() - {"action_id", "contains", "exact", "expected_tools", "expected_json"}:
         raise ValueError("Supply text, expected tools or a JSON object for each step.")
+    if "exact" in rule and not (isinstance(rule["exact"], str) and rule["exact"].strip()):
+        raise ValueError("Expected answer cannot be blank.")
     if "contains" in rule and not (isinstance(rule["contains"], str) and rule["contains"].strip()):
         raise ValueError("Required text cannot be blank.")
     if "expected_tools" in rule:
@@ -168,7 +172,7 @@ def evaluate_replay(pairs: dict, total: int, payload, *, known_size=True) -> dic
     selected = {}
     steps = []
     for rule in payload["checks"]:
-        _validate_rule(rule)
+        validate_rule(rule)
         ref = rule["action_id"]
         if ref in selected or ref not in pairs:
             raise ValueError("Each action_id must identify a distinct completed step in this replay.")

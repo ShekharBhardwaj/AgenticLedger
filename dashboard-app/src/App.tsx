@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { authStatus, AuthStatus, connectionStatus, health, shareInfo, shareQr, signOut, staleLinkKey, whoami, WhoAmI } from "./api";
+import { ListChecks } from "lucide-react";
+import EvaluationsView from "./views/EvaluationsView";
 import ReportsView from "./views/ReportsView";
 import RunsView from "./views/RunsView";
 import SessionsView from "./views/SessionsView";
@@ -8,7 +10,7 @@ import { Icon } from "./LedgerVisuals";
 import { StopBanner } from "./StopControls";
 import CommandPalette from "./CommandPalette";
 
-type Tab = "runs" | "sessions" | "reports" | "settings";
+type Tab = "runs" | "sessions" | "evaluations" | "reports" | "settings";
 
 /** The approved geometric mark, shared with agentic-ledger.dev. */
 function Logo() {
@@ -260,6 +262,7 @@ function parseRoute(): Route {
     return { tab: "sessions", sessionId: id ? decodeURIComponent(id) : undefined,
              callId: kind === "calls" && sub ? decodeURIComponent(sub) : undefined };
   }
+  if (head === "evaluations") return { tab: "evaluations" };
   if (head === "reports") return { tab: "reports" };
   if (head === "settings") return { tab: "settings" };
   if (head === "runs") return { tab: "runs", runId: id ? decodeURIComponent(id) : undefined };
@@ -279,6 +282,7 @@ function routeHash(r: Route): string {
 export default function App() {
   const initial = parseRoute();
   const [tab, setTabState] = useState<Tab>(initial.tab);
+  const [evaluationRoute, setEvaluationRoute] = useState(window.location.hash);
   const [focusSession, setFocusSession] = useState<string | null>(initial.sessionId ?? null);
   const [focusCall, setFocusCall] = useState<string | null>(initial.callId ?? null);
   const [live, setLive] = useState(false);
@@ -306,6 +310,7 @@ export default function App() {
       else window.history.replaceState(null, "", hash);
     }
     setTabState(r.tab);
+    setEvaluationRoute(window.location.hash);
     setFocusRun(r.tab === "runs" ? r.runId ?? null : null);
     setFocusSession(r.tab === "sessions" ? r.sessionId ?? null : null);
     setFocusCall(r.tab === "sessions" ? r.callId ?? null : null);
@@ -328,6 +333,7 @@ export default function App() {
     const onPop = () => {
       const r = parseRoute();
       setTabState(r.tab);
+      setEvaluationRoute(window.location.hash);
       setFocusRun(r.tab === "runs" ? r.runId ?? null : null);
       setFocusSession(r.tab === "sessions" ? r.sessionId ?? null : null);
       setFocusCall(r.tab === "sessions" ? r.callId ?? null : null);
@@ -388,6 +394,9 @@ export default function App() {
           <button className={`tab ${tab === "sessions" ? "active" : ""}`} aria-current={tab === "sessions" ? "page" : undefined} onClick={() => setTab("sessions")}>
             <Icon name="sessions" />Traces
           </button>
+          <button className={`tab ${tab === "evaluations" ? "active" : ""}`} aria-current={tab === "evaluations" ? "page" : undefined} onClick={() => setTab("evaluations")}>
+            <ListChecks size={16} aria-hidden />Evaluations
+          </button>
           <button className={`tab ${tab === "reports" ? "active" : ""}`} aria-current={tab === "reports" ? "page" : undefined} onClick={() => setTab("reports")}>
             <Icon name="reports" />Reports
           </button>
@@ -420,6 +429,8 @@ export default function App() {
       {tab === "runs" ? (
         <RunsView onOpenSession={openSession} focusRun={focusRun}
                   onSelectedChange={onRunSelected} />
+      ) : tab === "evaluations" ? (
+        <EvaluationsView key={evaluationRoute} route={evaluationRoute} />
       ) : tab === "reports" ? (
         <ReportsView />
       ) : tab === "settings" ? (
