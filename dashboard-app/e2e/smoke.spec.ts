@@ -546,6 +546,85 @@ test("reports mark unpriced days and withhold incomplete spend shares", async ({
   await expect(page.locator(".model-row").last()).toContainText("unavailable");
 });
 
+test("recorded replay checks compare quality, tools and cost without a new replay", async ({ page }) => {
+  const job = {
+    job_id: "eval-job", scope: "session", ref_id: "smoke-loop-s1", model: "candidate",
+    replay_session_id: "replay-eval", status: "done", done: 2, total: 2,
+    report: { replayed: 2, matched: 1, original_cost_usd: 0.20, replay_cost_usd: 0.10,
+      original_unpriced_calls: 0, replay_unpriced_calls: 0, skipped: 0, failed: 0, cancelled: 0 },
+    steps: ["a", "b"].map((id) => ({
+      original_action_id: id, replay_action_id: `new-${id}`, original_model: "baseline", status: "ok",
+      original_content: '{"done":true}', replay_content: '{"done":true}',
+      score: { answered: true, match: id === "a", orig_tools: id === "a" ? [] : ["Lookup"], replay_tools: [],
+        tool_verdict: id === "a" ? "same" : "orig-only", text_similarity: 1, tool_sequence_match: id === "a",
+        tool_arguments_match: null },
+    })),
+  };
+  let requests = 0;
+  let replayCalls = 0;
+  await page.route("**/api/replay/jobs?*", (route) => route.fulfill({
+    json: { jobs: new URL(route.request().url()).searchParams.get("scope") === "session" ? [{ ...job, job_id: "earlier", model: "previous" }, job] : [] },
+  }));
+  await page.route("**/api/replay/jobs/earlier", (route) => route.fulfill({ json: { ...job, model: "previous", job_id: "earlier" } }));
+  await page.route("**/api/replay/jobs/eval-job", (route) => route.fulfill({ json: job }));
+  await page.route("**/api/replay/targets", (route) => route.fulfill({ json: { targets: [] } }));
+  await page.route("**/api/replay/batch", (route) => { replayCalls++; return route.abort(); });
+  await page.route("**/api/replay/jobs/eval-job/evaluate", (route) => {
+    requests++;
+    expect(route.request().method()).toBe("POST");
+    const checks = route.request().postDataJSON().checks;
+    expect(checks[0]).toEqual({ action_id: "a", contains: "done", expected_json: { done: true }, expected_tools: [] });
+    const full = checks.length === 2;
+    if (full) expect(checks[1]).toEqual({ ...checks[0], action_id: "b" });
+    return route.fulfill({ json: {
+      evaluated: checks.length, total: 2, original_passed: 1, replay_passed: checks.length,
+      original_quality: full ? 5 / 6 : 1, replay_quality: 1, tools_evaluated: checks.length,
+      original_tools_correct: 1, replay_tools_correct: checks.length, original_cost_usd: full ? 0.2 : null,
+      replay_cost_usd: full ? 0.1 : null, savings_usd: full ? 0.1 : null,
+      recommendation: full ? "trial" : "insufficient", reason: full ? "All steps passed." : "Check the remaining step.",
+      steps: job.steps.slice(0, checks.length).map((s) => ({
+        action_id: s.original_action_id, original_passed: s.score.match, replay_passed: true,
+        checks: ["contains", "json", "tools"].map((kind) => ({ kind, original: kind !== "tools" || s.score.match, replay: true })),
+      })),
+    } });
+  });
+  await page.goto("/app#/traces/smoke-loop-s1");
+  await page.locator(".session-tools > summary").click();
+  await expect(page.locator(".fumble .replay-stats")).toContainText("Tool order differs");
+  await page.locator(".eval-panel > summary").click();
+  const submit = page.getByRole("button", { name: "Evaluate checks" });
+  await expect(submit).toBeDisabled();
+  await page.getByLabel("Required text").fill("done");
+  await page.getByLabel("Expected tools").selectOption("none");
+  await page.getByLabel("Required JSON fields").fill("[]");
+  await submit.click();
+  await expect(page.locator(".eval-panel [role=alert]")).toContainText("nonempty JSON object");
+  expect(requests).toBe(0);
+  await page.getByLabel("Required JSON fields").fill('{"done":true}');
+  await submit.click();
+  const results = page.getByRole("region", { name: "Replay evaluation results" });
+  await expect(results).toContainText("Insufficient evidence");
+  await expect(results).toContainText("Unknown cost");
+  await page.getByRole("button", { name: "Apply to unchecked steps" }).click();
+  await expect(results).toHaveCount(0);
+  await submit.click();
+  await expect(results).toContainText("Trial the replay model");
+  await expect(results).toContainText("Replay costs $0.1000 less");
+  await expect(results.getByRole("row", { name: /Quality/ }).locator("td")).toHaveText(["83.3%", "100%"]);
+  await expect(results.getByRole("row", { name: /Tool selection accuracy/ }).locator("td")).toHaveText(["1 / 2", "2 / 2"]);
+  await results.getByText("Step results").click();
+  await expect(results.getByText(/Tools failed/)).toBeVisible();
+  await page.getByLabel("Expected tools").selectOption("names");
+  await expect(results).toHaveCount(0);
+  await page.getByLabel("Saved replay").selectOption("earlier");
+  await expect(page.locator(".report-card")).toContainText("on previous");
+  await page.locator(".eval-panel > summary").click();
+  await expect(page.getByLabel("Required text")).toHaveValue("");
+  await expect(submit).toBeDisabled();
+  expect(requests).toBe(2);
+  expect(replayCalls).toBe(0);
+});
+
 test("ceiling validation, saving, blocking and allowing update the real ledger", async ({ page, request }) => {
   await page.goto("/app#/runs/old-batch");
   try {
@@ -765,3 +844,18 @@ for (const width of [320, 390, 768]) {
     await expect(page.locator(".sidebar")).toBeVisible();
   });
 }
+
+test("evaluate a persisted replay through the live proxy without any model key", async ({ page }) => {
+  await page.goto("/app#/traces/delivery-check");
+  await page.locator(".session-tools > summary").click();
+  await page.locator(".eval-panel > summary").click();
+  await page.getByLabel("Required JSON fields").fill('{"status":"delivered"}');
+  await page.getByLabel("Expected tools").selectOption("none");
+  await page.getByRole("button", { name: "Evaluate checks" }).click();
+  const results = page.getByRole("region", { name: "Replay evaluation results" });
+  await expect(results).toContainText("Trial the replay model");
+  await expect(results.getByRole("row", { name: /Task success/ }).locator("td")).toHaveText(["1 / 1", "1 / 1"]);
+  await page.getByLabel("Required JSON fields").fill('{"status":"pending"}');
+  await page.getByRole("button", { name: "Evaluate checks" }).click();
+  await expect(results).toContainText("Keep the original model");
+});

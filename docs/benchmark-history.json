@@ -338,5 +338,175 @@
       },
       "peak_rss_mib": 66.0
     }
+  ],
+  "final": [
+    {
+      "calls": 10000,
+      "backend": "sqlite",
+      "repeats": 3,
+      "mib": 2.6,
+      "sessions": 250,
+      "runs": 125,
+      "old_session": 1,
+      "old_run": 1,
+      "median_ms": {
+        "sessions": 2.76,
+        "runs": 3.42,
+        "old_session": 2.01,
+        "old_run": 1.34,
+        "session_detail": 1.47,
+        "run_detail": 0.7,
+        "common_search": 1.71,
+        "rare_search": 3.21,
+        "report": 23.06
+      },
+      "peak_rss_mib": 67.9,
+      "capture": [
+        {
+          "calls": 2000,
+          "concurrency": 1,
+          "wall_seconds": 1.64,
+          "calls_per_second": 1219.3,
+          "p50_ms": 0.8,
+          "p95_ms": 0.96
+        },
+        {
+          "calls": 2000,
+          "concurrency": 32,
+          "wall_seconds": 0.75,
+          "calls_per_second": 2660.9,
+          "p50_ms": 12.07,
+          "p95_ms": 13.0
+        }
+      ]
+    },
+    {
+      "calls": 10000,
+      "backend": "postgresql",
+      "repeats": 3,
+      "mib": 3.8,
+      "sessions": 250,
+      "runs": 125,
+      "old_session": 1,
+      "old_run": 1,
+      "median_ms": {
+        "sessions": 6.48,
+        "runs": 9.38,
+        "old_session": 4.29,
+        "old_run": 6.1,
+        "session_detail": 3.28,
+        "run_detail": 3.52,
+        "common_search": 3.69,
+        "rare_search": 7.01,
+        "report": 31.35
+      },
+      "peak_rss_mib": 66.2,
+      "capture": [
+        {
+          "calls": 2000,
+          "concurrency": 1,
+          "wall_seconds": 4.43,
+          "calls_per_second": 451.7,
+          "p50_ms": 2.11,
+          "p95_ms": 3.37
+        },
+        {
+          "calls": 2000,
+          "concurrency": 32,
+          "wall_seconds": 1.02,
+          "calls_per_second": 1955.9,
+          "p50_ms": 14.69,
+          "p95_ms": 24.65
+        }
+      ]
+    },
+    {
+      "calls": 100000,
+      "backend": "sqlite",
+      "repeats": 3,
+      "mib": 25.4,
+      "sessions": 2500,
+      "runs": 1250,
+      "old_session": 1,
+      "old_run": 1,
+      "median_ms": {
+        "sessions": 9.18,
+        "runs": 11.25,
+        "old_session": 18.44,
+        "old_run": 9.66,
+        "session_detail": 1.55,
+        "run_detail": 0.64,
+        "common_search": 1.66,
+        "rare_search": 29.57,
+        "report": 272.0
+      },
+      "peak_rss_mib": 71.1
+    },
+    {
+      "calls": 100000,
+      "backend": "postgresql",
+      "repeats": 3,
+      "mib": 37.9,
+      "sessions": 2500,
+      "runs": 1250,
+      "old_session": 1,
+      "old_run": 1,
+      "median_ms": {
+        "sessions": 24.49,
+        "runs": 34.68,
+        "old_session": 26.4,
+        "old_run": 31.95,
+        "session_detail": 4.09,
+        "run_detail": 4.62,
+        "common_search": 3.35,
+        "rare_search": 31.65,
+        "report": 292.46
+      },
+      "peak_rss_mib": 66.4
+    },
+    {
+      "calls": 1000000,
+      "backend": "sqlite",
+      "repeats": 3,
+      "mib": 261.9,
+      "sessions": 25000,
+      "runs": 12500,
+      "old_session": 1,
+      "old_run": 1,
+      "median_ms": {
+        "sessions": 75.48,
+        "runs": 88.85,
+        "old_session": 179.29,
+        "old_run": 88.3,
+        "session_detail": 1.56,
+        "run_detail": 0.65,
+        "common_search": 1.45,
+        "rare_search": 289.94,
+        "report": 881.64
+      },
+      "peak_rss_mib": 81.3
+    },
+    {
+      "calls": 1000000,
+      "backend": "postgresql",
+      "repeats": 3,
+      "mib": 379.4,
+      "sessions": 25000,
+      "runs": 12500,
+      "old_session": 1,
+      "old_run": 1,
+      "median_ms": {
+        "sessions": 59.25,
+        "runs": 78.38,
+        "old_session": 77.32,
+        "old_run": 73.23,
+        "session_detail": 5.75,
+        "run_detail": 6.89,
+        "common_search": 4.02,
+        "rare_search": 374.77,
+        "report": 983.53
+      },
+      "peak_rss_mib": 66.2
+    }
   ]
 }

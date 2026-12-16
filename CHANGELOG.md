@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Replay evaluation
+- Compare tool order, arguments and response overlap on a saved replay.
+  Set task checks for text, JSON and expected tools and see costs per
+  passed step. Trial recommendations require complete, priced comparisons.
+  See [the offline example](docs/replay-evaluation.md).
+
 ### Recovery, retention and project access
 - Retention commits as a unit. Deletions wait for earlier queued captures
   and remove linked tool data and replay copies. Replays inherit the original

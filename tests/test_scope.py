@@ -308,3 +308,35 @@ def test_scoped_socket_uses_refresh_without_other_projects_metadata(world):
         assert client.post("/v1/hooks/claude-code", json={
             "session_id": "s-beta", "hook_event_name": "SessionStart"}).is_success
         assert ws.receive_json() == {"type": "refresh"}
+
+
+def test_replay_evaluation_requires_access_to_source_and_separately_filed_copy(world):
+    from .test_store import save_call
+
+    client, idp_client, _ = world
+    store = client.app.state.store
+    source, = client.portal.call(store.get_session, "s-alpha")
+    action = source["action_id"]
+
+    async def seed():
+        job = {"job_id": "saved", "scope": "session", "ref_id": "s-alpha",
+               "model": "gpt-4o", "provider": "openai", "started_at": 1,
+               "replay_session_id": "replay-copy"}
+        await store.start_replay(job, [source])
+        result = await save_call(store, action_id="saved-result", session_id="replay-copy",
+                                 parent_action_id=action, framework="replay")
+        await store.record_replay("saved", 0, {"replay_action_id": result, "status": "ok"})
+        await store.set_label("session", "replay-copy", project="beta")
+
+    client.portal.call(seed)
+    _erin(world)
+    path = "/api/replay/jobs/saved"
+    payload = {"checks": [{"action_id": action, "contains": "hello"}]}
+    same = {"sec-fetch-site": "same-origin"}
+    assert client.get("/api/replay/jobs").json()["jobs"] == []
+    assert client.get(path).status_code == 404
+    assert client.post(path + "/evaluate", headers=same, json=payload).status_code == 404
+    client.cookies.clear()
+    sign_in(client, idp_client, "alice")
+    assert client.get(path).status_code == 200
+    assert client.post(path + "/evaluate", headers=same, json=payload).status_code == 200

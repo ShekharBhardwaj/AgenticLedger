@@ -723,3 +723,36 @@ table.grid, .rtable { background: var(--bg-card); border: 1px solid var(--border
 .ribbon .bar.unpriced {
   background: repeating-linear-gradient(45deg, var(--text-dim) 0 2px, transparent 2px 4px);
 }
+
+.eval-panel {
+  background: var(--bg-card);
+  margin-block: 12px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.eval-panel summary { cursor: pointer; font-weight: 600; }
+.eval-panel fieldset { padding: 0; border: 0; margin: 0; min-width: 0; }
+.eval-panel label { display: grid; gap: 4px; margin: 8px 0; font-weight: 500; }
+.eval-panel :is(input, select, textarea) {
+  max-width: 100%;
+  min-width: 0;
+  padding: 8px;
+  color: var(--text);
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font: 12px var(--mono);
+}
+.eval-panel .replay-grid > div { min-width: 0; }
+.eval-panel pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 120px; }
+.eval-panel .replay-controls { margin-top: 10px; }
+.eval-result { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--border); }
+.eval-result h4 { font-size: 16px; margin: 4px 0; }
+.eval-table { overflow-x: auto; margin: 8px 0; }
+.eval-table .grid { width: 100%; min-width: 0; }
+.eval-table .grid :is(td, th) { white-space: normal; text-align: left; padding: 8px; }
+.eval-table .grid td { font-variant-numeric: tabular-nums; }

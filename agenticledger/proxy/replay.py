@@ -31,6 +31,8 @@ messages and are not replayable.
 import json
 from typing import Any, Optional
 
+from .evaluation import compare_responses
+
 
 class NotTranslatable(Exception):
     """This capture cannot be faithfully expressed in the target format."""
@@ -281,17 +283,8 @@ def score_replay(original: dict[str, Any], replay_content: Optional[str],
     tool_match  — it reached for the same tools the original did
     match       — both of the above; a fumble is any step that isn't a match
     """
-    def tool_names(calls) -> set:
-        names = set()
-        for c in calls or []:
-            if isinstance(c, dict):
-                name = c.get("name") or (c.get("function") or {}).get("name")
-                if name:
-                    names.add(name)
-        return names
-
-    orig_tools = tool_names(original.get("tool_calls"))
-    rep_tools = tool_names(replay_tool_calls)
+    comparison = compare_responses(original, replay_content, replay_tool_calls)
+    orig_tools, rep_tools = comparison["orig_tools"], comparison["replay_tools"]
     answered = bool((replay_content or "").strip()) or bool(rep_tools)
     if orig_tools == rep_tools:
         tool_verdict = "same"
@@ -304,8 +297,7 @@ def score_replay(original: dict[str, Any], replay_content: Optional[str],
     return {
         "answered": answered,
         "tool_verdict": tool_verdict,
-        "orig_tools": sorted(orig_tools),
-        "replay_tools": sorted(rep_tools),
+        **comparison,
         "match": answered and tool_verdict == "same",
     }
 
@@ -358,22 +350,35 @@ def finish_replay(job):
     return job
 
 
-async def rebuild_replay(store, job):
+async def rebuild_replay(store, job, *, pairs=None):
     """Read only the source and replay calls that still exist. A pending
     step after a crash is never re-dispatched, even if the result is missing."""
     calls = (await store.get_run_calls(job["ref_id"]) if job["scope"] == "run"
              else await store.get_session(job["ref_id"]))
     originals = {c["action_id"]: c for c in calls}
-    results = {r["parent_action_id"]: r for r in await store.get_session(job["replay_session_id"])
-               if r.get("framework") == "replay" and r.get("parent_action_id")}
+    results, candidates = {}, {}
+    for result in await store.get_session(job["replay_session_id"]):
+        parent = result.get("parent_action_id")
+        if result.get("framework") != "replay" or not parent:
+            continue
+        results[(parent, result["action_id"])] = result
+        if result.get("model_id") == job["model"] and result.get("provider") == job["provider"]:
+            candidates.setdefault(parent, []).append(result)
     steps = []
     for row in await store.replay_steps(job["job_id"]):
         original = originals.get(row["original_action_id"])
         if not original:
             continue
         status = row["status"]
-        result = results.get(original["action_id"])
-        if result and (status == "pending" or row["replay_action_id"] == result["action_id"]):
+        result = results.get((original["action_id"], row["replay_action_id"]))
+        if status == "pending" and not row["replay_action_id"]:
+            # A crash between saving a result and recording the step can
+            # leave a single unambiguous match. Never guess among retries.
+            found = candidates.get(original["action_id"], [])
+            result = found[0] if len(found) == 1 else None
+        if result and status in ("ok", "pending"):
+            if pairs is not None:
+                pairs[original["action_id"]] = (original, result)
             step = replay_step(original, result)
         elif status == "cancelled":
             step = replay_step(original, status=status, reason=STOPPED_REPLAY)
@@ -389,7 +394,7 @@ async def rebuild_replay(store, job):
     return finish_replay(dict(job, steps=steps, total=len(steps), rebuilt=True))
 
 
-async def legacy_replay(store, session_id):
+async def legacy_replay(store, session_id, *, pairs=None):
     """Old sessions have only an eight-character prefix. Refuse ambiguous
     cards when the original source or target cannot be uniquely identified."""
     prefix = "replay-run-" if session_id.startswith("replay-run-") else "replay-sess-"
@@ -411,6 +416,8 @@ async def legacy_replay(store, session_id):
             return None
         identity = current
         seen.add(parent)
+        if pairs is not None:
+            pairs[parent] = (original, replay)
         steps.append(replay_step(original, replay))
     if not steps:
         return None

@@ -86,6 +86,7 @@ from .auth import (
 )
 from .bedrock_auth import BedrockSigner
 from .detect import detect_agent
+from .evaluation import evaluate_replay
 from .export import build_export, render_html_report
 from .history import Cursor, History
 from .hooks_ingest import event_from_hook
@@ -2841,6 +2842,11 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                             status_code=202)
 
     async def _visible_replay(store, visible, job):
+        # Unfiled generated copies inherit access through their source.
+        # A later explicit filing on the copy can narrow that access.
+        assigned = visible.project_of({"session_id": job["replay_session_id"]})
+        if assigned and not visible.allows_project(assigned):
+            return False
         return await visible.allows_group(store, job["scope"], job["ref_id"])
 
     def _cached_replay(state, row):
@@ -2881,22 +2887,45 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
              "rebuilt": bool(j.get("rebuilt"))}
             for j in jobs]})
 
-    @app.get("/api/replay/jobs/{job_id}")
-    async def api_replay_job(job_id: str, request: Request) -> JSONResponse:
+    async def _read_replay(job_id: str, request: Request, *, pairs=None):
         principal = await _require(request, ROLE_VIEWER)
         visible = await _scope_for(request, principal)
         state = request.app.state
         if job_id.startswith("db:"):
-            job = await legacy_replay(state.store, job_id[3:])
+            job = await legacy_replay(state.store, job_id[3:], pairs=pairs)
             if job and await _visible_replay(state.store, visible, job):
-                return JSONResponse(job)
+                return job
         else:
             rows = await state.store.list_replays(job_id=job_id)
             if rows and await _visible_replay(state.store, visible, rows[0]):
-                job = _cached_replay(state, rows[0]) or await rebuild_replay(state.store, rows[0])
+                job = _cached_replay(state, rows[0])
+                if job and pairs is not None and job["status"] == "running":
+                    raise HTTPException(status_code=409, detail="Wait for this replay to finish.")
+                if not job or pairs is not None:
+                    job = await rebuild_replay(state.store, rows[0], pairs=pairs)
                 if job:
-                    return JSONResponse(job)
+                    return job
         raise HTTPException(status_code=404, detail="job not found")
+
+    @app.get("/api/replay/jobs/{job_id}")
+    async def api_replay_job(job_id: str, request: Request) -> JSONResponse:
+        return JSONResponse(await _read_replay(job_id, request))
+
+    @app.post("/api/replay/jobs/{job_id}/evaluate")
+    async def api_replay_evaluate(job_id: str, request: Request) -> JSONResponse:
+        """Evaluate the stored pair, including text beyond the preview.
+        No provider dispatch, tool execution or storage of check contents."""
+        pairs = {}
+        job = await _read_replay(job_id, request, pairs=pairs)
+        try:
+            result = evaluate_replay(
+                pairs, job.get("initial_total") or job["total"], await request.json(),
+                known_size=job.get("initial_total") is not None)
+        except (json.JSONDecodeError, UnicodeError, RecursionError):
+            raise HTTPException(status_code=400, detail="Invalid evaluation JSON.") from None
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/whatif")
     async def api_whatif(request: Request, model: str,

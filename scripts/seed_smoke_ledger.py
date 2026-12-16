@@ -17,6 +17,7 @@ if not sys.flags.isolated:  # -I verifies the installed wheel outside the source
 
 from agenticledger.proxy.hooks_ingest import event_from_hook  # noqa: E402
 from agenticledger.proxy.normalize import CanonicalRequest, CanonicalResponse  # noqa: E402
+from agenticledger.proxy.pricing import compute_cost  # noqa: E402
 from agenticledger.proxy.store import Store  # noqa: E402
 
 
@@ -96,8 +97,34 @@ async def seed(path: Path) -> None:
     await call("old-batch", None, "old-batch-s3", now - 86400 * 2 + 90,
                status=402, error="blocked: calls under run 'old-batch' are blocked by the operator",
                cost=0.0)
+    # A completed comparison for the offline evaluation flow. Use a fixed
+    # order and a separate session outside the default report window.
+    ts = now - 60 * 86400
+    job = {"job_id": "delivery", "scope": "session", "ref_id": "delivery-check",
+           "model": "gpt-4o-mini", "provider": "openai",
+           "started_at": ts + 1, "replay_session_id": "replay-sess-delivery"}
+
+    async def delivery(action, session, model, *, parent=None):
+        await store.save(
+            action,
+            CanonicalRequest(
+                messages=[{"role": "user", "content": "Return delivery status as JSON."}],
+                model_id=model, provider="openai", timestamp=ts + (1 if parent else 0),
+            ),
+            CanonicalResponse(
+                content='{"status":"delivered","items":3}', stop_reason="stop", tool_calls=None,
+                tokens_in=240, tokens_out=60, latency_ms=600,
+                cost_usd=compute_cost(model, 240, 60, provider="openai"),
+            ),
+            session_id=session, parent_action_id=parent, framework="replay" if parent else None,
+        )
+
+    await delivery("delivery-original", job["ref_id"], "gpt-4o")
+    await store.start_replay(job, [{"action_id": "delivery-original"}])
+    await delivery("delivery-result", job["replay_session_id"], job["model"], parent="delivery-original")
+    await store.record_replay(job["job_id"], 0, {"status": "ok", "replay_action_id": "delivery-result"})
     await store.close()
-    print(f"seeded {n} calls into {path}")
+    print(f"seeded {n + 2} calls into {path}")
 
 
 if __name__ == "__main__":

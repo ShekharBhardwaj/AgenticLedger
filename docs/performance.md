@@ -2,8 +2,9 @@
 
 Measured on 15 December 2026 with an Apple M3 Max, 64 GiB of memory,
 Python 3.12 and PostgreSQL 16 in local Docker. The [raw observations](benchmark-history.json)
-compare revision `991933f` and the history changes in this commit, using
-the same benchmark driver on each. These development-machine measurements
+compare the baseline `991933f` (before), the history changes in `9144d65`
+(after) and the build with pricing, recovery and replay evaluation (final).
+All three used the same driver. These development-machine measurements
 are useful for comparing queries. Production throughput depends on hardware,
 payload size, contention, enabled policies and provider latency.
 
@@ -83,3 +84,26 @@ To page forward, keep the same filters and send `X-Next-Cursor` back as the
 by last activity and then by ID. Newer inserts do not push duplicates into
 the next page. Refresh the first page to see new or reactivated work.
 Authorization is checked afresh on every request.
+
+## Final verification
+
+After the pricing, recovery and replay changes, all six history workloads
+returned complete counts and found both oldest records. At one million
+calls, the API counted 25,000 sessions and 12,500 runs. Each page carried 50 results.
+
+| Metric | SQLite | PostgreSQL |
+|---|---:|---:|
+| Sessions, ms | 75.48 | 59.25 |
+| Runs, ms | 88.85 | 78.38 |
+| Oldest run detail, ms | 0.65 | 6.89 |
+| 30-day report, ms | 881.64 | 983.53 |
+| Peak Python process RSS, MiB | 81.3 | 66.2 |
+| Seeded history storage, MiB | 261.9 | 379.4 |
+| Separate capture test, 32 clients, calls/s | 2,660.9 | 1,955.9 |
+| Capture p95, ms | 13.00 | 24.65 |
+
+With 32 clients the final capture rate was about 15% lower on SQLite
+and 12% lower on PostgreSQL than the baseline. The capture test includes
+the extra indexes and recording price evidence. The bulk history fixture
+uses the same minimal rows throughout, so its size excludes the price
+snapshots and larger request and response bodies typical of new captures.

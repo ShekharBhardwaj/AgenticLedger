@@ -85,7 +85,9 @@ export interface BatchStep {
   replay_cost_usd?: number | null;
   replay_latency_ms?: number | null;
   score?: { answered: boolean; tool_verdict: string; match: boolean;
-            orig_tools: string[]; replay_tools: string[] };
+            orig_tools: string[]; replay_tools: string[];
+            text_similarity?: number | null;
+            tool_sequence_match?: boolean; tool_arguments_match?: boolean | null };
 }
 
 export interface BatchJob {
