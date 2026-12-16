@@ -136,6 +136,16 @@ class DatasetReads:
         self._parse_tools(rows)
         return {row["action_id"]: row for row in rows}
 
+    async def optimization_results(self, job):
+        # Only explicitly recorded successes count toward a cost recommendation.
+        rows = await self._dataset_read(
+            _REPORT_FIELDS + """JOIN replay_steps s ON s.replay_action_id=c.action_id
+            WHERE s.job_id=? AND s.status='ok' AND s.original_action_id=c.parent_action_id
+            AND c.framework='replay' AND c.session_id=? AND c.provider=? AND c.model_id=?""",
+            [job["job_id"], job["replay_session_id"], job["provider"], job["model"]])
+        self._parse_tools(rows)
+        return {row["parent_action_id"]: row for row in rows}
+
     async def dataset_report_calls(self, job_id, replay_session_id):
         # A thousand long prompt histories can dwarf the actual evaluation.
         # Fetch the answer and grading fields only, including any unattached

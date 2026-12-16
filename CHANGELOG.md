@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Replay evaluation
+- [Cost optimization](docs/cost-optimization.md) ranks lower-cost trial
+  candidates across current datasets. Inspect cost per successful task,
+  open the exact replay and estimate savings for a share of monthly traffic.
 - [Review answer meaning and confidence](docs/answer-reviews.md). Compare
   optional model judgments with human decisions, measure semantic similarity
   and inspect statistical uncertainty without changing release checks.

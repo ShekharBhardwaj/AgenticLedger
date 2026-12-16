@@ -391,6 +391,8 @@ def test_dataset_replay_reports_follow_scoped_source_and_copy(world):
     assert client.get("/api/replay/preview", params=pin).json()["eligible"] == 1
     assert client.get("/api/replay/jobs", params=query).json()["jobs"][0]["job_id"] == "bulk"
     assert client.get("/api/replay/jobs/bulk").json()["report"]["cancelled"] == 1
+    opportunities = "/api/replay/opportunities"
+    assert client.get(opportunities).json()["datasets"][0]["candidates"][0]["job_id"] == "bulk"
     client.cookies.clear()
     sign_in(client, idp, "alice")
     for session in ("replay-dataset-bulk", "s-alpha"):
@@ -399,6 +401,11 @@ def test_dataset_replay_reports_follow_scoped_source_and_copy(world):
         _erin(world)
         assert client.get("/api/replay/jobs", params=query).json()["jobs"] == []
         assert client.get("/api/replay/jobs/bulk").status_code == 404
+        rows = client.get(opportunities).json()["datasets"]
+        if session == "s-alpha":
+            assert rows == []
+        else:
+            assert len(rows) == 1 and not rows[0]["candidates"]
         review_url = "/api/replay/jobs/bulk/reviews"
         assert client.get(review_url, params={"action_id": source["action_id"]}).status_code == 404
         assert client.post(review_url + "/human", headers=same,

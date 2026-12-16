@@ -1167,3 +1167,49 @@ test("semantic reviews show uncertainty, require confirmation and survive reload
   expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
   expect(charges).toBe(2);
 });
+
+test("cost optimization ranks saved trials, estimates savings and opens the exact evidence", async ({ page }) => {
+  const host = "http://127.0.0.1:8100";
+  const pin = { dataset_id: "6df36a38-f614-4738-a790-6fc7c891a9b9", version: 1 };
+  const compare = host + "/api/replay/compare";
+  const candidates = ["demo-fast", "demo-balanced"].map(model => ({ model, provider: "openai" }));
+  const preview = await page.request.post(compare + "/preview", { data: { ...pin, candidates } });
+  const plan = await preview.json();
+  expect(plan.requests).toBe(6);
+  const result = await page.request.post(compare, { data: plan });
+  const ids = (await result.json()).jobs.map((j: { job_id: string }) => j.job_id);
+  await expect.poll(async () => {
+    const response = await page.request.post(compare + "/results", { data: { ...pin, job_ids: ids } });
+    return (await response.json()).best_job_ids;
+  }).toEqual([ids[1]]);
+  const posts: string[] = [];
+  page.on("request", request => {
+    if (request.method() === "POST" && !request.url().endsWith("/api/ws/ticket")) posts.push(request.url());
+  });
+  await page.goto(host + "/app#/evaluations");
+  await page.getByRole("link", { name: /Cost optimization/ }).click();
+  const card = page.getByRole("article", { name: "Support desk" });
+  await expect(card).toContainText("60% lower cost");
+  await expect(card).toContainText("Consider a trial · demo-balanced");
+  await expect(card).toContainText("demo-fast · openai · 90% cheaper");
+  await expect(card).toContainText("1 / 3 passed");
+  await expect(card).toContainText("$0.0012288 per success");
+  await page.getByLabel("Trial candidates only").check();
+  await expect(page.getByRole("article")).toHaveCount(1);
+  await page.getByLabel("Find savings").fill("no such project");
+  await expect(card).toHaveCount(0);
+  await page.getByLabel("Find savings").fill("demo-fast");
+  await card.getByText("Estimate monthly savings").click();
+  await card.getByLabel("Comparable tasks per month").fill("10000");
+  await expect(card.locator("output")).toContainText("$1.8432");
+  await card.getByLabel(/Trial share/).press("End");
+  await expect(card.locator("output")).toContainText("$18.432");
+  await page.setViewportSize({ width: 360, height: 800 });
+  expect(await card.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  await card.getByRole("link", { name: /Open report for demo-fast/ }).click();
+  await expect(page.getByLabel("Saved replay")).toHaveValue(ids[0]);
+  await expect(page.getByText("Thresholds missed")).toBeVisible();
+  await page.reload();
+  await expect(page.getByLabel("Saved replay")).toHaveValue(ids[0]);
+  expect(posts).toEqual([]);
+});

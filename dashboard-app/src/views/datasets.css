@@ -43,3 +43,17 @@
 .release-check .compare-row { align-items: center; }
 .release-check code { display: block; padding: 12px; border-radius: 6px; background: var(--bg-input); user-select: all; }
 .release-check ol { max-height: 240px; overflow-y: auto; padding-left: 24px; }
+
+.cost-filters { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center; margin: 12px 0; }
+.cost-filters input[type=search] { flex: 1 1 300px; }
+.cost-filters input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--accent); }
+.datasets .cost-filters label { margin: 0; }
+.datasets .cost-method summary { margin: 5px 0; font-size: 13px; }
+.cost-card { font-variant-numeric: tabular-nums; }
+.cost-trial, .cost-measure { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 20px; }
+.cost-trial { background: var(--accent-soft); padding: 14px; border-radius: 8px; margin: 8px 0 16px; }
+.cost-trial strong { font-size: 20px; letter-spacing: -.5px; color: var(--green); }
+.cost-model { padding: 12px 0; border-bottom: 1px solid var(--border); }
+.cost-measure { margin: 5px 0; }
+.cost-model summary { margin: 6px 0; font-size: 13px; }
+.cost-card output { font-weight: 600; color: var(--green); }

@@ -154,6 +154,8 @@ def test_cancel_one_candidate_does_not_interrupt_others(proxy):
         live = client.post(RESULTS, json=query).json()
         assert [r["status"] for r in live["candidates"]] == ["running", "waiting"]
         assert not live["best_job_ids"]
+        row, = client.get("/api/replay/opportunities").json()["datasets"]
+        assert row["status"] == "running" and row["savings_usd"] is None and not row["best_job_ids"]
         assert client.post(f"{JOBS}/{a}/cancel").is_success
     finally:
         release.set()
@@ -178,6 +180,9 @@ def test_equal_cost_trials_share_the_recommendation(proxy):
     query = _run(client, _preview(client, pin, FAST, BALANCED))
     results = client.post(RESULTS, json=query).json()
     assert results["best_job_ids"] == query["job_ids"]
+    row, = client.get("/api/replay/opportunities").json()["datasets"]
+    assert set(row["best_job_ids"]) == set(query["job_ids"])
+    assert row["savings_usd"] == results["candidates"][0]["metrics"]["savings_usd"]
     assert client.delete("/api/sessions/trace-0").is_success
     partial = client.post(RESULTS, json=query).json()
     assert not partial["best_job_ids"] and all(r["metrics"] is None for r in partial["candidates"])

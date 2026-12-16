@@ -69,7 +69,7 @@ from fastapi.responses import (
     StreamingResponse,
 )
 
-from . import bulk_replay, comparisons, providers, regression, reviews
+from . import bulk_replay, comparisons, optimization, providers, regression, reviews
 from .alerts import AlertConfig, check_and_fire
 from .attribution import AttributionResolver
 from .auth import (
@@ -3124,6 +3124,23 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
 
     reviews.install_reviews(app, _require, _audit, _read_replay, replay_targets or {},
                             _fleet_policy, _redactor, _capture_level)
+
+    @app.get("/api/replay/opportunities")
+    async def api_opportunities(request: Request) -> JSONResponse:
+        principal = await _require(request, ROLE_VIEWER)
+        scope = await _scope_for(request, principal)
+        state = request.app.state
+        headers = await visible_datasets(state.store, scope)
+        versions = {h["dataset_id"]: {h["version"]} for h in headers}
+        latest = {key: {} for key in versions}
+        if versions:
+            # list_replays is oldest first. Keep the last visible attempt even if it failed.
+            for job in await state.store.list_replays(scope="dataset"):
+                if job["ref_id"] in versions and await _visible_replay(state.store, scope, job, versions):
+                    latest[job["ref_id"]][job["provider"], job["model"]] = job
+        rows = await optimization.opportunities(state.store, headers, latest, state.replay_jobs)
+        await _audit(principal, request, "cost_opportunities", "", f"datasets={len(rows)}")
+        return JSONResponse({"datasets": rows}, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/replay/regression")
     async def api_regression(request: Request) -> JSONResponse:

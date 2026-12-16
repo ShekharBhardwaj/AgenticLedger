@@ -56,7 +56,7 @@ async def plan(request, principal, data, generation, dataset_plan):
     return steps, review, tuple(keys)
 
 
-def summarize(job):
+def summarize(job, *, completed=None):
     """Withhold partial scores and costs so missing calls can't look like savings."""
     row = {k: job[k] for k in ("job_id", "model", "provider", "status", "done", "total")}
     row["total"] = job.get("initial_total") or job["total"]
@@ -67,7 +67,7 @@ def summarize(job):
         return row
     evaluation = job.get("evaluation")
     row["reason"] = job.get("evaluation_error") or "Some calls failed, were cancelled or are no longer available."
-    row["completed"] = job["report"]["replayed"]
+    row["completed"] = job["report"]["replayed"] if completed is None else completed
     if not evaluation or evaluation["evaluated"] != row["total"]:
         return row
     fields = ("passed", "quality", "tool_accuracy", "cost_usd", "cost_per_pass_usd", "p95_latency_ms")

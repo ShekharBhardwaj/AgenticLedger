@@ -3,7 +3,7 @@ import { fmtUsd, JobSummary, post } from "../api";
 
 import ConfidenceSummary, { Confidence } from "./Confidence";
 
-interface Metrics {
+export interface Metrics {
   passed: number;
   cost_usd: number | null;
   quality: number;
@@ -12,7 +12,7 @@ interface Metrics {
   p95_latency_ms: number | null;
 }
 
-interface CandidateResult {
+export interface CandidateResult {
   confidence?: Confidence | null;
   job_id: string;
   model: string;

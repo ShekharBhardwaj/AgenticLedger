@@ -12,6 +12,7 @@ import "./replay.css";
 interface Props {
   scope: "run" | "session" | "dataset";
   version?: number;
+  initialJob?: string;
   canEdit?: boolean;
   refId: string;
   onOpenSession?: (sid: string) => void;
@@ -19,7 +20,7 @@ interface Props {
 }
 
 export default function BatchReplay(props: Props) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(!!props.initialJob);
   const dataset = props.scope === "dataset";
   return <section className="compare-box" aria-label={dataset ? "Dataset replay" : "Model comparison"}>
     <button className="compare-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
@@ -37,7 +38,7 @@ function groupFor(history: JobSummary[], job: JobSummary) {
 }
 
 /** Mounted only for the open scope. Closing cancels reads and polling, never a running job. */
-function Comparison({ scope, refId, onOpenSession, numberOf, version, canEdit }: Props) {
+function Comparison({ scope, initialJob, refId, onOpenSession, numberOf, version, canEdit }: Props) {
   const [history, setHistory] = useState<JobSummary[]>([]);
   const [reportId, setReportId] = useState("");
   const [job, setJob] = useState<BatchJob | null>(null);
@@ -68,12 +69,17 @@ function Comparison({ scope, refId, onOpenSession, numberOf, version, canEdit }:
       }
       if (!active) return;
       setHistory(jobs);
+      if (initialJob) {
+        if (jobs.some(j => j.job_id === initialJob)) setReportId(initialJob);
+        else setError("This saved replay is no longer available for this dataset version.");
+        return;
+      }
       const last = jobs[jobs.length - 1];
       setReportId(last && scope === "dataset" ? groupFor(jobs, last) : last?.job_id ?? "");
     }).catch((e) => { if (active) setError(e.message); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [scope, refId, version, reload]);
+  }, [scope, refId, version, reload, initialJob]);
 
   useEffect(() => {
     if (!reportId || reportId.startsWith("group:")) return;

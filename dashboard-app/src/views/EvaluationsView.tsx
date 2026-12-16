@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Call, del, get, getCall, post, put } from "../api";
 import { Catalog, Dataset, datasets, eligible, Example, promptText, Revision } from "../datasets";
 import { ThresholdFields, ThresholdSummary, thresholdValues } from "./Thresholds";
+import Opportunities from "./Opportunities";
 import BatchReplay from "./BatchReplay";
 import "./datasets.css";
 
@@ -39,6 +40,7 @@ function Library({ catalog }: { catalog: Catalog }) {
       <h2>Evaluation datasets</h2>
       {catalog.can_edit && <a className="compare-primary" href={home + "?new=1"}>New dataset</a>}
     </div>
+    <a href="#/evaluations?view=savings">Cost optimization →</a>
     <p>Save real examples, decide what a correct answer should say, then test both models against the same expectations.</p>
     {catalog.datasets.length > 0 ? <>
       <input type="search" aria-label="Find datasets" placeholder="Find a name, project or tag" value={filter} onChange={e => setFilter(e.target.value)} />
@@ -281,7 +283,7 @@ function Review({ data, index, editable, refresh }: {
   </>;
 }
 
-function Detail({ data, canEdit, initial }: { data: Dataset; canEdit: boolean; initial: number }) {
+function Detail({ data, canEdit, initial, job }: { job?: string; data: Dataset; canEdit: boolean; initial: number }) {
   const [index, choose] = useState(data.cases[initial] ? initial : 0);
   const { run, busy, alert } = useOperation();
   const editable = canEdit && data.version === data.versions[0].version;
@@ -311,7 +313,8 @@ function Detail({ data, canEdit, initial }: { data: Dataset; canEdit: boolean; i
     {data.version !== data.versions[0].version && <p>Historical version · <a href={link(data)}>Open latest version</a></p>}
     {data.case_count < data.original_count && <p role="alert">Some source calls were erased or expired. Save a new version with the remaining cases to evaluate again.</p>}
     <ThresholdSummary values={data.thresholds} />
-    <BatchReplay scope="dataset" refId={data.dataset_id} version={data.version} canEdit={canEdit} />
+    <a href="#/evaluations?view=savings">Cost optimization →</a>
+    <BatchReplay initialJob={job} scope="dataset" refId={data.dataset_id} version={data.version} canEdit={canEdit} />
     {editable && <details>
       <summary>Set replay thresholds</summary>
       <form onSubmit={e => {
@@ -359,6 +362,11 @@ function Detail({ data, canEdit, initial }: { data: Dataset; canEdit: boolean; i
 
 export default function EvaluationsView({ route }: { route: string }) {
   const params = new URLSearchParams(route.split("?")[1]);
+  if (params.get("view") === "savings") return <Opportunities />;
+  return <DatasetPage params={params} />;
+}
+
+function DatasetPage({ params }: { params: URLSearchParams }) {
   const trace = params.get("trace") || "";
   const id = params.get("id");
   const version = params.get("version");
@@ -381,7 +389,7 @@ export default function EvaluationsView({ route }: { route: string }) {
   return <main className="main datasets"><div className="dataset-inner">
     {(adding || id) && <a href={home}>← All datasets</a>}
     {error ? <p role="alert">{error}</p> : !state ? <p>Loading datasets…</p> :
-      state.data ? <Detail data={state.data} canEdit={state.catalog.can_edit} initial={Number(params.get("case"))} /> :
+      state.data ? <Detail job={params.get("job") || undefined} data={state.data} canEdit={state.catalog.can_edit} initial={Number(params.get("case"))} /> :
       adding ? <AddCases catalog={state.catalog} trace={trace} calls={state.calls} /> : <Library catalog={state.catalog} />}
   </div></main>;
 }

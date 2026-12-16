@@ -290,7 +290,8 @@ export default function ReportsView() {
       </div>
 
       <p className="muted">Spend sums recorded call costs. Open a trace and select Pricing on a call to check its usage and rates.
-        {!!t.unpriced_calls && " Unpriced calls are excluded from the totals."}</p>
+        {!!t.unpriced_calls && " Unpriced calls are excluded from the totals."}{" "}
+        <a href="#/evaluations?view=savings">Cost optimization across datasets →</a></p>
       {report.daily.length > 0 && (
         <>
           <div className="section-title"
