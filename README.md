@@ -11,193 +11,146 @@
 [![MCP server on Glama](https://glama.ai/mcp/servers/ShekharBhardwaj/AgenticLedger/badges/score.svg)](https://glama.ai/mcp/servers/ShekharBhardwaj/AgenticLedger)
 [![BYOAIK status](https://qhfc1deef2.execute-api.us-east-1.amazonaws.com/tools/agentic-ledger/badge.svg)](https://www.byoaik.com/tools/agentic-ledger/)
 
-Runtime observability for AI agents - see exactly what your agent did, why it did it, and what it cost.
+Trace AI agent calls, inspect tool use and estimate spend from recorded token usage. The dashboard and API read from your own SQLite or Postgres database.
 
-**Website:** [agentic-ledger.dev](https://agentic-ledger.dev)
-
-> The numbers are meant to match your provider bill. If they don't, [that's a bug we want](https://github.com/ShekharBhardwaj/AgenticLedger/issues/new/choose).
-
-Works with **any agent framework**, **any LLM provider**, **any model gateway**. Zero code changes required. Point your agent at the proxy and everything is captured automatically.
-
----
-
-## How it works
-
-Agentic Ledger runs as a transparent proxy between your agent and the LLM provider. It intercepts every request and response, assigns it an `action_id`, stores it, and returns the upstream response unmodified. Your agent never knows the proxy is there. The full picture, with
-diagrams and a module map for contributors, lives in
-[ARCHITECTURE.md](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/ARCHITECTURE.md).
-
-```
-Your Agent  →  Agentic Ledger Proxy  →  OpenAI / Anthropic / LiteLLM / any LLM
-                      ↓
-               SQLite or Postgres
-                      ↓
-               Live Dashboard + API
-```
-
----
+[Website](https://agentic-ledger.dev) · [Integrations](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/integrations/README.md) · [Deployment](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/deployment.md) · [Architecture](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/ARCHITECTURE.md)
 
 ## Quick Start
 
-**Step 1 - Start the proxy**
+### Record a trace without an API key
 
-Coming from Helicone or LangSmith? The [migration page](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/migrating.md) does the translation in two lines. Running a context compressor like Headroom? [They chain](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/chaining.md).
-
-Two commands, zero config, no terminal held hostage:
+Install with [uv](https://docs.astral.sh/uv/) and start the background service on this machine. [Other install options](#other-install-options) include pip, pipx and Docker.
 
 ```bash
-uv tool install agentic-ledger    # or: pipx install agentic-ledger, or pip install -U agentic-ledger
-agenticledger start     # runs in the background; terminal freed
+uv tool install agentic-ledger
+AGENTICLEDGER_HOST=127.0.0.1 agenticledger start
 ```
 
-A tool-managed install (`uv tool` / `pipx`) gets its own isolated
-environment and one unambiguous shim on PATH, so shadowing by another
-Python's copy becomes rare and doctor-detectable, and `agenticledger
-upgrade` always means exactly one thing. Plain pip works too; if a machine ever grows
-competing installs, `agenticledger doctor --fix` untangles them.
-
-`agenticledger start` prints the dashboard URL and gives your terminal
-back - closing the window doesn't stop it. `agenticledger status` tells
-you it's up and healthy, `agenticledger logs` shows what it's doing,
-`agenticledger stop` shuts it down. Want a config file anyway?
-`agenticledger init` writes a commented one; see
-[Configuration](#configuration) for what goes in it.
-
-Or with Docker (no Python required):
-```bash
-docker run -p 8000:8000 \
-  -e AGENTICLEDGER_UPSTREAM_URL=https://api.openai.com \  # optional: omit to route by call format
-  -v $(pwd)/data:/data \
-  ghcr.io/shekharbhardwaj/agentic-ledger:latest
-```
-
-> The image is multi-arch (amd64/arm64), runs as a non-root user, and every
-> release is signed with Sigstore and ships an SBOM. Hardening a shared
-> deployment (TLS, auth keys, redaction, verification)? See the
-> [deployment guide](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/deployment.md).
-
-> **Using Anthropic / Claude?** Nothing to configure: with no upstream
-> set, the proxy routes each call by its wire format, so Anthropic-style
-> calls go to Anthropic and OpenAI-style calls go to OpenAI, side by side
-> through one proxy. Setting an explicit `upstream_url` (a gateway like
-> LiteLLM or OpenRouter, LM Studio, or a pinned provider) switches to the
-> classic one-proxy-one-provider behavior, mismatch hints included.
-
-Or with docker compose (SQLite by default - see `docker-compose.yml`):
-```bash
-AGENTICLEDGER_UPSTREAM_URL=https://api.openai.com docker compose up
-```
-For Postgres, layer the override; it swaps the DSN and adds the database service, and the image ships the driver:
-```bash
-docker compose -f docker-compose.yml -f docker-compose.postgres.yml up
-```
-
-With `uv`:
-```bash
-uv add agentic-ledger
-AGENTICLEDGER_UPSTREAM_URL=https://api.openai.com uv run python -m agenticledger.proxy
-```
-
-With `pip`:
-```bash
-python -m venv venv && source venv/bin/activate
-pip install -U agentic-ledger
-AGENTICLEDGER_UPSTREAM_URL=https://api.openai.com ./venv/bin/python -m agenticledger.proxy
-```
-
-> **Postgres?** Install the extra and set `AGENTICLEDGER_DSN`:
-> ```bash
-> pip install "agentic-ledger[postgres]"
-> AGENTICLEDGER_DSN=postgresql://user:password@localhost/agenticledger
-> ```
-> Note: the Docker image uses SQLite only. For Postgres with Docker, install via `pip` instead.
-
-> **OpenTelemetry?** Install the extra and set `AGENTICLEDGER_OTEL_ENDPOINT`:
-> ```bash
-> pip install "agentic-ledger[otel]"
-> AGENTICLEDGER_OTEL_ENDPOINT=http://localhost:4318
-> ```
-
-Proxy starts on `http://localhost:8000`. Traces are saved to `~/.agenticledger/agenticledger.db` when started with `agenticledger start` (one home for the background service, wherever you launched it from), to `agenticledger.db` in the current folder when run in the foreground (`agenticledger serve` / `python -m agenticledger.proxy`), or to `/data/agenticledger.db` in Docker.
-
----
-
-**Step 2 - Point your agent at the proxy**
-
-For Claude Code, BMAD, or OpenClaw, one command writes the config for you
-(backed up, merged, Docker-aware):
+Check storage, then send a synthetic tool event. This example only writes to the local ledger. It needs neither Claude Code nor a file named `demo.txt`.
 
 ```bash
-agenticledger connect claude-code    # or: bmad, openclaw
+curl -fsS http://127.0.0.1:8000/readyz
+curl -fsS http://127.0.0.1:8000/v1/hooks/claude-code \
+  -H 'Content-Type: application/json' \
+  -d '{"session_id":"ledger-demo","hook_event_name":"PostToolUse","tool_name":"Read","tool_input":{"file_path":"demo.txt"},"tool_response":"hello"}'
+curl -fsS http://127.0.0.1:8000/api/sessions/ledger-demo/events
 ```
 
-For everything else, two changes: set `base_url` to the proxy and add a session ID header to group calls into a run. Everything else - your API key, model, messages - stays exactly the same.
+Look for `"store":"ok"` and a `Read` event. Open [ledger-demo in Traces](http://127.0.0.1:8000/app#/traces/ledger-demo) to see the tool step. Expect zero model calls because this example never contacts a provider.
 
-**OpenAI:**
+Use `agenticledger status` and `agenticledger logs` to check the service. Leave it running for the next step, then use `agenticledger stop` when finished.
+
+### Send a model request
+
+Choose one example and run it in your Python client environment. These requests use **your provider key and may incur charges**. By default the ledger stores prompts and replies. See [capture controls](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/deployment.md#protect-the-data-you-capture) before sending sensitive data.
+
+**[OpenAI Python SDK](https://github.com/openai/openai-python)** — Install with `python -m pip install -U openai` and set `OPENAI_API_KEY` in your environment. Include `/v1` in the base URL.
+
 ```python
 from openai import OpenAI
 
 client = OpenAI(
-    base_url="http://localhost:8000/v1",  # ← proxy
-    api_key="your-openai-key",
-    default_headers={"x-agenticledger-session-id": "run-1"},
+    base_url="http://127.0.0.1:8000/v1",
+    default_headers={"x-agenticledger-session-id": "hello-openai"},
 )
-
-response = client.chat.completions.create(
-    model="gpt-4o",
-    messages=[{"role": "user", "content": "Research the top 3 AI trends in 2026"}],
-)
+response = client.responses.create(model="gpt-5-mini", input="Reply with the word ready.")
+print(response.output_text)
 ```
 
-**Anthropic** (no upstream config needed: `/v1/messages` calls route to Anthropic automatically):
+**[Anthropic Python SDK](https://github.com/anthropics/anthropic-sdk-python)** — Install with `python -m pip install -U anthropic` and set `ANTHROPIC_API_KEY` in your environment. The SDK adds `/v1` itself.
+
 ```python
-import anthropic
+from anthropic import Anthropic
 
-client = anthropic.Anthropic(
-    base_url="http://localhost:8000",  # ← proxy
-    api_key="your-anthropic-key",
-    default_headers={"x-agenticledger-session-id": "run-1"},
+client = Anthropic(
+    base_url="http://127.0.0.1:8000",
+    default_headers={"x-agenticledger-session-id": "hello-anthropic"},
 )
+response = client.messages.create(
+    model="claude-haiku-4-5",
+    max_tokens=32,
+    messages=[{"role": "user", "content": "Reply with the word ready."}],
+)
+print(response.content[0].text)
 ```
 
-**Azure OpenAI:** point `AzureOpenAI(azure_endpoint="http://localhost:8000")` at the ledger with your resource set as the upstream; deployments are priced from the model the response names. See the [Azure guide](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/integrations/azure-openai.md).
+Inspect [hello-openai](http://127.0.0.1:8000/app#/traces/hello-openai) or [hello-anthropic](http://127.0.0.1:8000/app#/traces/hello-anthropic). Reuse the session ID to group related calls. Check the model, response, latency and reported usage. Costs depend on token counts and [pricing](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/pricing.md). Unknown prices stay unpriced, and provider discounts or fees can change your bill.
 
-**AWS Bedrock:** install `agentic-ledger[bedrock]`, give the ledger AWS credentials through the standard chain, and point `boto3` (`endpoint_url`) or Claude Code (`ANTHROPIC_BEDROCK_BASE_URL`) at it; the ledger re-signs each call itself. Both wires are covered: InvokeModel and the modern Converse/ConverseStream APIs. See the [Bedrock guide](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/integrations/bedrock.md).
+## How it works
 
-**LiteLLM / OpenRouter / any gateway:**
+Point the client at the proxy and keep its provider credentials. Leave both `AGENTICLEDGER_UPSTREAM_URL` and `[proxy] upstream_url` unset for automatic routing. One proxy handles both SDKs.
+
+| Supported JSON POST paths | Default destination |
+|---|---|
+| `/v1/chat/completions`, `/v1/responses` | OpenAI |
+| `/v1/messages`, `/v1/messages/count_tokens` | Anthropic |
+
+Other paths such as `GET /v1/models` can pass through without creating model call records. [Azure OpenAI](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/integrations/azure-openai.md) needs a resource URL. [AWS Bedrock](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/integrations/bedrock.md) has separate signing and gateway settings. Hooks add events, and OTLP can supply metadata without message bodies.
+
+**Using a gateway or local model?** Set an explicit upstream to direct both SDKs to that server. The proxy appends the request path, so use the gateway root (including any prefix like OpenRouter's `/api`). For LiteLLM on port 4000, restart the service with the gateway URL.
+
 ```bash
-# Point Agentic Ledger at your gateway
-AGENTICLEDGER_UPSTREAM_URL=http://localhost:4000 uv run python -m agenticledger.proxy
-
-# Then point your agent at Agentic Ledger
-client = OpenAI(base_url="http://localhost:8000/v1", ...)
+agenticledger stop
+AGENTICLEDGER_HOST=127.0.0.1 AGENTICLEDGER_UPSTREAM_URL=http://127.0.0.1:4000 agenticledger start
 ```
 
----
+Keep the client pointed at the ledger and use the gateway's key and model name. To restore automatic routing, remove any upstream setting and restart. If the URL came from TOML, run `agenticledger config unset proxy.upstream_url`.
 
-**Step 3 - Open the dashboard**
+For agent setup, try `agenticledger connect claude-code` (also `bmad` or `openclaw`), the [migration guide](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/migrating.md) or [proxy chaining](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/chaining.md).
 
+## Other install options
+
+Pick **one** way to run the proxy on port 8000.
+
+**Python 3.10+** — Use `pipx install agentic-ledger` followed by the same start command as above, or install in a virtual environment.
+
+```bash
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -U agentic-ledger
+AGENTICLEDGER_HOST=127.0.0.1 agenticledger start
 ```
-http://localhost:8000
+
+**Docker** — The image includes the Postgres driver and OpenTelemetry extra. Publish only on loopback and keep SQLite in a named volume. Docker can forward requests from a bridge address, so generate a dashboard key even for local use.
+
+```bash
+export AGENTICLEDGER_API_KEY="$(openssl rand -hex 32)"
+docker run -d --name agenticledger -p 127.0.0.1:8000:8000 \
+  -e AGENTICLEDGER_API_KEY \
+  -v agenticledger-data:/data \
+  ghcr.io/shekharbhardwaj/agentic-ledger:latest
 ```
 
-The web app updates live via WebSocket as calls come in. No refresh needed.
+In a private terminal, display the key with `printf '%s\n' "$AGENTICLEDGER_API_KEY"`. Open the [dashboard](http://127.0.0.1:8000/app), select the key icon, paste it and choose **Save**. Send the [synthetic tool event](#record-a-trace-without-an-api-key) as above. For the final API read, include the key in the same shell.
+
+```bash
+curl -fsS -H "x-agenticledger-api-key: $AGENTICLEDGER_API_KEY" \
+  http://127.0.0.1:8000/api/sessions/ledger-demo/events
+```
+
+**Storage and upgrades** — By default `agenticledger start` uses `~/.agenticledger/agenticledger.db`, foreground `agenticledger serve` or `python -m agenticledger.proxy` uses `./agenticledger.db`, and Docker uses `/data/agenticledger.db`. Changing the database location does not move existing history.
+
+For Postgres, install `agentic-ledger[postgres]` in the proxy environment and set `AGENTICLEDGER_DSN` before starting. See [Compose, Postgres and upgrades](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/deployment.md#installation-and-storage) for commands and backup steps.
+
+## Dashboard
+
+Open the [dashboard](http://127.0.0.1:8000/app). It updates over WebSocket as calls arrive.
 
 - **Search** — Press **⌘K** or **Ctrl+K** to find runs, traces and agents across the dashboard's history pages. Enter at least three characters of free text to search recorded calls too. Combine filters such as `project:demo model:sonnet timeout` or `run:nightly agent:planner trace:build`. Use the arrow keys and Enter to jump to a result.
 - **Run overview** — Expand an iteration to see call durations, token counts, recorded costs and flags. A partial subtotal shows how many calls lack a price. **Play anatomy** replays the run. The spending chart compares up to eight of the most expensive runs loaded in the current project view.
 - **Website-matched design** - the dashboard shares the charcoal surfaces, ice-blue accents, geometric raccoon mark, and typography of agentic-ledger.dev. Session Overview adds recorded cost, calls, token totals, and a per-call cost chart. Loop Lens pairs iteration costs with a "While you were away" timeline. Unknown call prices remain explicit; all charts use captured ledger data. Calls, Flow, Trace, replay, budget controls, and light/dark appearance remain available.
 - **Loop Lens** - every loop run with its observed status (Running / Flagged / Completion declared / Ended / Calls blocked), one open metric strip (recorded spend, the run ceiling with an honest accounting track, model calls), Overview / Activity / Cache views, a recorded-event timeline that jumps straight to the evidence, a **Block calls** action that refuses a running loop's further calls at the wall (and Allow calls again to lift it; the agent being blocked cannot), per-iteration breakdowns, and plain-English explanations of every flag. Pick any two runs with **⇆** to diff them side by side: an **anatomy replay** first (the recorded calls played one at a time, the context pile filling to what the model read, the move going out to its tool, the result rejoining the conversation or dropped when the next call starts fresh, both runs from the same start on one scale), then cost, iterations, calls, cache reads, flags, duration with signed deltas, plus a **prompt drift** diff showing exactly what changed in the system prompt and opening instruction between the runs. `examples/loop-anatomy/` records a Ralph loop and a ReAct loop on one task so you can present the two shapes.
 - **Sessions** - flat, scannable rows and three views: call rows (time, model, one status, latency, cost) that expand into a four-tab inspector (Response, Tools, Prompt, Raw), a **Flow** DAG of agent handoffs, and a **Trace** waterfall with real parent links from the loop engine. Rows say whose they are at a glance: team badge, red for real failures, amber for deliberate refusals, purple for replays, and a run chip linking each session to its loop.
-- **Replay the whole run** - the question that decides a model switch isn't "how did it handle one call?" but "would my loop have survived?" Pick a run or session, pick a destination (a local model is free), and every step re-runs with its original inputs. You get a report card, not homework: **"34 / 40 moments matched"**, the fumbles named ("dropped the tools"), and the cost both ways. Each step is a real captured moment replayed honestly - after step one a different model would have steered a different conversation, so the ledger compares moments, not fairy tales.
-- **In your pocket** - `agenticledger share` opens an https tunnel you own (via cloudflared, no account), prints the pairing link, and draws a QR in the terminal: point your phone's camera and the dashboard is in your hand, kill switch, stop all calls, and ceilings included. `--wifi` for a same-network link, `--rotate` to un-pair every device, or press **Pair a device** in the dashboard's ⚿ panel. Local machines never need a key; everyone else meets the auto-generated pairing key. The dashboard fits a phone: one pane at a time, a back button, prev/next arrows to flip between runs.
-- **The wall, fleet-wide** - **Stop all calls** is the emergency stop for every agent at once: one button in Loop Lens (with a confirm), a banner on every page while it is on, and it survives a restart until someone lifts it. Allow and deny lists for models and providers (`AGENTICLEDGER_ALLOW_MODELS`, `AGENTICLEDGER_DENY_PROVIDERS`, and friends, globs welcome) turn the wrong model away with the rule named; a team card can carry its own lists and can only narrow the fleet's. Every refusal is on the record: rate limits, loop guards, budgets, ceilings, the kill switch and the stop all land as amber `blocked:` rows with the reason, counted in Reports and `/metrics`. A loop block is lifted from the session in the dashboard, no restart. The ledger only ever refuses or records; it never rewrites, reroutes, or substitutes a call.
-- **The cache audit** - every run answers "was I paying full price for repeated text?" Received discount is exact from the provider's own cache reports; the missed amount is a labeled estimate with its method shown; every verdict carries the reason and a one-line fix, including "nothing missed, you're fine". Also at `GET /api/runs/{id}/cache-audit`.
-- **Yours to keep** - dark, light, or system appearance (a browser-local choice), and URLs that hold the investigation: deep links to runs, sessions and single calls (`#/sessions/<id>/calls/<action_id>` opens the session with that call expanded), working Back/Forward, no credentials ever in ordinary links. Lists load the newest 50 and keep loading older with one press, filters reach the whole history, and the count on each sidebar is the real total.
+- **Replay a run** — Send eligible captured inputs to a configured destination and compare the responses and costs. A match means the replay produced text or a tool call and chose the same set of tool names. The score does not compare answer quality or tool arguments. Each step uses its original context.
+- **In your pocket** - `agenticledger share` opens an https tunnel you own (via cloudflared, no account), prints the pairing link, and draws a QR in the terminal: point your phone's camera and the dashboard is in your hand, kill switch, stop all calls, and ceilings included. `--wifi` for a same-network link, `--rotate` to un-pair every device, or press **Pair a device** in the dashboard's ⚿ panel. With dashboard authentication unset, loopback clients can open the dashboard directly and remote clients need the pairing key. The dashboard fits a phone: one pane at a time, a back button, prev/next arrows to flip between runs.
+- **The wall, fleet-wide** - **Stop all calls** is the emergency stop for every agent at once: one button in Loop Lens (with a confirm), a banner on every page while it is on, and it survives a restart until someone lifts it. Allow and deny lists for models and providers (`AGENTICLEDGER_ALLOW_MODELS`, `AGENTICLEDGER_DENY_PROVIDERS`, and friends, globs welcome) turn the wrong model away with the rule named; a team card can carry its own lists and can only narrow the fleet's. Every refusal is on the record: rate limits, loop guards, budgets, ceilings, the kill switch and the stop all land as amber `blocked:` rows with the reason, counted in Reports and `/metrics`. A loop block is lifted from the session in the dashboard, no restart. Routing follows the configured upstream or the automatic routing rules.
+- **The cache audit** — Inspect reported cache activity, estimated discounts and potential savings for a run. Also available at `GET /api/runs/{id}/cache-audit`.
+- **Deep links** — Return directly to a run, trace or call. For example, `#/traces/<id>/calls/<action_id>` opens a trace with that call expanded.
 - **Named instances** - `agenticledger start --name demo --port 8003` runs a second ledger beside your everyday one: own state, own database, its dashboard wears an amber name chip so it can never pass for the real thing. `stop`, `status`, `logs`, `share`, and `run` all take `--name`.
 - **The spend meter** - a run's detail reads its money live: spent so far, burning $/h, "at this pace $Y by 8:00 AM". Give any run a **cost ceiling** and the proxy refuses further calls the moment spend reaches it (amber, costing nothing) until you raise or clear it; the ceiling survives restarts and guards auto-detected loops too. A webhook alert fires at 80%.
 - **Names, pins, projects, icons** - call it "the overnight auth fix" instead of `cc-73a26366`, ★ pin what matters to the top, file work under a project and the Sessions view reads as sections: a heading per project, its sessions beneath, the unfiled pile last. A run filed under a project files its sessions with it. Give a loop or a session an icon and a color from the ✎ editor's picker and it stands out at a glance.
 - **Settings** - the ⚙ shows what the proxy is actually running with: config file in effect, upstream, budgets, replay targets, each row labeled file / env / default, secrets hidden. Every row the config file can set has a **Change** link: pick or type the new value and it is written to the config file, then one **Restart now** applies all of them from the dashboard (the ledger re-executes itself in place). A row set by the environment says so, since the environment always wins.
-- **Replay & what-if** - open any call and **↻ Replay** it: pick a destination (the panel lists what your local server actually has loaded), and the exact captured prompt re-executes there - same provider, the other one, or **a free local model via LM Studio**; tool calls, schemas, and system prompts are translated between the Anthropic and OpenAI wire formats automatically. Works even on calls your own budget blocked - the wall can say no and you can still see what would have happened, for $0. Replays tie back to their original with **↩ Open original**. The **what-if** box answers the cheaper question first: reprice any run or session on another model with pure math, no API calls. (Configure `AGENTICLEDGER_REPLAY_API_KEY` and/or the per-provider `AGENTICLEDGER_REPLAY_*_KEY` targets.)
+- **Replay & what-if** — Replaying a supported call sends a new request and can incur charges. Configure `AGENTICLEDGER_REPLAY_API_KEY` or a provider-specific replay target. For an estimate without new requests, use **what-if** to reprice recorded token counts for another model.
 - **Reports** - where the money goes: spend per day, model mix with **latency p50/p95/p99**, per-agent totals, a **by-team table** with each team's spend against its card's daily allowance ("who ran dry?" in one glance), and **cache savings** - what your prompt-cache traffic would have cost at full input rates versus what it actually cost. Errors and blocks are counted apart everywhere: **red = something broke, amber = the ledger refused on purpose** - a healthy wall never makes a healthy agent look sick
 - **Search** - full-text search across all sessions by prompt, output, agent name, or user ID
 
@@ -205,42 +158,31 @@ The web app updates live via WebSocket as calls come in. No refresh needed.
 
 ## Configuration
 
-`agenticledger init` writes `agenticledger.toml` with every option
-commented. Uncomment what you need - a working setup looks like this:
+Run `agenticledger init` to write a commented `agenticledger.toml` template.
+This example keeps automatic routing and the default database location.
 
 ```toml
 [proxy]
+host = "127.0.0.1"
 port = 8000
-upstream_url = "https://api.anthropic.com"
-db = "sqlite:///agenticledger.db"
+# upstream_url = "http://127.0.0.1:4000"  # optional gateway
 
 [keys]
-# Prefer *_file: the file's contents are the key, so no secret lives in
-# this file or your shell history (chmod 600 the key file).
-api_key_file = "~/.agenticledger/api.key"       # dashboard/admin access
-ingest_key_file = "~/.agenticledger/ingest.key" # closes the open relay
+# Uncomment after creating private key files (chmod 600).
+# api_key_file = "~/.agenticledger/api.key"
+# ingest_key_file = "~/.agenticledger/ingest.key"
 
 [budgets]
-daily = 25.0          # whole-ledger daily ceiling, USD
-session = 5.0         # per-session ceiling
-
-[replay]
-# Free local replay via LM Studio (any key works there):
-openai_url = "http://localhost:1234"
-openai_key = "lm-studio"
+daily = 25.0    # daily ceiling in USD
+session = 5.0  # per-session ceiling in USD
 ```
 
-Three rules:
-
-1. **The file is found in this order:** `AGENTICLEDGER_CONFIG`, then
-   `./agenticledger.toml` (the folder you start from), then
-   `~/.agenticledger/config.toml`. First match wins; the startup banner
-   names the file in effect.
-2. **Anything typed in the command beats the file.** Env vars override
-   per-setting (`AGENTICLEDGER_PORT=9000 agenticledger start` uses 9000
-   for that run without touching the file) - which is also why Docker and
-   CI setups configured by env vars are unaffected.
-3. **Changes apply on restart** (`agenticledger stop` then `start`).
+1. The first file found wins. The ledger checks `AGENTICLEDGER_CONFIG`,
+   `./agenticledger.toml` and `~/.agenticledger/config.toml` in that order.
+2. Environment variables override individual settings. For example,
+   `AGENTICLEDGER_PORT=9000 agenticledger start` uses port 9000 for that run.
+3. Restart after changes. Use `agenticledger stop` followed by
+   `agenticledger start` from the same directory with any required environment variables.
 
 Every setting in the [environment-variable reference](#configuration-reference)
 below has a config-file home; an `[env]` section passes any other
@@ -250,30 +192,19 @@ below has a config-file home; an `[env]` section passes any other
 
 ## Providers, step by step
 
-Every provider below rides the same proxy; the only thing that changes is
-which base URL you point at it. Each recipe assumes the proxy is up
-(`agenticledger start`) and ends with the same check: run one call, open
-http://localhost:8000, and see it in Traces.
+Start with the [quick start](#quick-start). For clients that read their base URL
+from the environment, set the matching variable in your agent's shell and
+keep your usual provider API key.
 
-**OpenAI (and any OpenAI-compatible API)**
+```bash
+export OPENAI_BASE_URL=http://127.0.0.1:8000/v1
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8000
+```
 
-1. Point the client at the proxy:
-   ```bash
-   export OPENAI_BASE_URL=http://localhost:8000/v1
-   ```
-2. Keep your `OPENAI_API_KEY` exactly as it was - the proxy passes your
-   auth header through untouched.
-3. Make a call; it appears in Traces with an O mark.
-
-**Anthropic**
-
-1. Point the client at the proxy:
-   ```bash
-   export ANTHROPIC_BASE_URL=http://localhost:8000
-   ```
-2. Keep your `ANTHROPIC_API_KEY` as it was.
-3. Make a call; it appears with an A mark. No upstream config needed - 
-   the proxy routes Anthropic-shaped calls to Anthropic by wire format.
+With automatic routing, calls go to OpenAI and Anthropic respectively.
+For a compatible third-party service, set the proxy's upstream to that
+service before sending its credentials. Make one call and check
+[Traces](http://127.0.0.1:8000/app#/traces).
 
 **AWS Bedrock (direct capture)**
 
@@ -283,7 +214,7 @@ http://localhost:8000, and see it in Traces.
    then install the extra and restart:
    ```bash
    pip install "agentic-ledger[bedrock]"
-   agenticledger stop && agenticledger start
+   agenticledger stop && AGENTICLEDGER_HOST=127.0.0.1 agenticledger start
    ```
 2. Check the ⚙ Settings panel: the Bedrock row should read "signing as
    the ledger in <your region>".
@@ -304,17 +235,17 @@ Many companies front Bedrock with a gateway that does the authentication itself;
 1. Tell the ledger where the gateway is (the host `ANTHROPIC_BEDROCK_BASE_URL` pointed at before):
    ```bash
    agenticledger config set proxy.bedrock_gateway_url https://bedrock-gateway.company.example
-   agenticledger stop && agenticledger start
+   agenticledger stop && AGENTICLEDGER_HOST=127.0.0.1 agenticledger start
    ```
 2. Point Claude Code at the ledger instead: `ANTHROPIC_BEDROCK_BASE_URL=http://localhost:8000`. If that value lives in the IT-managed settings file (`/Library/Application Support/ClaudeCode/managed-settings.json`), it overrides everything else and IT has to change it; if it is in `~/.claude/settings.json`, edit it there.
 3. `/health` and the ⚙ Settings panel read "forwarding as sent to the gateway at ...". Calls appear with the Bedrock mark and the region-prefixed model id.
 
 **Azure OpenAI**
 
-1. Set the upstream to your resource:
+1. Set `AZURE_OPENAI_ENDPOINT` to your resource URL and configure the upstream.
    ```bash
-   agenticledger config set proxy.upstream_url https://<resource>.openai.azure.com
-   agenticledger stop && agenticledger start
+   agenticledger config set proxy.upstream_url "${AZURE_OPENAI_ENDPOINT:?Set AZURE_OPENAI_ENDPOINT first}"
+   agenticledger stop && AGENTICLEDGER_HOST=127.0.0.1 agenticledger start
    ```
 2. Point the client's Azure endpoint at `http://localhost:8000`; keep
    your `api-key` header as it was.
@@ -327,10 +258,10 @@ Many companies front Bedrock with a gateway that does the authentication itself;
 1. Set the upstream to the local server:
    ```bash
    agenticledger config set proxy.upstream_url http://localhost:1234
-   agenticledger stop && agenticledger start
+   agenticledger stop && AGENTICLEDGER_HOST=127.0.0.1 agenticledger start
    ```
 2. `export OPENAI_BASE_URL=http://localhost:8000/v1` in the agent.
-3. Calls appear with a purple mark and $0 cost. Full guide:
+3. Models without configured prices show usage with unknown cost. See
    [docs/integrations/lm-studio.md](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/integrations/lm-studio.md).
 
 **Gateways (OpenRouter, LiteLLM)**
@@ -338,12 +269,11 @@ Many companies front Bedrock with a gateway that does the authentication itself;
 1. Set the upstream to the gateway:
    ```bash
    agenticledger config set proxy.upstream_url https://openrouter.ai/api
-   agenticledger stop && agenticledger start
+   agenticledger stop && AGENTICLEDGER_HOST=127.0.0.1 agenticledger start
    ```
 2. `export OPENAI_BASE_URL=http://localhost:8000/v1`; keep the gateway
    key as it was.
-3. Gateway-prefixed model ids ("anthropic/claude-...") price correctly
-   via substring matching. Guides: [openrouter.md](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/integrations/openrouter.md),
+3. Check pricing for gateway-prefixed model IDs and configure any missing rates. See [openrouter.md](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/integrations/openrouter.md),
    [litellm.md](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/integrations/litellm.md).
 
 Framework-specific recipes (CrewAI, LangGraph, AutoGen, Vercel AI SDK,
@@ -656,10 +586,10 @@ env-always-wins rule.
 |---|---|---|---|
 | `AGENTICLEDGER_TELEMETRY_CALLS` | No | _(off)_ | Record Claude Code's own `api_request` telemetry (sent to `/v1/logs`) as calls: model, tokens, cache, cost, latency, no prompt. For machines where a managed setting keeps the proxy out of the request path; see the [Claude Code guide](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/integrations/claude-code.md). Leave off when the proxy is in the path. |
 | `AGENTICLEDGER_BEDROCK_GATEWAY_URL` | No | _(none)_ | Your company's Bedrock gateway. Bedrock-shaped calls are forwarded there exactly as the agent sent them, headers included; the ledger signs nothing and needs no AWS credentials. |
-| `AGENTICLEDGER_UPSTREAM_URL` | No | _(unset: route by call format)_ | LLM endpoint to forward requests to. Accepts OpenAI, Anthropic, LiteLLM, OpenRouter, or any OpenAI-compatible URL. Omit it and the proxy routes each call by its wire format: Anthropic-shaped calls to Anthropic, Bedrock paths to Bedrock, everything else to OpenAI. |
+| `AGENTICLEDGER_UPSTREAM_URL` | No | Automatic | Omit for direct OpenAI and Anthropic routing. Set an explicit provider or gateway root to pin requests to that server. Azure OpenAI requires a resource URL. Bedrock uses separate settings. |
 | `AGENTICLEDGER_TLS` | No | _(off)_ | `1` adds a dashboard-only https listener with a self-generated certificate (the phone warns once). The agent port stays plain http. |
 | `AGENTICLEDGER_TLS_PORT` | No | `8443` | Port for the https dashboard listener. |
-| `AGENTICLEDGER_DSN` | No | `sqlite:///agenticledger.db` (Docker: `sqlite:////data/agenticledger.db`) | Database. SQLite for local dev, Postgres URL for production. |
+| `AGENTICLEDGER_DSN` | No | SQLite | Defaults to `~/.agenticledger/agenticledger.db` with `start`, `./agenticledger.db` in the foreground or `/data/agenticledger.db` in Docker. Accepts a SQLite DSN or Postgres URI. |
 | `AGENTICLEDGER_HOST` | No | `0.0.0.0` | Host to bind to. Use `127.0.0.1` to restrict to localhost only. |
 | `AGENTICLEDGER_PORT` | No | `8000` | Port to run on. |
 | `AGENTICLEDGER_API_KEY` | No | _(none)_ | Master admin key. When set, the dashboard, read, and management endpoints require authentication; the key grants the `admin` role and bootstraps API tokens (below). Skip for local dev; set when the proxy is on a server - you choose the value. |
@@ -760,33 +690,31 @@ Budgets and run ceilings hold under concurrency. Each admitted call reserves an 
 
 ### Common startup examples
 
+Run one of these foreground commands. For the Postgres example, install
+the `[postgres]` extra and set the database URL and keys first.
+
 ```bash
-# Local dev - OpenAI (default)
-AGENTICLEDGER_UPSTREAM_URL=https://api.openai.com uv run python -m agenticledger.proxy
+# Local development with automatic OpenAI and Anthropic routing
+AGENTICLEDGER_HOST=127.0.0.1 agenticledger serve
 
-# Local dev - Anthropic
-AGENTICLEDGER_UPSTREAM_URL=https://api.anthropic.com uv run python -m agenticledger.proxy
+# LiteLLM gateway
+AGENTICLEDGER_HOST=127.0.0.1 AGENTICLEDGER_UPSTREAM_URL=http://127.0.0.1:4000 agenticledger serve
 
-# Local dev - LiteLLM gateway (any model)
-AGENTICLEDGER_UPSTREAM_URL=http://localhost:4000 uv run python -m agenticledger.proxy
-
-# Production - Postgres + auth + budgets + rate limits + alerts
-AGENTICLEDGER_UPSTREAM_URL=https://api.openai.com \
-AGENTICLEDGER_DSN=postgresql://user:password@localhost/agenticledger \
-AGENTICLEDGER_API_KEY=my-secret \
+# Postgres with dashboard and ingest keys, budgets and rate limits
+AGENTICLEDGER_HOST=127.0.0.1 \
+AGENTICLEDGER_DSN="${DATABASE_URL:?Set DATABASE_URL first}" \
+AGENTICLEDGER_API_KEY="${AGENTICLEDGER_API_KEY:?Set the dashboard key first}" \
+AGENTICLEDGER_INGEST_KEY="${AGENTICLEDGER_INGEST_KEY:?Set the ingest key first}" \
 AGENTICLEDGER_BUDGET_DAILY=20.00 \
 AGENTICLEDGER_BUDGET_SESSION=2.00 \
 AGENTICLEDGER_RATE_LIMIT_SESSION_RPM=20 \
 AGENTICLEDGER_RATE_LIMIT_USER_RPM=60 \
-AGENTICLEDGER_ALERT_WEBHOOK_URL=https://hooks.slack.com/services/xxx/yyy/zzz \
-AGENTICLEDGER_ALERT_COST_PER_CALL=0.50 \
-AGENTICLEDGER_ALERT_DAILY_SPEND=15.00 \
-uv run python -m agenticledger.proxy
+agenticledger serve
 ```
 
-When `AGENTICLEDGER_API_KEY` is set, pass it in a header to access protected endpoints:
+For a protected endpoint, include the dashboard key header in the request.
 ```bash
-curl -H "x-agenticledger-api-key: my-secret" http://localhost:8000/session/run-1
+curl -H "x-agenticledger-api-key: $AGENTICLEDGER_API_KEY" http://127.0.0.1:8000/session/hello-openai
 ```
 
 Keys travel in headers only. A key in a query string (`?api_key=`, `?token=`) is refused with a 401 that says why: URLs end up in access logs, proxy logs, browser history and Referer headers. In a browser, paste the key into the dashboard's ⚿ panel, or open the pairing link from `agenticledger share`, which carries the key after the `#` (the URL fragment, which a browser never sends to any server).
@@ -1119,17 +1047,23 @@ The JSON export carries an integrity tag over the calls array. By default this i
 
 ## Releasing
 
-Tagging a version triggers the full release pipeline automatically:
+The [release workflow](.github/workflows/release.yml) runs when you push a
+version tag. Use `vX.Y.Z` for a stable release or `vX.Y.Z-rc.N` for a release
+candidate. The workflow also accepts `-alpha.N` and `-beta.N`.
 
-```bash
-git tag v0.2.0
-git push origin v0.2.0
-```
-
-This runs three jobs:
-1. **Docker** - builds `ghcr.io/shekharbhardwaj/agentic-ledger:{version}` and `:latest` for linux/amd64 + linux/arm64, pushes with SBOM + provenance attestations, signs the digest with Sigstore cosign (keyless), and mirrors to Docker Hub when the `DOCKERHUB_USERNAME`/`DOCKERHUB_TOKEN` secrets are configured
-2. **PyPI** - builds and publishes `agentic-ledger=={version}` to PyPI using trusted publishing (no API token needed), with PEP 740 attestations
-3. **GitHub Release** - creates a release with auto-generated changelog and attaches the image SBOM (SPDX)
+1. CI builds the dashboard, source distribution and wheel once from the
+   tagged commit. It checks the package versions and compares the dashboard
+   files in both distributions with the original build.
+2. The installed wheel runs the Python suite, upgrade checks and browser
+   tests. Both Linux image architectures run capture and restart checks
+   on SQLite and PostgreSQL.
+3. After all checks pass, PyPI receives the tested distributions via
+   trusted publishing. GHCR receives the tested multi-platform image with
+   its provenance and software bill of materials. The workflow signs the
+   digest with Sigstore and optionally mirrors it to Docker Hub.
+4. The GitHub release includes both distributions, SHA-256 checksums and
+   the image SBOM. Prereleases receive their own image version tag. Only
+   stable releases update `latest` and the major.minor image tag.
 
 **First-time PyPI setup** (one time only):
 1. Go to [pypi.org/manage/account/publishing](https://pypi.org/manage/account/publishing/)

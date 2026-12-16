@@ -1,0 +1,30 @@
+name: Install candidate
+description: Verify the exact artifact from this workflow before installing it
+inputs:
+  extras:
+    description: Wheel extras to install
+    default: ""
+  pre:
+    description: Also consider prerelease dependencies in the fresh-install check
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@v8
+      with:
+        name: python-dist
+        path: dist
+    - shell: bash
+      env:
+        EXTRAS: ${{ inputs.extras }}
+        PRE: ${{ inputs.pre }}
+      run: |
+        set -euo pipefail
+        (cd dist && sha256sum --check SHA256SUMS)
+        wheels=(dist/*.whl)
+        test "${#wheels[@]}" -eq 1
+        opts=()
+        if [[ "$PRE" == true ]]; then opts+=(--pre); fi
+        python -m pip install "${opts[@]}" "${wheels[0]}${EXTRAS:+[$EXTRAS]}"
+        python -m pip check
+        python -I -c 'import agenticledger; print(agenticledger.__file__)'

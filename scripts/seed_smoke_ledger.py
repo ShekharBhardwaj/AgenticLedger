@@ -12,7 +12,8 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+if not sys.flags.isolated:  # -I verifies the installed wheel outside the source tree
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from agenticledger.proxy.hooks_ingest import event_from_hook  # noqa: E402
 from agenticledger.proxy.normalize import CanonicalRequest, CanonicalResponse  # noqa: E402

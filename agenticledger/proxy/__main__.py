@@ -197,8 +197,8 @@ if _otel_endpoint:
 
 # No configured upstream: route each call by its wire format instead of
 # defaulting everyone to OpenAI (an Anthropic agent would just bounce).
-_upstream_env = os.environ.get("AGENTICLEDGER_UPSTREAM_URL")
-upstream_auto = _upstream_env is None
+_upstream_env = os.environ.get("AGENTICLEDGER_UPSTREAM_URL", "").strip()
+upstream_auto = not _upstream_env
 upstream_url  = _upstream_env or "https://api.openai.com"
 dsn          = os.environ.get("AGENTICLEDGER_DSN", "sqlite:///agenticledger.db")
 host         = os.environ.get("AGENTICLEDGER_HOST", "0.0.0.0")

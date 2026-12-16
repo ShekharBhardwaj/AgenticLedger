@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Installation and releases
+- The quickstart records a local trace without sending a paid request. It
+  includes working OpenAI and Anthropic examples, Docker access instructions
+  and upgrade guidance for both storage backends.
+- Docker and Compose now route by request format when no upstream is set.
+  Explicit gateway settings still take precedence. Compose keeps existing
+  SQLite bind mounts and supports an opt-in named volume.
+- The dashboard remembers verified pairing keys from Docker bridge clients.
+- CI checks the installed wheel, dashboard and both architectures of the
+  candidate image. Releases publish those tested artifacts. Only stable
+  versions update the Docker `latest` and major.minor tags.
+
 ### Added
 - Search the dashboard with **⌘K** or **Ctrl+K**. The palette follows
   history pages for runs and traces. Call searches support combined agent,

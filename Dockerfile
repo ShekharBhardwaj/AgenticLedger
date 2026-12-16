@@ -4,19 +4,27 @@ FROM python:3.12-slim
 WORKDIR /app
 
 # Install source resolution:
-#   - The release pipeline drops a freshly built wheel into dist/ before
-#     `docker build`; when present, it wins.
+#   - Candidate builds use --build-arg REQUIRE_WHEEL=1 to require exactly
+#     one freshly built agentic-ledger wheel in dist/.
 #   - A cold build from a plain checkout has only dist/.gitkeep, so the build
 #     falls back to the published release on PyPI. Pin a version with
 #     `--build-arg AGENTICLEDGER_VERSION=X.Y.Z`.
 ARG AGENTICLEDGER_VERSION=
+ARG REQUIRE_WHEEL=0
 COPY dist/ /tmp/dist/
 RUN set -eu; \
-    WHL=$(find /tmp/dist -name '*.whl' | head -n 1); \
-    if [ -n "$WHL" ]; then \
-        pip install --no-cache-dir "${WHL}[otel,postgres]"; \
-    else \
+    set -- /tmp/dist/*.whl; \
+    if [ "$#" -gt 1 ]; then \
+        echo "Multiple wheels in dist/. Leave only the candidate wheel." >&2; exit 1; \
+    elif [ -f "$1" ]; then \
+        case "$1" in \
+            /tmp/dist/agentic_ledger-*.whl) pip install --no-cache-dir "${1}[otel,postgres]" ;; \
+            *) echo "Expected an agentic-ledger wheel in dist/." >&2; exit 1 ;; \
+        esac; \
+    elif [ "$REQUIRE_WHEEL" = 0 ]; then \
         pip install --no-cache-dir "agentic-ledger[otel,postgres]${AGENTICLEDGER_VERSION:+==${AGENTICLEDGER_VERSION}}"; \
+    else \
+        echo "REQUIRE_WHEEL requires exactly one agentic-ledger wheel in dist/." >&2; exit 1; \
     fi; \
     rm -rf /tmp/dist
 
@@ -32,7 +40,6 @@ USER agenticledger
 ENV AGENTICLEDGER_HOST=0.0.0.0
 ENV AGENTICLEDGER_PORT=8000
 ENV AGENTICLEDGER_DSN=sqlite:////data/agenticledger.db
-ENV AGENTICLEDGER_UPSTREAM_URL=https://api.openai.com
 
 VOLUME ["/data"]
 EXPOSE 8000

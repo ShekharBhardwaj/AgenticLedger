@@ -10,6 +10,54 @@ test("the app boots with its three tabs", async ({ page }) => {
   await expect(page.getByRole("button", { name: "Reports" })).toBeVisible();
 });
 
+for (const method of ["fragment link", "manual entry"]) {
+  test(`dashboard pairing via ${method} survives reload`, async ({ page }) => {
+    const key = "fake-pairing-key-for-smoke";
+    const header = "x-agenticledger-api-key";
+    // A remote browser sees a pairing challenge even with no configured master key.
+    await page.route("**/api/whoami", (route) =>
+      route.request().headers()[header] === key
+        ? route.fulfill({ json: { auth: false, source: "pairing-key", dashboard: true,
+                                   role: "admin", name: null, team: null } })
+        : route.fulfill({ status: 401 }));
+    await page.route(/\/api\/runs(?:\?.*)?$/, (route) =>
+      route.request().headers()[header] === key
+        ? route.continue()
+        : route.fulfill({ status: 401 }));
+
+    if (method === "fragment link") {
+      await page.goto(`/#key=${key}`);
+    } else {
+      await page.goto("/app");
+      const input = page.getByPlaceholder("paste key…");
+      await expect(page.locator(".key-status")).toContainText("needs a key");
+      await input.fill("wrong-key");
+      await input.press("Enter");
+      await expect(page.locator(".key-status")).toContainText("not a valid key");
+      expect(await page.evaluate(() => localStorage.getItem("agenticledger.key"))).toBeNull();
+      await input.fill(key);
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+    }
+    const run = page.locator(".sidebar .card").filter({ hasText: "Smoke loop" });
+    await expect(run).toBeVisible();
+    expect(page.url()).not.toContain(key);
+    expect(await page.evaluate(() => localStorage.getItem("agenticledger.key"))).toBe(key);
+    await page.reload();
+    await expect(run).toBeVisible();
+    await expect(page.locator(".key-pop")).toHaveCount(0);
+  });
+}
+
+test("dashboard pairing ignores an unverified key on an open local dashboard", async ({ page }) => {
+  await page.goto("/app");
+  await page.getByRole("button", { name: "Dashboard access key" }).click();
+  await expect(page.locator(".key-status")).toContainText("no key is needed");
+  await page.getByPlaceholder("paste key…").fill("not-validated-on-loopback");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(page.locator(".key-status")).toContainText("no key is needed");
+  expect(await page.evaluate(() => localStorage.getItem("agenticledger.key"))).toBeNull();
+});
+
 test("Loop Lens lists runs and opens one with its iterations", async ({ page }) => {
   await page.goto("/app");
   const tiles = page.locator(".sidebar .card");

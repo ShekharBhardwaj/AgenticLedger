@@ -77,8 +77,11 @@ function KeyPanel() {
   }, []);
 
   useEffect(() => {
+    if (open) setValue(stored ?? "");
+  }, [open, stored]);
+
+  useEffect(() => {
     if (!open) return;
-    setValue(stored ?? "");
     setStatus(null);
     if (staleLinkKey) {
       // The old link format is not honored; say so instead of silently
@@ -110,12 +113,12 @@ function KeyPanel() {
     }
     whoami(key)
       .then((w) => {
-        // Open server: it ignores keys entirely, so there's nothing to save.
-        if (!w.auth) { setStatus(describeKey(w)); return; }
         const d = describeKey(w);
-        if (d.tone === "warn") { setStatus(d); return; } // e.g. a team card — don't save it
+        setStatus(d);
+        // auth describes server configuration. A remote browser (including
+        // a Docker bridge) still needs its validated pairing key on every request.
+        if (!w.dashboard || d.tone === "warn" || (!w.auth && w.source !== "pairing-key")) return;
         localStorage.setItem("agenticledger.key", key);
-        setStatus(d); // let the identity be seen ("Master key · …") before the app unlocks
         setTimeout(() => location.reload(), 900);
       })
       .catch((e) => setStatus({ text: e.message, tone: "warn" }));

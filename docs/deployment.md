@@ -1,10 +1,106 @@
-# Deploying Agentic Ledger in production
+# Deploying Agentic Ledger
 
-Agentic Ledger runs fine on a laptop with zero configuration. This page is
-for the other case: running it as a shared service that an audit, security,
-or platform team will look at. It covers where to get the artifacts and how
-to verify them, how to harden the runtime, and what the honest scaling
-limits are today.
+For a first local trace, follow the [quick start](../README.md#quick-start).
+Choose one installation and keep its database location and configuration
+consistent across restarts. Before sharing a proxy, review [runtime
+hardening](#runtime-hardening).
+
+## Installation and storage
+
+| Launch method | Default SQLite database |
+|---|---|
+| `agenticledger start` | `~/.agenticledger/agenticledger.db` |
+| `agenticledger serve` or `python -m agenticledger.proxy` | `agenticledger.db` in the working directory |
+| Docker | `/data/agenticledger.db` in the mounted directory or volume |
+| Compose | `./data/agenticledger.db` on the host |
+
+An explicit `AGENTICLEDGER_DSN` overrides `db` in the TOML `[proxy]` section.
+For an existing file, use an absolute DSN like `sqlite:////srv/ledger/agenticledger.db`.
+Changing a path, volume or DSN selects a different database. It does not
+copy the old history.
+
+### Python and Postgres
+
+With Python 3.10+ in an active virtual environment, install the driver
+alongside the ledger. Set `DATABASE_URL` to the connection URI of an
+existing database, such as `postgresql://user:password@db-host/agenticledger`.
+The database user needs permission to create and update the ledger schema.
+
+```bash
+python -m pip install -U 'agentic-ledger[postgres]'
+AGENTICLEDGER_DSN="${DATABASE_URL:?Set DATABASE_URL first}" AGENTICLEDGER_HOST=127.0.0.1 agenticledger start
+```
+
+For a fresh uv tool installation, replace the pip line with
+`uv tool install 'agentic-ledger[postgres]'`. Use `[otel]` for OTLP protobuf
+ingest or OpenTelemetry export, or `[postgres,otel]` for both extras.
+The Docker image includes both.
+
+### Docker Compose
+
+Run these commands from the repository root. Compose builds the image as
+[described below](#building-the-image-yourself) and publishes port 8000 on
+all host interfaces. For a local-only install, change the port mapping to
+`127.0.0.1:8000:8000` or use the [Docker run example](../README.md#other-install-options).
+
+Docker networking can make the host appear remote. Set a private
+`AGENTICLEDGER_API_KEY` before launching Compose and retain it when
+recreating the container. Use it in the dashboard's **Dashboard access**
+panel and the `x-agenticledger-api-key` header for protected API reads.
+For a shared service, set a separate `AGENTICLEDGER_INGEST_KEY` and add
+`x-agenticledger-ingest-key` to each client request and hook.
+
+For an existing local container without configured authentication, retrieve
+the generated dashboard pairing key privately with
+`docker compose exec agenticledger cat /home/agenticledger/.agenticledger/pairing.key`.
+It can change when you recreate the container.
+
+For SQLite, use `docker compose up -d --build`. On Linux, prepare a new bind
+mount first with `mkdir -p data && sudo chown 10001 data`. For a fresh
+Docker-managed volume, use the following command and keep the same setting
+in the Compose `.env` file for later runs.
+
+```bash
+AGENTICLEDGER_DATA_DIR=agenticledger-data docker compose up -d --build
+```
+
+For Postgres, the override adds a database, stores its data in `pgdata`
+and sets the ledger DSN. Set a stable, URL-safe `POSTGRES_PASSWORD` before
+the first launch and retain it for upgrades. The default is for local testing.
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d --build
+```
+
+The proxy routes OpenAI and Anthropic calls automatically. For a gateway,
+set `AGENTICLEDGER_UPSTREAM_URL` in the Compose environment or pass
+`-e AGENTICLEDGER_UPSTREAM_URL=https://openrouter.ai/api` to `docker run`.
+Use a URL reachable from the container. Its loopback address reaches the
+container itself.
+
+### Back up and upgrade
+
+1. Record the configuration and DSN. Check the current version at `/health`. Back up
+   Postgres with `pg_dump`. For SQLite, stop the writer and back up the
+   database directory, or run `sqlite3 "$HOME/.agenticledger/agenticledger.db" ".backup ledger-backup.db"`
+   on the host for the default background service.
+2. **Python** — Upgrade using the same installation method and database. For the
+   [quick start](../README.md#quick-start) service, run
+   `agenticledger stop` if still running, then `agenticledger upgrade` and
+   `AGENTICLEDGER_HOST=127.0.0.1 agenticledger start`. Reapply any environment
+   overrides, including the DSN, when you start it.
+3. **Containers** — Pull the desired image and recreate the container with the
+   same volume and environment. For Compose, rebuild with
+   `docker compose build --pull --no-cache agenticledger` and run
+   `docker compose up -d`, using the same `-f` files and volume settings
+   for both commands. Avoid `down -v`, which deletes named volumes.
+4. Check the running version and database connectivity, then open a known
+   trace to confirm you are reading the original history.
+
+```bash
+curl -fsS http://127.0.0.1:8000/health
+curl -fsS http://127.0.0.1:8000/readyz
+```
 
 ---
 
@@ -46,16 +142,17 @@ the verified GitHub repository and workflow on the file details page.
 
 ## Building the image yourself
 
-Cold builds work from a plain checkout - no wheel required:
+A plain checkout builds an image with the latest published package from PyPI.
 
 ```bash
 docker build -t agenticledger .
 ```
 
-With nothing in `dist/`, the build installs the latest published release
-from PyPI (pin one with `--build-arg AGENTICLEDGER_VERSION=X.Y.Z`). If you
-drop a locally built wheel into `dist/`, it takes precedence - that is the
-path the release pipeline uses.
+To pin the PyPI package, add `--build-arg AGENTICLEDGER_VERSION=X.Y.Z`.
+An `agentic_ledger-*.whl` in `dist/` takes precedence. To test a candidate,
+place exactly one freshly built ledger wheel there and run
+`docker build --build-arg REQUIRE_WHEEL=1 -t agenticledger:candidate .`.
+This prevents a missing wheel from silently selecting a published package.
 
 ---
 
@@ -75,13 +172,14 @@ The proxy runs as user `agenticledger` (uid 10001). Two consequences:
 
   (Docker Desktop on macOS/Windows maps ownership automatically.)
 
-You can tighten further; the image needs nothing beyond `/data`:
+For a read-only root filesystem, export your dashboard and ingest keys
+before launching the container.
 
 ```bash
 docker run --read-only --tmpfs /tmp \
   --cap-drop ALL --security-opt no-new-privileges \
-  -v agenticledger-data:/data -p 8000:8000 \
-  -e AGENTICLEDGER_UPSTREAM_URL=https://api.openai.com \
+  -v agenticledger-data:/data -p 127.0.0.1:8000:8000 \
+  -e AGENTICLEDGER_API_KEY -e AGENTICLEDGER_INGEST_KEY \
   ghcr.io/shekharbhardwaj/agentic-ledger:latest
 ```
 
@@ -138,7 +236,7 @@ Every deployment that leaves localhost should set:
 |---|---|
 | `AGENTICLEDGER_API_KEY` | Dashboard, read, and management endpoints require the admin key; scoped tokens can then be minted for narrower roles. |
 | `AGENTICLEDGER_INGEST_KEY` | The proxy forwards traffic only when the caller presents the matching `x-agenticledger-ingest-key` header - closes the open-relay hole where anyone who can reach the proxy can spend your LLM credits. |
-| `AGENTICLEDGER_HOST=127.0.0.1` | When the proxy and its TLS terminator share a host, don't listen on all interfaces. |
+| `AGENTICLEDGER_HOST=127.0.0.1` | Bind a native process to loopback. In Docker, keep the container's default listener and publish with `-p 127.0.0.1:8000:8000`. |
 | `AGENTICLEDGER_EXPORT_HMAC_KEY` | Compliance exports get a keyed tamper-evident integrity tag instead of a plain hash. |
 | `AGENTICLEDGER_REPLAY_API_KEY` | Off by default. When set, `POST /api/replay` (editor role and above) can re-execute captured calls, spending real tokens on this key. Use a dedicated key with its own spend limit on your provider console, not your production agent key - replay spend then stays separately visible and separately capped. Agents' own keys are never stored, with or without this. |
 | `AGENTICLEDGER_ALLOW_MODELS` / `AGENTICLEDGER_DENY_MODELS` / `AGENTICLEDGER_ALLOW_PROVIDERS` / `AGENTICLEDGER_DENY_PROVIDERS` | Which models and providers the fleet may call at all (globs, deny wins). A call outside the lists is refused with the rule named before any quota is spent; team cards can narrow the lists per team. |
@@ -166,20 +264,6 @@ in escalating order:
 - `AGENTICLEDGER_RETENTION_DAYS=30` - a background worker purges older calls.
 - `AGENTICLEDGER_AUDIT_LOG` is on by default - who viewed, exported, or
   deleted what.
-
-### Database
-
-SQLite is the default and is genuinely fine for a single busy host. For a
-shared service, use Postgres:
-
-```bash
-pip install "agentic-ledger[postgres]"
-AGENTICLEDGER_DSN=postgresql://user:password@db-host/agenticledger
-```
-
-For SQLite backups, snapshot the file with the proxy stopped, or use
-`sqlite3 /data/agenticledger.db ".backup /backup/agenticledger.db"` while
-running. Postgres backups are your standard `pg_dump`.
 
 ---
 

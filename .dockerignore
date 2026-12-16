@@ -1,20 +1,6 @@
-.git
-.gitignore
-.claude
-.github
-CLAUDE.md
-__pycache__
-*.pyc
-*.pyo
-*.db
-data/
-venv/
-.venv/
-*.egg-info
-build/
-.pytest_cache
-.DS_Store
-*.jpeg
-*.jpg
-tests/
-docker-compose.yml
+# The Dockerfile only needs dist/. Keep the directory even on a cold build.
+**
+!dist/
+dist/**
+!dist/.gitkeep
+!dist/*.whl

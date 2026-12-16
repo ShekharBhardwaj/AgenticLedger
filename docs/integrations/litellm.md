@@ -5,12 +5,13 @@ LiteLLM plays either role:
 ## LiteLLM as your gateway (ledger in front)
 
 ```bash
-AGENTICLEDGER_UPSTREAM_URL=http://localhost:4000 python -m agenticledger.proxy
+AGENTICLEDGER_HOST=127.0.0.1 AGENTICLEDGER_UPSTREAM_URL=http://127.0.0.1:4000 agenticledger start
 ```
 
-Point clients at `http://localhost:8000/v1`. Every call through the gateway
-is captured; LiteLLM client traffic is auto-tagged `framework=litellm`, and
-cache tokens forwarded by LiteLLM are priced correctly.
+Point OpenAI clients at `http://127.0.0.1:8000/v1` using your gateway key
+and model name. The ledger records [supported requests](../../README.md#how-it-works)
+sent through this proxy. Cost estimates depend on the usage data LiteLLM
+forwards and the configured model prices.
 
 ## LiteLLM as a library
 

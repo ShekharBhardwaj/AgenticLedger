@@ -1,19 +1,15 @@
 # Integrations
 
-> **Starting the proxy.** Every guide below shows an inline
-> `AGENTICLEDGER_UPSTREAM_URL=... python -m agenticledger.proxy` command,
-> which still works exactly as written. The comfortable equivalent is
-> `agenticledger init` (writes a config file) then `agenticledger start`
-> (background - the terminal stays yours and closing it doesn't stop the
-> proxy). Environment variables always override the config file, so mix
-> freely. See the [Configuration section](../../README.md#configuration).
+Start with the [quick start](../../README.md#quick-start). The default proxy
+routes OpenAI and Anthropic requests side by side. For another provider or a
+gateway, set `AGENTICLEDGER_UPSTREAM_URL` on the proxy process and restart it.
+The value overrides `upstream_url` under `[proxy]` in the
+[configuration file](../../README.md#configuration).
 
-One guide per framework. Two integration styles:
-
-- **Base URL (full capture):** the agent's traffic flows through the proxy - 
-  full prompts, tool calls, cache-aware cost, budgets, and loop guards.
-- **OTLP (metadata):** OTel-native tools export spans to the ledger - model,
-  tokens, cost, latency, session grouping. No message bodies.
+- **Base URL** — Route supported model requests through the ledger for
+  prompt and tool capture, usage estimates, budgets and loop guards.
+- **OTLP** — Export trace metadata such as model, token counts and latency.
+  The ledger can record these spans without seeing the request bodies.
 
 | Framework | Style | Guide |
 |---|---|---|

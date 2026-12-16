@@ -5,7 +5,7 @@ One argument on your model client routes every call through the ledger.
 ## Setup
 
 ```bash
-AGENTICLEDGER_UPSTREAM_URL=https://api.openai.com python -m agenticledger.proxy
+AGENTICLEDGER_HOST=127.0.0.1 agenticledger start
 ```
 
 ```python

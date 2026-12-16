@@ -5,9 +5,11 @@
 name: MCP Registry
 
 on:
-  push:
-    tags:
-      - "v*"
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
   workflow_dispatch:
     inputs:
       version:
@@ -27,8 +29,9 @@ jobs:
           fetch-depth: 0
 
       - name: Resolve version
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
-          VERSION="${{ github.event.inputs.version }}"
           if [ -z "$VERSION" ]; then
             if [[ "$GITHUB_REF" == refs/tags/* ]]; then
               VERSION="${GITHUB_REF_NAME#v}"
@@ -38,6 +41,7 @@ jobs:
           fi
           # v0.3.0-beta.1 -> 0.3.0b1 (PEP 440, matching the published wheel)
           VERSION=$(echo "$VERSION" | sed -E 's/-alpha\./a/; s/-beta\./b/; s/-rc\./rc/')
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[0-9]+)?$ ]] || exit 1
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           echo "publishing version $VERSION"
 
@@ -58,12 +62,10 @@ jobs:
 
       - name: Wait for the version to appear on PyPI
         run: |
-          # On tag pushes this workflow races the Release workflow's PyPI
-          # publish; the registry validates the exact package version, so
-          # wait (up to ~10 minutes) until PyPI serves it.
+          # Publication has finished, but PyPI metadata can still lag the upload.
           for i in $(seq 1 40); do
             if curl -sf "https://pypi.org/pypi/agentic-ledger/json" \
-              | python3 -c "import json,sys; d=json.load(sys.stdin); raise SystemExit(0 if '$VERSION' in d['releases'] else 1)"; then
+              | python3 -c 'import json,os,sys; d=json.load(sys.stdin); raise SystemExit(0 if os.environ["VERSION"] in d["releases"] else 1)'; then
               echo "PyPI has $VERSION"
               exit 0
             fi

@@ -5,10 +5,21 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_call:
+    outputs:
+      stable:
+        value: ${{ jobs.package.outputs.stable }}
+      version:
+        value: ${{ jobs.package.outputs.version }}
+      digest:
+        value: ${{ jobs.candidate-image.outputs.digest }}
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
   lint:
@@ -16,178 +27,69 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+      - run: pip install ruff
+      - run: ruff check --output-format=github .
 
-      - name: Install ruff
-        run: pip install ruff
-
-      - name: Ruff (lint)
-        run: ruff check --output-format=github .
-
-  test:
-    name: Test (Python ${{ matrix.python-version }})
+  package:
+    name: Build and verify distributions
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.10", "3.11", "3.12"]
-
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: agenticledger_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-python@v7
-        with:
-          python-version: ${{ matrix.python-version }}
-          cache: pip
-
-      - name: Install dependencies
-        run: pip install -e ".[dev]"
-
-      - name: Check syntax (all modules)
-        run: python -m compileall agenticledger/
-
-      - name: Run tests with coverage
-        env:
-          AGENTICLEDGER_TEST_PG_DSN: postgresql://postgres:postgres@localhost:5432/agenticledger_test
-        run: pytest --cov=agenticledger --cov-report=term-missing --cov-report=xml --cov-fail-under=70
-
-      - name: Upload coverage artifact
-        if: matrix.python-version == '3.12'
-        uses: actions/upload-artifact@v7
-        with:
-          name: coverage
-          path: coverage.xml
-          if-no-files-found: ignore
-
-  # The ENTIRE suite against real Postgres, not just the store-layer tests.
-  # This is what caught float4 cost precision, UUID-typed ids silently
-  # dropping saves, and Decimal/JSONB shape drift at the API surface.
-  test-postgres-full:
-    name: Test (full suite on Postgres)
-    runs-on: ubuntu-latest
-
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: agenticledger_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-          cache: pip
-
-      - name: Install dependencies
-        run: pip install -e ".[dev]"
-
-      - name: Run the full suite on Postgres
-        env:
-          AGENTICLEDGER_TEST_FULL_PG_DSN: postgresql://postgres:postgres@localhost:5432/agenticledger_test
-        run: pytest -q
-
-  # A tester's first contact, exercised on every push: build the wheel the way
-  # the release does, install it with --pre into a clean venv (which loosens
-  # dependency resolution — this is what let httpx 1.0.dev3 in before
-  # v0.3.0-alpha.2), boot the proxy, and check /health and the web app.
-  fresh-install:
-    runs-on: ubuntu-latest
+    outputs:
+      stable: ${{ steps.verify.outputs.stable }}
+      version: ${{ steps.verify.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
-
-      - name: Build web app
+      - name: Build dashboard once
+        working-directory: dashboard-app
         run: |
-          cd dashboard-app
           npm ci
           npm run build
-
-      - name: Build wheel
+      - name: Build the sdist and its wheel
         run: |
-          pip install hatchling hatch-vcs build
-          python -m build --wheel
-
-      - name: Install with --pre into a clean venv and smoke test
-        run: |
-          python -m venv /tmp/fresh
-          /tmp/fresh/bin/pip install --pre dist/*.whl
-          cd /tmp
-          AGENTICLEDGER_UPSTREAM_URL=https://api.anthropic.com /tmp/fresh/bin/python -m agenticledger.proxy &
-          # Cold runners can take >4s to boot — poll instead of praying.
-          for i in $(seq 1 30); do
-            curl -sf http://localhost:8000/health && break
-            [ "$i" = 30 ] && { echo "proxy never became healthy"; exit 1; }
-            sleep 1
-          done
-          curl -sf -o /dev/null http://localhost:8000/app
-          echo "fresh install boots, /health and /app respond"
-
-  # The Dockerfile must build from a plain checkout with nothing in dist/ —
-  # the PyPI-fallback path that Glama and anyone running a cold `docker build`
-  # exercises. The release pipeline covers the wheel-in-dist/ path.
-  docker-cold-build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: docker/setup-buildx-action@v4
-
-      - name: Build image (PyPI fallback, no push)
-        uses: docker/build-push-action@v7
+          python -m pip install build packaging
+          python -m build
+      - name: Verify package versions and dashboard bytes
+        id: verify
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: python scripts/verify_release.py --tag "$RELEASE_TAG"
+      - uses: actions/upload-artifact@v7
         with:
-          context: .
-          push: false
+          name: python-dist
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
 
-  # The published image must open Postgres, the documented production path.
-  # The [postgres] extra was missing from the image and nothing noticed,
-  # because every Postgres test ran from a pip install of the source. This
-  # boots the image itself against a real database; /readyz proves the store
-  # connected. Cold (PyPI fallback) build on purpose: it is the image the
-  # public pulls, with this checkout's Dockerfile.
-  docker-postgres-smoke:
+  test:
+    name: Test (${{ matrix.backend }}, Python ${{ matrix.python-version }})
+    needs: package
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [SQLite]
+        python-version: ["3.10", "3.11", "3.12"]
+        include:
+          - backend: PostgreSQL
+            python-version: "3.12"
     services:
       postgres:
         image: postgres:16-alpine
         env:
           POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: agenticledger
+          POSTGRES_DB: agenticledger_test
         ports:
           - 5432:5432
         options: >-
@@ -197,59 +99,138 @@ jobs:
           --health-retries 5
     steps:
       - uses: actions/checkout@v7
-
-      - uses: docker/setup-buildx-action@v4
-
-      - name: Build image (PyPI fallback, loaded locally)
-        uses: docker/build-push-action@v7
+      - uses: actions/setup-python@v7
         with:
-          context: .
-          push: false
-          load: true
-          tags: agenticledger:pg-smoke
-
-      - name: Boot the image against Postgres and check readiness
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - uses: ./.github/actions/install-candidate
+        with:
+          extras: dev,otel,postgres
+      - name: Check Python syntax
+        run: python -m compileall -q agenticledger/
+      - name: Run the complete suite against the installed candidate
+        env:
+          AGENTICLEDGER_TEST_PG_DSN: postgresql://postgres:postgres@localhost:5432/agenticledger_test
+          BACKEND: ${{ matrix.backend }}
         run: |
-          docker run -d --name ledger --network host \
-            -e AGENTICLEDGER_DSN=postgresql://postgres:postgres@localhost:5432/agenticledger \
-            -e AGENTICLEDGER_UPSTREAM_URL=https://api.anthropic.com \
-            agenticledger:pg-smoke
-          for i in $(seq 1 30); do
-            curl -sf http://localhost:8000/readyz && break
-            [ "$i" = 30 ] && { echo "image never became ready on Postgres"; docker logs ledger; exit 1; }
-            sleep 1
-          done
-          if docker logs ledger 2>&1 | grep -qi "ImportError"; then
-            echo "the image failed to import a dependency"; docker logs ledger; exit 1
+          # Appending test paths keeps the installed package ahead of the checkout.
+          cd "$RUNNER_TEMP"
+          if [[ "$BACKEND" == PostgreSQL ]]; then
+            export AGENTICLEDGER_TEST_FULL_PG_DSN="$AGENTICLEDGER_TEST_PG_DSN"
+            python -m pytest --import-mode=append "$GITHUB_WORKSPACE/tests" -ra
+          else
+            python -m pytest --import-mode=append "$GITHUB_WORKSPACE/tests" -ra \
+              --cov=agenticledger --cov-report=term-missing --cov-fail-under=70 \
+              --cov-report="xml:$GITHUB_WORKSPACE/coverage.xml"
           fi
-          echo "published image opens Postgres and reports ready"
+      - uses: actions/upload-artifact@v7
+        if: matrix.python-version == '3.12' && matrix.backend == 'SQLite'
+        with:
+          name: coverage
+          path: coverage.xml
+          if-no-files-found: error
 
-  dashboard-smoke:
-    # #98 — the frontend's floor: the real proxy on a seeded ledger, the
-    # built SPA driven headlessly. Minimal by design.
+  fresh-install:
+    needs: package
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+      - name: Make a clean environment
+        run: |
+          python -m venv "$RUNNER_TEMP/fresh"
+          echo "$RUNNER_TEMP/fresh/bin" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/install-candidate
+        with:
+          pre: "true"
+      - name: Follow the quickstart, restart, and read the original trace
+        run: |
+          export HOME="$(mktemp -d)" AGENTICLEDGER_HOST=127.0.0.1
+          cd "$HOME"
+          trap 'agenticledger stop' EXIT
+          agenticledger start
+          python "$GITHUB_WORKSPACE/scripts/verify_release.py" --dist "$GITHUB_WORKSPACE/dist" --port 8000
+          agenticledger stop
+          agenticledger start
+          python "$GITHUB_WORKSPACE/scripts/verify_release.py" --dist "$GITHUB_WORKSPACE/dist" --port 8000 --after-restart
 
+  # A plain checkout still supports a cold build from PyPI.
+  docker-cold-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: false
+
+  candidate-image:
+    name: Verify both image architectures on SQLite and Postgres
+    needs: package
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: python-dist
+          path: dist
+      - run: |
+          (cd dist && sha256sum --check SHA256SUMS)
+          mkdir -p "$RUNNER_TEMP/oci"
+      - uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v4
+      - name: Build a local OCI archive from the verified wheel
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          build-args: REQUIRE_WHEEL=1
+          outputs: type=oci,dest=${{ runner.temp }}/oci/candidate.tar
+          tags: ledger:verify
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.package.outputs.version }}
+          provenance: mode=max
+          sbom: true
+      - name: Verify archive digest, dashboard and persistence on both stores
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: bash scripts/candidate_image.sh test "$RUNNER_TEMP/oci" "$DIGEST"
+      - uses: actions/upload-artifact@v7
+        if: github.ref_type == 'tag'
+        with:
+          name: tested-image
+          path: ${{ runner.temp }}/oci/candidate.tar
+          compression-level: 0
+          if-no-files-found: error
+
+  dashboard-smoke:
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
-
-      - name: Install the ledger
-        run: pip install -e .
-
-      - name: Build web app and install the browser
+      - uses: ./.github/actions/install-candidate
+      - name: Smoke the dashboard shipped in the wheel
+        working-directory: dashboard-app
+        env:
+          SMOKE_PYTHON: python
+          SMOKE_INSTALLED: "1"
         run: |
-          cd dashboard-app
           npm ci
-          npm run build
           npx playwright install --with-deps chromium
-
-      - name: Smoke the dashboard
-        run: |
-          cd dashboard-app
-          SMOKE_PYTHON=python npx playwright test --reporter=line
+          npm run smoke -- --reporter=line

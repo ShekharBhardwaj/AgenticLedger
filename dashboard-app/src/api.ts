@@ -48,9 +48,9 @@ export function plural(n: number | null | undefined, word: string): string {
 
 export interface WhoAmI {
   projects?: string[] | null;
-  auth: boolean;          // false = server has no key configured, all open
+  auth: boolean;          // false = no configured key, remote clients still need pairing
   role: string;
-  source: string;         // "open" | "master" | "token"
+  source: string;         // "open" | "pairing-key" | "master" | "token" | "sso"
   name: string | null;
   team: string | null;    // set when the key is a team card (agents only)
   dashboard: boolean;     // can this key open the dashboard?

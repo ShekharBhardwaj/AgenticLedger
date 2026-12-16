@@ -14,27 +14,34 @@ from plain OpenAI, and the ledger handles all three:
 
 ## Setup
 
-Azure has no default host: the upstream is your own resource. Set it and
-restart:
+Set `AZURE_OPENAI_ENDPOINT` to your resource URL, then configure and
+restart the proxy.
 
 ```bash
-agenticledger config set proxy.upstream_url https://<your-resource>.openai.azure.com
-agenticledger stop && agenticledger start
+agenticledger config set proxy.upstream_url "${AZURE_OPENAI_ENDPOINT:?Set AZURE_OPENAI_ENDPOINT first}"
+agenticledger stop && AGENTICLEDGER_HOST=127.0.0.1 agenticledger start
 ```
 
-Then point the Azure SDK at the ledger instead of the resource, keeping
-everything else (deployment, API version, key) exactly as it was:
+Set `AZURE_OPENAI_API_KEY`, `OPENAI_API_VERSION` and `AZURE_OPENAI_DEPLOYMENT`
+in the client environment. Use a deployment that supports Chat Completions.
+The following request uses your Azure account and may incur charges.
 
 ```python
+import os
+
 from openai import AzureOpenAI
 
 client = AzureOpenAI(
     azure_endpoint="http://localhost:8000",   # the ledger
-    api_key="<your-azure-key>",               # forwarded, never stored
-    api_version="2024-10-21",
+    api_key=os.environ["AZURE_OPENAI_API_KEY"],
+    api_version=os.environ["OPENAI_API_VERSION"],
     default_headers={"x-agenticledger-session-id": "nightly-1"},
 )
-client.chat.completions.create(model="prod-chat", messages=[...])
+response = client.chat.completions.create(
+    model=os.environ["AZURE_OPENAI_DEPLOYMENT"],
+    messages=[{"role": "user", "content": "Reply with the word ready."}],
+)
+print(response.choices[0].message.content)
 ```
 
 `agenticledger run` works unchanged: the runner's `/r/<run>/<iter>` tag
@@ -52,8 +59,6 @@ upstream_not_configured: Azure OpenAI calls need an explicit upstream ...
 
 ## Pricing
 
-Azure's list prices match OpenAI's for the same model ids, so the
-built-in OpenAI price pack applies. If your region or contract differs,
-override per model with `AGENTICLEDGER_PRICING` (inline JSON) or
-`AGENTICLEDGER_PRICING_FILE`, exactly as for any other provider; see
-docs/pricing.md.
+The ledger estimates charges using the OpenAI price pack. If your region
+or contract differs, override rates with `AGENTICLEDGER_PRICING` (inline
+JSON) or `AGENTICLEDGER_PRICING_FILE`. See [pricing](../pricing.md).

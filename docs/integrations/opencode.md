@@ -1,15 +1,14 @@
 # Agentic Ledger + opencode
 
 opencode supports a per-provider `baseURL` override, which is all the ledger
-needs. Start the proxy, add the override, and every call is captured with
-full prompts, tool calls, and cache-aware cost.
+needs to record supported calls.
 
 ## Setup
 
-Start the proxy in front of your provider:
+Start the proxy with automatic routing for OpenAI and Anthropic.
 
 ```bash
-AGENTICLEDGER_UPSTREAM_URL=https://api.anthropic.com python -m agenticledger.proxy
+AGENTICLEDGER_HOST=127.0.0.1 agenticledger start
 ```
 
 In `opencode.json`, point the provider at the proxy:
@@ -24,11 +23,12 @@ In `opencode.json`, point the provider at the proxy:
 }
 ```
 
-For OpenAI-compatible providers use `http://localhost:8000/v1`.
+For OpenAI, use `http://localhost:8000/v1`. For other compatible providers,
+also [set the proxy upstream](../../README.md#how-it-works) before sending requests.
 
 ## What you get
 
-- Every call in the dashboard at `http://localhost:8000` with tokens, cost,
+- Captured calls in the dashboard at `http://localhost:8000` with tokens, estimated cost,
   latency, tool calls, and thread stitching (step numbers, parent links).
 - Budgets: `AGENTICLEDGER_BUDGET_DAILY=10.00` hard-stops spend at the proxy.
 - Loop runs: wrap repeated opencode invocations with
