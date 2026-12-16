@@ -113,3 +113,13 @@
 .compare-query small { color: var(--accent); }
 .result-source { display: block; margin-top: 14px; color: var(--accent); }
 .compare-answer mark { background: color-mix(in srgb, var(--amber) 21%, transparent); color: var(--amber); border-radius: 3px; padding-inline: 2px; font-weight: 700; }
+.compare-body .comparison-scroll { max-width: 100%; overflow-x: auto; margin: 14px 0 6px; }
+.comparison-scroll table.grid { width: 100%; font-variant-numeric: tabular-nums; }
+.comparison-scroll table.grid :is(td, th) { padding: 9px 8px; white-space: nowrap; text-align: right; }
+.comparison-scroll table.grid th:first-child {
+  text-align: left; min-width: 100px; max-width: 180px; white-space: normal;
+  position: sticky; left: 0; background: var(--bg-card); overflow-wrap: anywhere;
+}
+.compare-body .compare-confirm { margin-top: 12px; }
+.datasets .compare-body label.saved-choice { display: flex; align-items: center; gap: 8px; }
+.compare-body [role=group] + [role=group] { border-top: 1px solid var(--border); margin-top: 12px; }

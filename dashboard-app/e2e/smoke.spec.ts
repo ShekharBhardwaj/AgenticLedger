@@ -1059,3 +1059,47 @@ test("bulk replay across support traces runs once and reopens with the pinned gr
   await expect(panel.getByText("Trial the replay model")).toBeVisible();
   expect(dispatches).toBe(2);
 });
+
+test("compare models on the same cases with one cost review and reopen saved results", async ({ page }) => {
+  let starts = 0;
+  page.on("request", request => {
+    if (/\/api\/replay\/(compare|batch)$/.test(request.url())) starts++;
+  });
+  await page.goto("http://127.0.0.1:8100/app#/evaluations");
+  await page.getByRole("link", { name: /Support desk/ }).click();
+  const panel = page.getByRole("region", { name: "Dataset replay" });
+  await panel.getByRole("button", { name: /Replay dataset/ }).click();
+  await panel.getByLabel("Saved replay").or(panel.getByLabel("Replay model")).waitFor();
+  if (await panel.getByLabel("Saved replay").count()) await panel.getByText("Compare another model").click();
+  await panel.getByRole("button", { name: /Add model/ }).click();
+  const fast = panel.getByRole("group", { name: "Candidate 1" });
+  const balanced = panel.getByRole("group", { name: "Candidate 2" });
+  await fast.getByRole("button", { name: "demo-fast", exact: true }).click();
+  await balanced.getByRole("button", { name: "demo-balanced", exact: true }).click();
+  await panel.getByText("Review cost").click();
+  await expect(panel.getByText("6 requests · 3 cases × 2 models")).toBeVisible();
+  await expect(panel.getByText(/Estimated total/)).toBeVisible();
+  await balanced.getByLabel("Replay model").fill("demo-fast");
+  await expect(panel.getByText("Run 2 models")).toHaveCount(0);
+  await panel.getByText("Review cost").click();
+  await expect(panel.getByText(/Choose distinct models/)).toBeVisible();
+  await balanced.getByRole("button", { name: "demo-balanced", exact: true }).click();
+  await panel.getByText("Review cost").click();
+  await expect(panel.getByText("Run 2 models")).toBeVisible();
+  expect(starts).toBe(0);
+  await panel.getByText("Run 2 models").click();
+  const winner = panel.getByText(/Best trial candidate · demo-balanced/);
+  await expect(winner).toBeVisible();
+  await expect(panel.getByRole("row", { name: /demo-fast/ })).toContainText("Missed");
+  await expect(panel.getByRole("row", { name: /demo-balanced/ })).toContainText("60%");
+  await page.reload();
+  await panel.getByRole("button", { name: /Replay dataset/ }).click();
+  await expect(winner).toBeVisible();
+  await page.setViewportSize({ width: 360, height: 800 });
+  expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  await panel.getByText("Open report").first().click();
+  await expect(panel.getByText("Thresholds missed")).toBeVisible();
+  await panel.getByText("Compare saved models").click();
+  await expect(winner).toBeVisible();
+  expect(starts).toBe(1);
+});

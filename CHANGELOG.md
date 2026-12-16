@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Replay evaluation
+- [Compare two to four models](docs/evaluation-datasets.md#compare-multiple-models)
+  on the same cases with one cost review. Cancel individual models, compare
+  saved reports offline and see the lowest cost per pass among eligible trials.
 - Replay verified cases across traces in one dataset version. Review cost,
   cancel pending calls and reopen reports scored against the pinned checks
   and thresholds. [Try the simulated support desk](docs/replay-evaluation.md#replay-three-support-cases).

@@ -55,6 +55,23 @@ the conversation.
    sending requests again. [Dataset replay details](evaluation-datasets.md#replay-a-dataset)
    cover eligibility, cancellation and API calls.
 
+## Compare two models together
+
+Open [Support desk](http://127.0.0.1:8097/app#/evaluations?id=6df36a38-f614-4738-a790-6fc7c891a9b9)
+in the local demo and expand **Replay dataset**. If a report is open,
+choose **Compare another model**.
+
+1. Select **demo-fast**, choose **+ Add model**, then select
+   **demo-balanced** in the second row.
+2. Choose **Review cost**. Three cases per model means six simulated
+   requests. Select **Run 2 models**.
+3. Compare the **Passed** and **Savings** columns. The cheaper model
+   misses two cases. **demo-balanced** answers all three correctly at
+   60% savings and qualifies for a trial.
+4. Open the **demo-fast** report to inspect the refund and return
+   errors. Choose **Compare saved models** to return to the table
+   without replaying the cases again.
+
 ## Start a comparison on your own data
 
 Choose **Compare another model** if a report is already open. Pick a

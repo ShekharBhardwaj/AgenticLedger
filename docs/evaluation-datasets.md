@@ -72,6 +72,35 @@ No replay changes traffic routing.
 
 [Try three support cases across separate traces](replay-evaluation.md#replay-three-support-cases).
 
+## Compare multiple models
+
+In **Replay dataset**, select a model, then **+ Add model**. Choose two
+to four distinct model and provider pairs. **Review cost** shows each
+destination, its estimate, the combined estimate and total requests.
+If a price is missing, the total is unknown. With real providers, each
+model receives the recorded conversations and can incur charges.
+
+**Run 2 models** starts two independent jobs. Each uses the same verified
+cases and version. Cancel one model to stop its pending calls while others
+continue. If a connection drops, check **Saved replay** before submitting
+again. The proxy runs up to four dataset calls concurrently per process.
+
+The comparison waits for all jobs to finish. It shows case success, check
+quality, tool accuracy, cost, cost per pass, P95 latency and savings against
+the original. Use **Open report** to see individual failures. A trial requires
+complete results, every required check, all configured thresholds and a
+lower recorded cost. Among eligible trials, the lowest cost per passed case
+wins. Exact ties are shown together. Incomplete candidates show coverage
+without projecting partial savings. Nothing changes model settings.
+
+Use **Saved replay** to reopen a group. **Compare saved models** selects
+the latest replay for each of up to four recent model and provider pairs.
+Expand **Choose saved replays** to select different attempts from that
+version. This also works with previously saved single-model jobs and
+requires no provider requests.
+
+[Try the two-model demo](replay-evaluation.md#compare-two-models-together).
+
 ## Decide when to trial a replay
 
 Use **Set replay thresholds** on a dataset to save limits for quality,
@@ -119,6 +148,9 @@ the current limits or send `{}` to clear them.
 | `POST /api/datasets/matches` | Find latest verified datasets for an `action_ids` array. |
 | `GET /api/replay/preview?dataset_id=ID&version=1&model=MODEL&provider=openai` | Review eligible cases, exclusions, destination and estimated cost. |
 | `POST /api/replay/batch` | Send the same `dataset_id`, integer `version`, `model`, `provider` and the preview's `selection` to start one job. |
+| `POST /api/replay/compare/preview` | Send `dataset_id`, integer `version` and `candidates`, an array of two to four objects with `model` and optional `provider`. |
+| `POST /api/replay/compare` | Submit the reviewed preview including its single-use `selection`. Returns `comparison_id` and `jobs` in candidate order. |
+| `POST /api/replay/compare/results` | Send `dataset_id`, integer `version` and two to four `job_ids`. Poll until `status` is `done`. The `best_job_ids` array is empty if no model qualifies. |
 | `GET /api/replay/jobs?scope=dataset&ref_id=ID&version=1` | List saved and running jobs for the selected version. |
 | `GET /api/replay/jobs/{job_id}` | Poll progress. Completed dataset reports include `evaluation` or an `evaluation_error` when grading is unavailable. |
 | `POST /api/replay/jobs/{job_id}/cancel` | Stop the remaining steps in an active dataset replay. |

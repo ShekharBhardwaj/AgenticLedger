@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeftRight, ChevronDown } from "lucide-react";
 import {
-  BatchJob, getReplayJob, JobSummary, listReplayJobs, post, startBatchReplay,
+  BatchJob, ComparisonPreview, getReplayJob, JobSummary, listReplayJobs, post, startBatchReplay,
 } from "../api";
+import ModelComparison from "./ModelComparison";
 import NewReplay from "./NewReplay";
 import ReplayReport from "./ReplayReport";
 import "./replay.css";
@@ -27,6 +28,11 @@ export default function BatchReplay(props: Props) {
     </button>
     {open && <Comparison {...props} />}
   </section>;
+}
+
+function groupFor(history: JobSummary[], job: JobSummary) {
+  const id = job.comparison_id;
+  return id && history.filter(j => j.comparison_id === id).length > 1 ? "group:" + id : job.job_id;
 }
 
 /** Mounted only for the open scope. Closing cancels reads and polling, never a running job. */
@@ -61,14 +67,15 @@ function Comparison({ scope, refId, onOpenSession, numberOf, version, canEdit }:
       }
       if (!active) return;
       setHistory(jobs);
-      setReportId(jobs[jobs.length - 1]?.job_id ?? "");
+      const last = jobs[jobs.length - 1];
+      setReportId(last && scope === "dataset" ? groupFor(jobs, last) : last?.job_id ?? "");
     }).catch((e) => { if (active) setError(e.message); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [scope, refId, version, reload]);
 
   useEffect(() => {
-    if (!reportId) return;
+    if (!reportId || reportId.startsWith("group:")) return;
     let active = true;
     let timer: number | undefined;
     const poll = async () => {
@@ -111,6 +118,41 @@ function Comparison({ scope, refId, onOpenSession, numberOf, version, canEdit }:
     }
   };
 
+  const compare = async (preview: ComparisonPreview) => {
+    if (pending.current) return;
+    pending.current = true;
+    setStarting(true);
+    setError("");
+    try {
+      const result = await post<{ comparison_id: string; jobs: JobSummary[] }>("/api/replay/compare", preview);
+      setHistory(items => [...items, ...result.jobs]);
+      select("group:" + result.comparison_id);
+    } catch (e) {
+      setError((e instanceof Error ? e.message : "Unable to start comparison.") +
+        " Check saved replays before submitting again.");
+    } finally {
+      pending.current = false;
+      setStarting(false);
+    }
+  };
+
+  const groups = new Map<string, JobSummary[]>();
+  const latest = new Map<string, JobSummary>();
+  if (scope === "dataset") {
+    for (const h of history) {
+      const key = JSON.stringify([h.provider, h.model]);
+      latest.delete(key);
+      latest.set(key, h);
+      if (h.comparison_id) {
+        const id = "group:" + h.comparison_id;
+        const entries = groups.get(id) ?? [];
+        entries.push(h);
+        groups.set(id, entries);
+      }
+    }
+  }
+  const multiple = reportId.startsWith("group:");
+  const selected = reportId === "group:latest" ? Array.from(latest.values()).slice(-4) : groups.get(reportId);
   const copy = history.some((item) => item.replay_session_id === refId) && scope === "session";
   if (loading) return <div role="status" className="compare-body">Looking for saved comparisons…</div>;
   return <div className="compare-body">
@@ -118,19 +160,26 @@ function Comparison({ scope, refId, onOpenSession, numberOf, version, canEdit }:
       <label>Saved replay
         <select value={reportId} disabled={starting} onChange={(e) => select(e.target.value)}>
           {!copy && <option value="">Choose a saved replay</option>}
+          {latest.size > 1 && <option value="group:latest">Latest per model (up to 4)</option>}
+          {Array.from(groups.entries()).map(([id, members], i) => members.length > 1 &&
+            <option key={id} value={id}>Comparison {i + 1} · {members.map(m => m.model).join(" / ")}</option>)}
           {history.map((h, i) => <option key={h.job_id} value={h.job_id}>
             {h.model} · Replay {i + 1}
           </option>)}
         </select>
       </label>
-      {!copy && reportId && <button className="link-btn" disabled={job?.status === "running" || !job}
+      {latest.size > 1 && reportId !== "group:latest" && <button className="link-btn" disabled={starting}
+        onClick={() => select("group:latest")}>Compare saved models</button>}
+      {!copy && reportId && <button className="link-btn" disabled={!multiple && (job?.status === "running" || !job)}
         onClick={() => select("")}>Compare another model</button>}
     </div>}
     {error && <div className="replay-error" role="alert">{error}{" "}
       <button className="link-btn" onClick={() => setReload((n) => n + 1)}>Reload comparisons</button>
     </div>}
-    {!reportId && !copy && <NewReplay scope={scope} refId={refId} version={version} starting={starting} run={run} />}
-    {reportId && !job && !error && <div role="status">Loading comparison…</div>}
+    {!reportId && !copy && <NewReplay scope={scope} refId={refId} version={version} starting={starting} run={run} compare={compare} />}
+    {multiple && selected && version && <ModelComparison key={reportId} datasetId={refId} version={version}
+      history={history} initial={selected} canEdit={canEdit} select={select} />}
+    {reportId && !multiple && !job && !error && <div role="status">Loading comparison…</div>}
     {job?.status === "running" && <div role="status" className="batch-progress">
       <progress value={job.done} max={Math.max(1, job.total)} /> Replaying {job.done} / {job.total} steps
       {job.scope === "dataset" && canEdit && (job.cancel_requested || cancelling === job.job_id

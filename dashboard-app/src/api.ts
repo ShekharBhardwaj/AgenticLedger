@@ -122,11 +122,26 @@ export interface BatchJob {
 /** Replay a whole run/session on another model — returns a job to poll. */
 export function startBatchReplay(body: {
   run_id?: string; session_id?: string; dataset_id?: string; version?: number; model: string; provider?: string; selection?: string;
-}): Promise<{ job_id: string; total: number; replay_session_id: string }> {
+}): Promise<{ job_id: string; total: number; provider: string; replay_session_id: string }> {
   return post("/api/replay/batch", body);
 }
 
+export interface Candidate {
+  model: string;
+  provider: string;
+}
+export interface ComparisonPreview {
+  dataset_id: string;
+  version: number;
+  eligible: number;
+  requests: number;
+  estimated_cost_usd: number | null;
+  candidates: (Candidate & { estimated_cost_usd: number | null })[];
+  selection: string;
+}
 export interface JobSummary {
+  comparison_id?: string | null;
+  provider: string;
   dataset_version?: number;
   job_id: string; status: string; scope: string; ref_id: string;
   model: string; replay_session_id: string;

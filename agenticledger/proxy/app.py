@@ -69,7 +69,7 @@ from fastapi.responses import (
     StreamingResponse,
 )
 
-from . import bulk_replay, providers
+from . import bulk_replay, comparisons, providers
 from .alerts import AlertConfig, check_and_fire
 from .attribution import AttributionResolver
 from .auth import (
@@ -2851,11 +2851,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
 
     @app.post("/api/replay/batch")
     async def api_replay_batch(request: Request) -> JSONResponse:
-        """Replay a WHOLE run or session on another model — the 0.8 flagship.
-        Starts a background job (a batch can take minutes against a local
-        model); poll GET /api/replay/jobs/{id} for progress and the report
-        card. Each step re-sends the ORIGINAL captured inputs — honest
-        moment-by-moment comparison, not a pretend re-run."""
+        """Replay a run, session or verified dataset version on a single model."""
         principal = await _require(request, ROLE_EDITOR)
         if not replay_api_key and not (replay_targets or {}):
             return JSONResponse({"error": _REPLAY_UNCONFIGURED}, status_code=409)
@@ -2882,7 +2878,6 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         model = str(payload.get("model") or "").strip()
         if not model:
             return JSONResponse({"error": "model is required"}, status_code=400)
-        store = request.app.state.store
         requested = str(payload.get("provider") or "")
         if dataset:
             steps, info = await _dataset_plan(request, principal, dataset_id, version, model, requested)
@@ -2903,26 +2898,74 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
 
         ref = dataset_id or run_id or session_id
         scope = "dataset" if dataset else "run" if run_id else "session"
+        job = _new_batch(scope, ref, version, model, provider, steps)
+        await _start_batches(request, principal, [job], steps, stop_generation)
+        return JSONResponse({k: job[k] for k in ("job_id", "total", "provider", "replay_session_id")},
+                            status_code=202)
+
+    @app.post("/api/replay/compare/preview")
+    async def api_compare_preview(request: Request) -> JSONResponse:
+        principal = await _require(request, ROLE_EDITOR)
+        state = request.app.state
+        data = await comparisons.payload(request, "candidates")
+        _, review, key = await comparisons.plan(
+            request, principal, data, state.stop_generation, _dataset_plan)
+        review["selection"] = state.dataset_reviews.issue(key)
+        return JSONResponse(review, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/replay/compare")
+    async def api_compare_models(request: Request) -> JSONResponse:
+        principal = await _require(request, ROLE_EDITOR)
+        state = request.app.state
+        generation = state.stop_generation
+        data = await comparisons.payload(request, "candidates")
+        steps, review, key = await comparisons.plan(request, principal, data, generation, _dataset_plan)
+        state.dataset_reviews.consume(data.get("selection"), key)
+        comparison_id = str(uuid.uuid4())
+        jobs = [_new_batch("dataset", review["dataset_id"], review["version"], c["model"], c["provider"],
+                           steps, comparison_id) for c in review["candidates"]]
+        await _start_batches(request, principal, jobs, steps, generation)
+        return JSONResponse({"comparison_id": comparison_id, "jobs": jobs}, status_code=202)
+
+    def _new_batch(scope, ref, version, model, provider, steps, comparison_id=None):
         job_id = str(uuid.uuid4())
         job = {
             "job_id": job_id, "scope": scope, "ref_id": ref, "dataset_version": version,
+            "comparison_id": comparison_id,
             "model": model, "provider": provider,
             "replay_session_id": f"replay-{scope if scope != 'session' else 'sess'}-{job_id}",
             "started_at": time.time(),
             "total": len(steps), "done": 0, "status": "running",
             "steps": [], "error": None,
         }
-        if dataset:
+        if scope == "dataset":
             job.update(cancel_requested=False, initial_total=len(steps))
-        await _audit(principal, request, "replay_batch", ref,
-                     f"model={model} steps={len(steps)} provider={provider} version={version}")
-        async with _erasure_lock:
-            if dataset and len(await store.dataset_inputs([s["action_id"] for s in steps])) != len(steps):
-                raise HTTPException(409, "The dataset changed. Review the updated cost.")
-            await store.start_replay(job, steps)
-        request.app.state.replay_jobs[job_id] = job
+        return job
 
+    async def _start_batches(request, principal, jobs, steps, generation):
+        state = request.app.state
+        for job in jobs:
+            await _audit(principal, request, "replay_batch", job["ref_id"],
+                         f"model={job['model']} steps={len(steps)} provider={job['provider']} "
+                         f"version={job['dataset_version']} comparison={job['comparison_id']}")
+        async with _erasure_lock:
+            if (jobs[0]["scope"] == "dataset"
+                    and len(await state.store.dataset_inputs([s["action_id"] for s in steps])) != len(steps)):
+                raise HTTPException(409, "The dataset changed. Review the updated cost.")
+            if state.calls_stopped or generation != state.stop_generation:
+                raise HTTPException(409, STOPPED_REPLAY)
+            # Persist the entire selection before any candidate can contact a provider.
+            await state.store.start_replays(jobs, steps)
+        for job in jobs:
+            _launch_batch(request, principal, job, steps, generation)
+
+    def _launch_batch(request, principal, job, steps, stop_generation):
         app_ref = request.app
+        store = app_ref.state.store
+        job_id, model, provider = job["job_id"], job["model"], job["provider"]
+        dataset = job["scope"] == "dataset"
+        dataset_id, version = job["ref_id"], job["dataset_version"]
+        app_ref.state.replay_jobs[job_id] = job
 
         async def _load_case(action_id):
             if not await store.dataset_replayable(dataset_id, version, action_id):
@@ -2978,10 +3021,6 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         task = asyncio.create_task(_run_job())
         app_ref.state.replay_tasks.add(task)
         task.add_done_callback(_finished)
-        return JSONResponse({"job_id": job_id, "total": job["total"],
-                             "provider": provider,
-                             "replay_session_id": job["replay_session_id"]},
-                            status_code=202)
 
     async def _visible_replay(store, visible, job, datasets=None):
         # Unfiled generated copies inherit access through their source.
@@ -3044,10 +3083,12 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         return JSONResponse({"jobs": [
             {**{k: j[k] for k in ("job_id", "scope", "ref_id", "model", "provider",
                                   "status", "done", "total", "replay_session_id")},
-             "dataset_version": j.get("dataset_version"), "rebuilt": bool(j.get("rebuilt"))}
+             "dataset_version": j.get("dataset_version"), "comparison_id": j.get("comparison_id"),
+             "rebuilt": bool(j.get("rebuilt"))}
             for j in jobs]})
 
-    async def _read_replay(job_id: str, request: Request, *, pairs=None, score_dataset=False):
+    async def _read_replay(job_id: str, request: Request, *, pairs=None, score_dataset=False,
+                           progress_only=False):
         principal = await _require(request, ROLE_VIEWER)
         visible = await _scope_for(request, principal)
         state = request.app.state
@@ -3059,6 +3100,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             rows = await state.store.list_replays(job_id=job_id)
             if rows and await _visible_replay(state.store, visible, rows[0]):
                 job = _cached_replay(state, rows[0])
+                if progress_only:
+                    return job or dict(rows[0], done=rows[0]["total"], status="waiting")
                 if job and pairs is not None and job["status"] == "running":
                     raise HTTPException(status_code=409, detail="Wait for this replay to finish.")
                 auto = score_dataset and rows[0]["scope"] == "dataset" and not job
@@ -3078,6 +3121,27 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                 if job:
                     return job
         raise HTTPException(status_code=404, detail="job not found")
+
+    @app.post("/api/replay/compare/results")
+    async def api_compare_results(request: Request) -> JSONResponse:
+        """Read selected jobs against their pinned checks without re-dispatching any calls."""
+        await _require(request, ROLE_VIEWER)
+        data = await comparisons.payload(request, "job_ids")
+        ids = data["job_ids"]
+        if (not all(comparisons.valid_text(i) and i and not i.startswith("db:") for i in ids)
+                or len(set(ids)) != len(ids)):
+            raise HTTPException(400, "Select distinct dataset replays.")
+        # Avoid rebuilding thousands of completed steps every poll while a slower
+        # candidate is still running. Score all candidates together on the final read.
+        progress = any(i in request.app.state.replay_jobs for i in ids)
+        rows = []
+        for job_id in ids:
+            job = await _read_replay(job_id, request, score_dataset=True, progress_only=progress)
+            if (job["scope"] != "dataset" or job["ref_id"] != data.get("dataset_id")
+                    or type(data.get("version")) is not int or job["dataset_version"] != data["version"]):
+                raise HTTPException(400, "Select replays of the same dataset version.")
+            rows.append(comparisons.summarize(job))
+        return JSONResponse(comparisons.results(rows), headers={"Cache-Control": "no-store"})
 
     @app.get("/api/replay/jobs/{job_id}")
     async def api_replay_job(job_id: str, request: Request) -> JSONResponse:
