@@ -190,7 +190,7 @@ function Review({ data, index, editable, refresh }: {
         catch { throw new Error("Structured fields need a valid JSON object."); }
       }
       const cases = data.cases.slice();
-      cases[index] = { ...item, source, checks: rules, note: String(values.get("note")), verify };
+      cases[index] = { ...item, source, checks: rules, note: String(values.get("note")), verify, critical: values.has("critical") };
       await put(path(data), snapshot(data, cases));
       refresh(index);
     });
@@ -238,6 +238,10 @@ function Review({ data, index, editable, refresh }: {
               defaultValue={checks.expected_json ? JSON.stringify(checks.expected_json) : ""} /></label>
             <small>Extra fields are allowed. Leave this empty for plain text.</small>
           </details>
+          {item.action_id && <label className="critical-choice">
+            <input type="checkbox" name="critical" defaultChecked={item.critical} />
+            Critical case · Always block release if this case fails
+          </label>}
           <label>How do you know?
             <select value={source} onChange={e => setSource(e.target.value)}>
               <option value="human">Human review</option><option value="business_rule">Business rule</option>

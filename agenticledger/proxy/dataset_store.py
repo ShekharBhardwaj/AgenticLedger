@@ -50,6 +50,11 @@ def _rows(data):
                      json.dumps(case, allow_nan=False)) for i, case in enumerate(cases)]
 
 
+_REPORT_FIELDS = """SELECT c.action_id, c.session_id, c.parent_action_id, c.framework,
+                    c.model_id, c.provider, c.content, c.tool_calls, c.latency_ms,
+                    c.cost_usd, c.stop_reason, c.error_detail, c.status_code FROM llm_calls c """
+
+
 class DatasetReads:
     async def dataset_versions(self, dataset_id=None):
         where = ("v.dataset_id=?" if dataset_id else
@@ -88,21 +93,29 @@ class DatasetReads:
             matches.update((r["dataset_id"], r["version"]) for r in rows)
         return matches
 
+    async def regression_originals(self, dataset_id, version):
+        rows = await self._dataset_read(
+            _REPORT_FIELDS + """JOIN eval_cases e ON e.action_id=c.action_id
+            WHERE e.dataset_id=? AND e.version=? AND e.verified=1""", [dataset_id, version])
+        self._parse_tools(rows)
+        return {row["action_id"]: row for row in rows}
+
     async def dataset_report_calls(self, job_id, replay_session_id):
         # A thousand long prompt histories can dwarf the actual evaluation.
         # Fetch the answer and grading fields only, including any unattached
         # result saved immediately before an interruption.
-        fields = """SELECT c.action_id, c.session_id, c.parent_action_id, c.framework,
-                    c.model_id, c.provider, c.content, c.tool_calls, c.latency_ms,
-                    c.cost_usd, c.stop_reason, c.error_detail, c.status_code FROM llm_calls c """
         originals = await self._dataset_read(
-            fields + "JOIN replay_steps s ON s.original_action_id=c.action_id WHERE s.job_id=?", [job_id])
+            _REPORT_FIELDS + "JOIN replay_steps s ON s.original_action_id=c.action_id WHERE s.job_id=?", [job_id])
         copies = await self._dataset_read(
-            fields + "WHERE c.session_id=? AND c.framework='replay'", [replay_session_id])
-        for row in originals + copies:
+            _REPORT_FIELDS + "WHERE c.session_id=? AND c.framework='replay'", [replay_session_id])
+        self._parse_tools(originals + copies)
+        return originals, copies
+
+    @staticmethod
+    def _parse_tools(rows):
+        for row in rows:
             if isinstance(row["tool_calls"], str) and row["tool_calls"]:
                 row["tool_calls"] = json.loads(row["tool_calls"])
-        return originals, copies
 
     async def dataset_replayable(self, dataset_id, version, action_id):
         rows = await self._dataset_read(

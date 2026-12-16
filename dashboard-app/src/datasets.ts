@@ -42,6 +42,7 @@ export interface Example {
   verified_by?: string;
   verified_at?: number;
   verify?: boolean;
+  critical?: boolean;
 }
 
 export interface Dataset extends Revision {

@@ -399,6 +399,8 @@ def test_dataset_replay_reports_follow_scoped_source_and_copy(world):
         _erin(world)
         assert client.get("/api/replay/jobs", params=query).json()["jobs"] == []
         assert client.get("/api/replay/jobs/bulk").status_code == 404
+        assert client.post("/api/replay/regression", headers=same,
+                           json=dict(pin, candidate_job_id="bulk")).status_code == 404
         if session == "s-alpha":
             assert client.get("/api/replay/preview", params=pin).status_code == 404
         client.cookies.clear()

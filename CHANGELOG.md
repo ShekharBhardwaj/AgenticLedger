@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Replay evaluation
+- [Check releases in the dashboard and CI](docs/regression-testing.md).
+  Compare saved jobs or fresh outputs against reviewed cases, flag critical
+  failures and return a nonzero exit code for blocked or unavailable checks.
 - [Compare two to four models](docs/evaluation-datasets.md#compare-multiple-models)
   on the same cases with one cost review. Cancel individual models, compare
   saved reports offline and see the lowest cost per pass among eligible trials.

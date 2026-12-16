@@ -4,6 +4,7 @@ import {
   BatchJob, ComparisonPreview, getReplayJob, JobSummary, listReplayJobs, post, startBatchReplay,
 } from "../api";
 import ModelComparison from "./ModelComparison";
+import RegressionCheck from "./RegressionCheck";
 import NewReplay from "./NewReplay";
 import ReplayReport from "./ReplayReport";
 import "./replay.css";
@@ -173,6 +174,8 @@ function Comparison({ scope, refId, onOpenSession, numberOf, version, canEdit }:
       {!copy && reportId && <button className="link-btn" disabled={!multiple && (job?.status === "running" || !job)}
         onClick={() => select("")}>Compare another model</button>}
     </div>}
+    {scope === "dataset" && version && history.length > 0 &&
+      <RegressionCheck key={"regression:" + reportId} history={history} datasetId={refId} version={version} selected={reportId} />}
     {error && <div className="replay-error" role="alert">{error}{" "}
       <button className="link-btn" onClick={() => setReload((n) => n + 1)}>Reload comparisons</button>
     </div>}

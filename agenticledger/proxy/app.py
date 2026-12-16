@@ -69,7 +69,7 @@ from fastapi.responses import (
     StreamingResponse,
 )
 
-from . import bulk_replay, comparisons, providers
+from . import bulk_replay, comparisons, providers, regression
 from .alerts import AlertConfig, check_and_fire
 from .attribution import AttributionResolver
 from .auth import (
@@ -86,7 +86,7 @@ from .auth import (
     valid_role,
 )
 from .bedrock_auth import BedrockSigner
-from .datasets import install_datasets
+from .datasets import dataset_payload, install_datasets
 from .detect import detect_agent
 from .evaluation import evaluate_replay
 from .export import build_export, render_html_report
@@ -3121,6 +3121,14 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                 if job:
                     return job
         raise HTTPException(status_code=404, detail="job not found")
+
+    @app.post("/api/replay/regression")
+    async def api_regression(request: Request) -> JSONResponse:
+        principal = await _require(request, ROLE_VIEWER)
+        report = await regression.check(request, await dataset_payload(request), read_dataset, _read_replay)
+        await _audit(principal, request, "regression_check", report["dataset_id"],
+                     f"version={report['version']} status={report['status']} cases={report['evaluated']}")
+        return JSONResponse(report, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/replay/compare/results")
     async def api_compare_results(request: Request) -> JSONResponse:

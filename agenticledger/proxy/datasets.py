@@ -33,7 +33,7 @@ def _text(value, label, limit, *, optional=False):
     return value.strip()
 
 
-async def _payload(request):
+async def dataset_payload(request):
     body = bytearray()
     async for chunk in request.stream():
         if len(body) + len(chunk) > _LIMIT:
@@ -75,6 +75,13 @@ def _case(raw, previous, clean, actor, now, importing):
     note = clean(_text(raw.get("note", ""), "a note", 2000, optional=True))
     case.update(case_id=key, checks=safe, source=source, note=note)
     old = previous.get(key, {})
+    critical = raw.get("critical", old.get("critical", False))
+    if type(critical) is not bool:
+        raise ValueError("critical must be a boolean.")
+    if critical:
+        if "action_id" not in case:
+            raise ValueError("A critical release case needs a linked call.")
+        case["critical"] = True
     verify = False if importing else raw.get("verify")
     if verify is True:
         if not positive_expectation(safe):
@@ -84,7 +91,7 @@ def _case(raw, previous, clean, actor, now, importing):
         if source in ("business_rule", "outcome", "external") and not note:
             raise ValueError("Record the rule, outcome or validation evidence in the note.")
         case.update(verified_by=actor, verified_at=now)
-    elif verify is None and old.get("verified_by"):
+    elif verify is None and old.get("verified_by") and critical == old.get("critical", False):
         # JSON booleans and numbers compare equal in Python. A type change needs review.
         prior = {k: old.get(k) for k in case}
         if json.dumps(prior, sort_keys=True) == json.dumps(case, sort_keys=True):
@@ -131,7 +138,7 @@ def install_datasets(app, require, scope_for, audit, redactor, capture_level):
     @app.post("/api/datasets/matches")
     async def matches(request: Request):
         principal = await require(request, ROLE_VIEWER)
-        ids = (await _payload(request)).get("action_ids")
+        ids = (await dataset_payload(request)).get("action_ids")
         if not isinstance(ids, list) or len(ids) > 10000 or not all(isinstance(i, str) and "\x00" not in i for i in ids):
             raise HTTPException(400, "Supply original action IDs.")
         store = request.app.state.store
@@ -174,7 +181,7 @@ def install_datasets(app, require, scope_for, audit, redactor, capture_level):
             raise HTTPException(403, "Dataset writes require full capture.")
         store = request.app.state.store
         scope = await scope_for(request, principal, with_labels=True)
-        data = await _payload(request)
+        data = await dataset_payload(request)
         previous = {}
         version = 0
         if dataset_id:

@@ -101,6 +101,13 @@ requires no provider requests.
 
 [Try the two-model demo](replay-evaluation.md#compare-two-models-together).
 
+## Check a release
+
+Mark a linked case **Critical case** to block releases whenever it fails.
+The API accepts a boolean `critical` flag on linked cases. Save and verify
+the new version. Use **Replay dataset → Check for regressions** on saved
+jobs or [check fresh outputs in CI](regression-testing.md).
+
 ## Decide when to trial a replay
 
 Use **Set replay thresholds** on a dataset to save limits for quality,

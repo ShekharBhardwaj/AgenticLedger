@@ -509,7 +509,10 @@ def main(argv: Optional[list] = None) -> int:
         prog="agenticledger",
         description="Agentic Ledger CLI — observable, budgeted agent loops.",
     )
+    from . import regression_cli
+
     sub = parser.add_subparsers(dest="subcommand")
+    regression_cli.configure(sub)
 
     run_p = sub.add_parser(
         "run",
@@ -666,6 +669,8 @@ def main(argv: Optional[list] = None) -> int:
     argv = list(argv) if argv is not None else sys.argv[1:]
     run_name = _pop_run_name(argv)
     args = parser.parse_args(argv)
+    if args.subcommand == "regression":
+        return regression_cli.run(args)
     if args.subcommand == "mcp":
         from agenticledger.mcp_stdio import main as mcp_main
         return mcp_main()

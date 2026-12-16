@@ -1,0 +1,9 @@
+{
+  "dataset_id": "6df36a38-f614-4738-a790-6fc7c891a9b9",
+  "version": 1,
+  "outputs": [
+    {"action_id": "returns-4821-1", "complete": true, "content": "You have 18 days left.", "cost_usd": 0.0012, "latency_ms": 340},
+    {"action_id": "shipment-5183-1", "complete": true, "content": "Delivery is expected Friday.", "cost_usd": 0.0012, "latency_ms": 330},
+    {"action_id": "refund-7332-1", "complete": true, "content": "Your refund is $89.", "cost_usd": 0.0012, "latency_ms": 365}
+  ]
+}

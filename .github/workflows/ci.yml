@@ -235,6 +235,23 @@ jobs:
         with:
           node-version: "22"
       - uses: ./.github/actions/install-candidate
+      - name: Check release decisions with the installed CLI and simulated support desk
+        env:
+          AGENTICLEDGER_URL: http://127.0.0.1:8101
+        run: |
+          set -euo pipefail
+          python -I scripts/replay_demo.py --port 8101 &
+          demo=$!
+          trap 'kill "$demo" 2>/dev/null || true' EXIT
+          curl -fsS --retry 10 --retry-connrefused --retry-delay 1 "$AGENTICLEDGER_URL/health"
+          kill -0 "$demo"
+          check=(agenticledger regression --dataset 6df36a38-f614-4738-a790-6fc7c891a9b9 --version 1)
+          "${check[@]}" --outputs examples/support-outputs.json
+          sed 's/[$]89/$95/' examples/support-outputs.json > "$RUNNER_TEMP/incorrect.json"
+          result=0
+          "${check[@]}" --outputs "$RUNNER_TEMP/incorrect.json" --json > "$RUNNER_TEMP/blocked.json" || result=$?
+          test "$result" = 1
+          python -c 'import json,sys; assert json.load(open(sys.argv[1]))["critical_failures"] == 1' "$RUNNER_TEMP/blocked.json"
       - name: Smoke the dashboard shipped in the wheel
         working-directory: dashboard-app
         env:

@@ -148,6 +148,7 @@ async def seed(store):
     ]:
         action = trace + "-1"
         support.append(dict(case_id=action, action_id=action, checks={"contains": phrase},
+                            critical=trace == "refund-7332",
                             source="outcome", note=evidence, verified_at=reviewed,
                             verified_by="Simulated reviewer"))
     await store.save_dataset(dict(

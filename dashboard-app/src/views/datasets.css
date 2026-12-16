@@ -37,3 +37,9 @@
   .tabs .tab { padding: 6px 3px; }
   .dataset-card { padding: 12px; }
 }
+.datasets label.critical-choice { display: flex; align-items: center; gap: 8px; }
+.datasets .release-check { margin: 12px 0; border-block: 1px solid var(--border); }
+.release-check > summary { font-weight: 600; }
+.release-check .compare-row { align-items: center; }
+.release-check code { display: block; padding: 12px; border-radius: 6px; background: var(--bg-input); user-select: all; }
+.release-check ol { max-height: 240px; overflow-y: auto; padding-left: 24px; }
