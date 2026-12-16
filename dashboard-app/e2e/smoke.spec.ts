@@ -1025,3 +1025,37 @@ test("custom thresholds show missing metrics and never leave stale results on mo
   await expect(page.getByText("Trial the replay model")).toBeVisible();
   expect(await page.locator(".compare-box").evaluate(box => box.scrollWidth <= box.clientWidth + 1)).toBe(true);
 });
+
+test("bulk replay across support traces runs once and reopens with the pinned grades", async ({ page }) => {
+  let dispatches = 0;
+  page.on("request", request => {
+    if (request.url().endsWith("/api/replay/batch")) dispatches++;
+  });
+  await page.goto("http://127.0.0.1:8100/app#/evaluations");
+  await page.getByRole("link", { name: /Support desk/ }).click();
+  const panel = page.getByRole("region", { name: "Dataset replay" });
+  await panel.getByRole("button", { name: /Replay dataset/ }).click();
+  await panel.getByLabel("Saved replay").or(panel.getByLabel("Replay model")).waitFor();
+  if (await panel.getByLabel("Saved replay").count()) await panel.getByText("Compare another model").click();
+  await panel.getByRole("button", { name: "demo-fast", exact: true }).click();
+  await panel.getByRole("button", { name: "Review cost" }).click();
+  await expect(panel.getByText(/This sends 3 recorded inputs/)).toBeVisible();
+  expect(dispatches).toBe(0);
+  await panel.getByRole("button", { name: "Run dataset replay" }).click();
+  await expect(panel.getByText("Keep the original model")).toBeVisible();
+  await expect(panel.getByText("Thresholds missed")).toBeVisible();
+  await expect(panel.getByRole("row", { name: /Task success/ }).locator("td")).toHaveText(["3 / 3", "1 / 3"]);
+  await expect(panel.getByText(/Failed checks/)).toHaveCount(2);
+  await expect(panel.getByRole("link", { name: /Open original call/ })).toHaveCount(3);
+  await page.reload();
+  await page.getByRole("button", { name: /Replay dataset/ }).click();
+  await expect(panel.getByText("Thresholds missed")).toBeVisible();
+  expect(dispatches).toBe(1);
+  await panel.getByText("Compare another model").click();
+  await panel.getByRole("button", { name: "demo-balanced", exact: true }).click();
+  await panel.getByRole("button", { name: "Review cost" }).click();
+  await panel.getByRole("button", { name: "Run dataset replay" }).click();
+  await expect(panel.getByText("All thresholds met")).toBeVisible();
+  await expect(panel.getByText("Trial the replay model")).toBeVisible();
+  expect(dispatches).toBe(2);
+});

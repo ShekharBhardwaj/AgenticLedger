@@ -302,6 +302,7 @@ def score_replay(original: dict[str, Any], replay_content: Optional[str],
     }
 
 
+CANCELLED_BATCH = "Remaining cases were cancelled."
 STOPPED_REPLAY = "Cancelled because Stop all calls was engaged."
 INTERRUPTED_REPLAY = "Interrupted before the replay result was recorded."
 
@@ -361,11 +362,15 @@ def finish_replay(job):
 async def rebuild_replay(store, job, *, pairs=None):
     """Read only the source and replay calls that still exist. A pending
     step after a crash is never re-dispatched, even if the result is missing."""
-    calls = (await store.get_run_calls(job["ref_id"]) if job["scope"] == "run"
-             else await store.get_session(job["ref_id"]))
+    if job["scope"] == "dataset":
+        calls, copies = await store.dataset_report_calls(job["job_id"], job["replay_session_id"])
+    else:
+        calls = (await store.get_run_calls(job["ref_id"]) if job["scope"] == "run"
+                 else await store.get_session(job["ref_id"]))
+        copies = await store.get_session(job["replay_session_id"])
     originals = {c["action_id"]: c for c in calls}
     results, candidates = {}, {}
-    for result in await store.get_session(job["replay_session_id"]):
+    for result in copies:
         parent = result.get("parent_action_id")
         if result.get("framework") != "replay" or not parent:
             continue
@@ -388,14 +393,17 @@ async def rebuild_replay(store, job, *, pairs=None):
             if pairs is not None:
                 pairs[original["action_id"]] = (original, result)
             step = replay_step(original, result)
-        elif status == "cancelled":
-            step = replay_step(original, status=status, reason=STOPPED_REPLAY)
+        elif status in ("cancelled", "cancelled_batch"):
+            reason = STOPPED_REPLAY if status == "cancelled" else CANCELLED_BATCH
+            step = replay_step(original, status="cancelled", reason=reason)
         elif status == "skipped":
             step = replay_step(original, status=status, reason=replayable_reason(original))
         elif status == "failed":
             step = replay_step(original, status=status, reason="Replay failed.")
         else:
             step = replay_step(original, status="cancelled", reason=INTERRUPTED_REPLAY)
+        if job["scope"] == "dataset":
+            step["source_session_id"] = original.get("session_id")
         steps.append(step)
     if not steps:
         return None

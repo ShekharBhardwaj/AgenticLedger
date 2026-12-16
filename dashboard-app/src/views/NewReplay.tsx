@@ -12,11 +12,12 @@ interface Preview {
   selection?: string;
 }
 
-export default function NewReplay({ scope, refId, starting, run }: {
-  scope: "session" | "run"; refId: string; starting: boolean;
+export default function NewReplay({ scope, refId, version, starting, run }: {
+  scope: "session" | "run" | "dataset"; refId: string; version?: number; starting: boolean;
   run: (model: string, provider: string, selection?: string) => void;
 }) {
-  const params = scope + "_id=" + encodeURIComponent(refId);
+  const dataset = scope === "dataset";
+  const params = scope + "_id=" + encodeURIComponent(refId) + (dataset ? "&version=" + version : "");
   const [available, setAvailable] = useState<Preview>();
   const [targets, setTargets] = useState<ReplayTarget[]>([]);
   const [provider, setProvider] = useState("");
@@ -65,8 +66,9 @@ export default function NewReplay({ scope, refId, starting, run }: {
   const info = review ?? available;
   const destination = targets.find((t) => t.provider === review?.provider);
   return <>
-    <h3>Compare with another model</h3>
-    {info.total > 0 && <p>{info.eligible} of {plural(info.total, "call")} can be replayed.
+    <h3>{dataset ? "Replay verified cases · v" + version : "Compare with another model"}</h3>
+    {dataset && <p>Each eligible case uses its saved conversation. The report uses this version’s verified checks and thresholds.</p>}
+    {info.total > 0 && <p>{info.eligible} of {plural(info.total, dataset ? "case" : "call")} can be replayed.
       {Object.entries(info.skipped).map(([why, n]) => <span key={why}> Skipping {n} ({why}).</span>)}</p>}
     {available.blocked && <p>{available.blocked}</p>}
     {!available.blocked && <fieldset disabled={starting || busy}>
@@ -103,17 +105,17 @@ export default function NewReplay({ scope, refId, starting, run }: {
           <p>This sends {plural(review.eligible, "recorded input")} to <strong>{model.trim()}</strong> on{" "}
             <strong>{destination?.host ?? review.provider}</strong>. Each call uses its original context.
             Tools won’t run. {destination?.local ? "The destination is local." : "Provider charges may apply."}</p>
-          <button className="compare-primary" disabled={!review.provider} onClick={() => {
+          <button className="compare-primary" disabled={!review.provider || (dataset && !review.selection)} onClick={() => {
             if (review.provider) {
               run(model.trim(), review.provider, review.selection);
               setReview(undefined);
             }
-          }}>{starting ? "Starting…" : "Run comparison"}</button>
+          }}>{starting ? "Starting…" : dataset ? "Run dataset replay" : "Run comparison"}</button>
         </>}
       </div>}
       {error && <div className="replay-error" role="alert">{error}</div>}
     </fieldset>}
-    {available.total > 0 && (available.blocked
+    {!dataset && available.total > 0 && (available.blocked
       ? <WhatIf params={params} />
       : <details><summary>Estimate cost only</summary><WhatIf params={params} /></details>)}
   </>;

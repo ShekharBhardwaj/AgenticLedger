@@ -140,6 +140,23 @@ async def seed(store):
         created_at=reviewed, created_by="Simulated reviewer",
     ))
 
+    support = []
+    for trace, phrase, evidence in [
+        ("returns-4821", "18 days left", "30-day return window minus 12 days since delivery."),
+        ("shipment-5183", "Friday", "Carrier estimate for order 5183."),
+        ("refund-7332", "$89", "Refund excludes $6 shipping."),
+    ]:
+        action = trace + "-1"
+        support.append(dict(case_id=action, action_id=action, checks={"contains": phrase},
+                            source="outcome", note=evidence, verified_at=reviewed,
+                            verified_by="Simulated reviewer"))
+    await store.save_dataset(dict(
+        dataset_id="6df36a38-f614-4738-a790-6fc7c891a9b9", version=1, project=None,
+        name="Support desk", tags=["cross-trace", "simulated"], cases=support,
+        thresholds={"min_steps": 3, "min_success_pct": 100, "min_savings_pct": 50},
+        created_at=reviewed - 1, created_by="Simulated reviewer",
+    ))
+
 
 def demo_app(dsn, url):
     from agenticledger.proxy.app import create_app
@@ -163,7 +180,8 @@ def demo_app(dsn, url):
 
 
 if __name__ == "__main__":
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    if not sys.flags.isolated:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8097)
     args = parser.parse_args()

@@ -269,4 +269,4 @@ def install_datasets(app, require, scope_for, audit, redactor, capture_level):
         metadata = {k: data[k] for k in ("dataset_id", "name", "version", "case_count")}
         return {"checks": checks, "thresholds": data["thresholds"]}, metadata
 
-    return dataset_checks
+    return dataset_checks, read, visible_versions

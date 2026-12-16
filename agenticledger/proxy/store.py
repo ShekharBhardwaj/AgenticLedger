@@ -560,6 +560,7 @@ _REPLAY_SCHEMA = (
         started_at DOUBLE PRECISION NOT NULL,
         position_in_job INTEGER NOT NULL,
         initial_total INTEGER,
+        dataset_version INTEGER,
         original_action_id TEXT NOT NULL REFERENCES llm_calls(action_id) ON DELETE CASCADE,
         replay_action_id TEXT REFERENCES llm_calls(action_id) ON DELETE CASCADE,
         status TEXT NOT NULL DEFAULT 'pending',
@@ -570,7 +571,8 @@ _REPLAY_SCHEMA = (
     "CREATE INDEX IF NOT EXISTS replay_original_idx ON replay_steps (original_action_id)",
     "CREATE INDEX IF NOT EXISTS replay_result_idx ON replay_steps (replay_action_id)",
 )
-_REPLAY_FIELDS = ("job_id", "scope", "ref_id", "model", "provider", "replay_session_id", "started_at")
+_REPLAY_FIELDS = ("job_id", "scope", "ref_id", "model", "provider", "replay_session_id", "started_at",
+                  "dataset_version")
 _REPLAY_INSERT = ("INSERT INTO replay_steps (" + ", ".join(_REPLAY_FIELDS) +
                   ", position_in_job, original_action_id, initial_total) VALUES ")
 _REPLAY_DETAIL = ("SELECT original_action_id, replay_action_id, status FROM replay_steps "
@@ -578,7 +580,7 @@ _REPLAY_DETAIL = ("SELECT original_action_id, replay_action_id, status FROM repl
 
 
 def _replay_rows(job, calls):
-    header = tuple(job[k] for k in _REPLAY_FIELDS)
+    header = tuple(job.get(k) if k == "dataset_version" else job[k] for k in _REPLAY_FIELDS)
     return [(*header, i, call["action_id"], len(calls)) for i, call in enumerate(calls)]
 
 
@@ -586,7 +588,7 @@ def _replay_list(filters, *, pg):
     fields = ", ".join(_REPLAY_FIELDS)
     sql = f"SELECT {fields}, COUNT(*) AS total, MAX(initial_total) AS initial_total FROM replay_steps"
     params, clauses = [], []
-    for name in ("job_id", "scope", "ref_id", "replay_session_id"):
+    for name in ("job_id", "scope", "ref_id", "replay_session_id", "dataset_version"):
         if filters.get(name):
             params.append(filters[name])
             clauses.append(name + " = " + (f"${len(params)}" if pg else "?"))
@@ -1316,9 +1318,10 @@ class _SqliteStore(dataset_store.SQLiteDatasets, Store):
         if upgrade_thresholds:
             await db.execute("ALTER TABLE eval_versions ADD COLUMN thresholds TEXT NOT NULL DEFAULT '{}'")
         async with db.execute("PRAGMA table_info(replay_steps)") as cur:
-            upgrade_replay = "initial_total" not in {r[1] for r in await cur.fetchall()}
-        if upgrade_replay:
-            await db.execute("ALTER TABLE replay_steps ADD COLUMN initial_total INTEGER")
+            replay_columns = {r[1] for r in await cur.fetchall()}
+        for col in ("initial_total", "dataset_version"):
+            if col not in replay_columns:
+                await db.execute(f"ALTER TABLE replay_steps ADD COLUMN {col} INTEGER")
         await db.commit()
         return cls(db)
 
@@ -1624,7 +1627,7 @@ class _SqliteStore(dataset_store.SQLiteDatasets, Store):
 
     async def start_replay(self, job, calls):
         await self._db.executemany(
-            _REPLAY_INSERT + "(?,?,?,?,?,?,?,?,?,?)", _replay_rows(job, calls))
+            _REPLAY_INSERT + "(?,?,?,?,?,?,?,?,?,?,?)", _replay_rows(job, calls))
         await self._db.commit()
 
     async def record_replay(self, job_id, position, step):
@@ -2267,6 +2270,7 @@ class _PostgresStore(dataset_store.PostgresDatasets, Store):
                 await conn.execute(statement)
             await conn.execute("ALTER TABLE eval_versions ADD COLUMN IF NOT EXISTS thresholds TEXT NOT NULL DEFAULT '{}'")
             await conn.execute("ALTER TABLE replay_steps ADD COLUMN IF NOT EXISTS initial_total INTEGER")
+            await conn.execute("ALTER TABLE replay_steps ADD COLUMN IF NOT EXISTS dataset_version INTEGER")
             await conn.execute("ALTER TABLE llm_calls ALTER COLUMN latency_ms TYPE DOUBLE PRECISION")
             for col, col_type in _MIGRATION_COLUMNS:
                 pg_type = ("JSONB" if col in ("tool_results",)
@@ -2768,7 +2772,7 @@ class _PostgresStore(dataset_store.PostgresDatasets, Store):
 
     async def start_replay(self, job, calls):
         await self._pool.executemany(
-            _REPLAY_INSERT + "($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)", _replay_rows(job, calls))
+            _REPLAY_INSERT + "($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)", _replay_rows(job, calls))
 
     async def record_replay(self, job_id, position, step):
         await self._pool.execute(

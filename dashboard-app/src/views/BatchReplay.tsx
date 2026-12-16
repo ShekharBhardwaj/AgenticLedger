@@ -1,14 +1,16 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeftRight, ChevronDown } from "lucide-react";
 import {
-  BatchJob, getReplayJob, JobSummary, listReplayJobs, startBatchReplay,
+  BatchJob, getReplayJob, JobSummary, listReplayJobs, post, startBatchReplay,
 } from "../api";
 import NewReplay from "./NewReplay";
 import ReplayReport from "./ReplayReport";
 import "./replay.css";
 
 interface Props {
-  scope: "run" | "session";
+  scope: "run" | "session" | "dataset";
+  version?: number;
+  canEdit?: boolean;
   refId: string;
   onOpenSession?: (sid: string) => void;
   numberOf?: (originalActionId: string) => number | null;
@@ -16,10 +18,11 @@ interface Props {
 
 export default function BatchReplay(props: Props) {
   const [open, setOpen] = useState(false);
-  return <section className="compare-box" aria-label="Model comparison">
+  const dataset = props.scope === "dataset";
+  return <section className="compare-box" aria-label={dataset ? "Dataset replay" : "Model comparison"}>
     <button className="compare-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
-      <ArrowLeftRight size={16} aria-hidden /> Compare models
-      <span>Review answers, tool calls and cost</span>
+      <ArrowLeftRight size={16} aria-hidden /> {dataset ? "Replay dataset" : "Compare models"}
+      <span>{dataset ? "Version " + props.version + " · Verified calls across traces" : "Review answers, tool calls and cost"}</span>
       <ChevronDown size={16} aria-hidden />
     </button>
     {open && <Comparison {...props} />}
@@ -27,7 +30,7 @@ export default function BatchReplay(props: Props) {
 }
 
 /** Mounted only for the open scope. Closing cancels reads and polling, never a running job. */
-function Comparison({ scope, refId, onOpenSession, numberOf }: Props) {
+function Comparison({ scope, refId, onOpenSession, numberOf, version, canEdit }: Props) {
   const [history, setHistory] = useState<JobSummary[]>([]);
   const [reportId, setReportId] = useState("");
   const [job, setJob] = useState<BatchJob | null>(null);
@@ -36,12 +39,23 @@ function Comparison({ scope, refId, onOpenSession, numberOf }: Props) {
   const [starting, setStarting] = useState(false);
   const [reload, setReload] = useState(0);
   const pending = useRef(false);
+  const [cancelling, setCancelling] = useState("");
+  const cancel = async (id: string) => {
+    setCancelling(id);
+    try {
+      await post("/api/replay/jobs/" + encodeURIComponent(id) + "/cancel", {});
+    } catch (e) {
+      setCancelling("");
+      setError(e instanceof Error ? e.message : "Could not stop this replay.");
+    }
+  };
 
   useEffect(() => {
     let active = true;
     setError("");
     setLoading(true);
-    listReplayJobs({ scope, refId }).then(async ({ jobs }) => {
+    setJob(null);
+    listReplayJobs({ scope, refId, version }).then(async ({ jobs }) => {
       if (!jobs.length && scope === "session" && refId.startsWith("replay-")) {
         jobs = (await listReplayJobs({ replaySessionId: refId })).jobs;
       }
@@ -51,7 +65,7 @@ function Comparison({ scope, refId, onOpenSession, numberOf }: Props) {
     }).catch((e) => { if (active) setError(e.message); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [scope, refId, reload]);
+  }, [scope, refId, version, reload]);
 
   useEffect(() => {
     if (!reportId) return;
@@ -85,7 +99,7 @@ function Comparison({ scope, refId, onOpenSession, numberOf }: Props) {
     setError("");
     try {
       const started = await startBatchReplay({
-        [scope + "_id"]: refId, model, provider, selection,
+        [scope + "_id"]: refId, version, model, provider, selection,
       });
       setHistory((items) => [...items, { ...started, model, scope, ref_id: refId, status: "running" }]);
       select(started.job_id);
@@ -115,10 +129,13 @@ function Comparison({ scope, refId, onOpenSession, numberOf }: Props) {
     {error && <div className="replay-error" role="alert">{error}{" "}
       <button className="link-btn" onClick={() => setReload((n) => n + 1)}>Reload comparisons</button>
     </div>}
-    {!reportId && !copy && <NewReplay scope={scope} refId={refId} starting={starting} run={run} />}
+    {!reportId && !copy && <NewReplay scope={scope} refId={refId} version={version} starting={starting} run={run} />}
     {reportId && !job && !error && <div role="status">Loading comparison…</div>}
     {job?.status === "running" && <div role="status" className="batch-progress">
       <progress value={job.done} max={Math.max(1, job.total)} /> Replaying {job.done} / {job.total} steps
+      {job.scope === "dataset" && canEdit && (job.cancel_requested || cancelling === job.job_id
+        ? <span> Stopping after the current request…</span>
+        : <button className="link-btn" onClick={() => cancel(job.job_id)}>Cancel remaining cases</button>)}
     </div>}
     {job?.error && <div role="alert">{job.error}</div>}
     {job?.report && <ReplayReport key={job.job_id} job={job} numberOf={copy ? undefined : numberOf}

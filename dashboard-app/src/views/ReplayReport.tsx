@@ -1,7 +1,7 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { BatchJob, BatchStep, fmtUsd, plural } from "../api";
 import { costLabel } from "../cost";
-import ReplayEvaluation from "./ReplayEvaluation";
+import ReplayEvaluation, { EvaluationResult } from "./ReplayEvaluation";
 
 function difference(s: BatchStep) {
   if (s.status !== "ok") return s.status;
@@ -62,6 +62,15 @@ export default function ReplayReport({ job, onOpenSession, numberOf }: {
   const [onlyChanges, setOnlyChanges] = useState(false);
   const [limit, setLimit] = useState(20);
   const report = job.report!;
+  const dataset = job.scope === "dataset";
+  const indices = new Map(job.steps.map((s, i) => [s.original_action_id, i + 1]));
+  const grades = new Map(job.evaluation?.steps.map(s => [s.action_id, s]));
+  const articles = useRef(new Map<string, HTMLElement>());
+  const showStep = (id: string) => {
+    setOnlyChanges(false);
+    setLimit(current => Math.max(current, indices.get(id) || 0));
+    requestAnimationFrame(() => articles.current.get(id)?.scrollIntoView({ block: "center" }));
+  };
   const steps = job.steps.map((step, index) => ({ step, index, change: difference(step) }));
   const changed = steps.filter((s) => s.change);
   const shown = onlyChanges ? changed : steps;
@@ -79,6 +88,12 @@ export default function ReplayReport({ job, onOpenSession, numberOf }: {
     ? costLabel({ cost_usd: value, call_count: count, unpriced_calls: unknown }) : "—";
 
   return <section className="report-card" aria-label="Automatic comparison">
+    {dataset && <div className="eval-panel">
+      <h3>{job.evaluation?.dataset?.name || "Dataset"} · v{job.dataset_version}</h3>
+      {job.evaluation && <EvaluationResult result={job.evaluation} model={job.model} indices={indices}
+        select={showStep} reference={false} />}
+      {job.evaluation_error && <p role="alert">{job.evaluation_error}</p>}
+    </div>}
     <div className="compare-title"><h3>{heading}</h3>
       {priced && a !== b && <strong className={a > b ? "compare-save" : "compare-alert"}>
         {a > 0 && Math.abs(a - b) / a >= .005 && !(b > 0 && b / a < .005)
@@ -119,15 +134,26 @@ export default function ReplayReport({ job, onOpenSession, numberOf }: {
     </div>
     {shown.slice(0, limit).map(({ step: s, index, change }) => {
       const score = s.score;
+      const grade = grades.get(s.original_action_id);
       const number = numberOf?.(s.original_action_id);
       const tools = !!score && (score.orig_tools.length > 0 || score.replay_tools.length > 0);
-      return <article key={s.original_action_id} className={"compare-step" + (change ? " changed" : "")}>
+      return <article key={s.original_action_id} ref={node => {
+        if (node) articles.current.set(s.original_action_id, node);
+        else articles.current.delete(s.original_action_id);
+      }} className={"compare-step" + (change ? " changed" : "")}>
         <div className="compare-title">
           <strong>{number == null ? "Step " + (index + 1) : "Call #" + number} · {tools ? "Tool use" : "Response"}</strong>
           <span className={change ? "compare-alert" : "compare-save"}>{change || "Matches"}</span>
         </div>
+        {dataset && s.source_session_id && <a
+          href={"#/traces/" + encodeURIComponent(s.source_session_id) + "/calls/" + encodeURIComponent(s.original_action_id)}>
+          Open original call · {s.source_session_id}</a>}
         {index > 0 && s.prompt_preview && s.prompt_preview !== job.steps[index - 1].prompt_preview &&
           <p>{s.prompt_preview}</p>}
+        {grade && <div className={grade.replay_passed ? "compare-save" : "compare-alert"}>
+          {grade.replay_passed ? "Verified checks passed" : "Failed checks · " +
+            grade.checks.filter(c => !c.replay).map(c => c.kind).join(", ")}
+        </div>}
         {s.reason && <p>{s.reason}</p>}
         {s.status === "ok" && <div className="replay-grid">
           <div><small>Original · {s.original_model}</small>{response(s, true)}</div>
@@ -143,7 +169,7 @@ export default function ReplayReport({ job, onOpenSession, numberOf }: {
       </article>;
     })}
     {shown.length > limit && <button className="link-btn" onClick={() => setLimit(limit + 20)}>Show more steps</button>}
-    {report.replayed > 0 && <ReplayEvaluation job={job} />}
+    {!dataset && report.replayed > 0 && <ReplayEvaluation job={job} />}
     {onOpenSession && report.replayed > 0 &&
       <button className="link-btn" onClick={() => onOpenSession(job.replay_session_id)}>Open replay trace</button>}
   </section>;

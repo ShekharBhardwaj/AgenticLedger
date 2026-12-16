@@ -23,7 +23,9 @@ def test_support_demo_saved_and_new_comparisons():
 
         assert check("4821-demo-fast")["recommendation"] == "keep"
         assert check("4821-demo-balanced")["recommendation"] == "trial"
-        dataset = client.get("/api/datasets").json()["datasets"][0]
+        datasets = {d["name"]: d for d in client.get("/api/datasets").json()["datasets"]}
+        dataset = datasets["Return window"]
+        assert datasets["Support desk"]["verified_count"] == 3
         assert dataset["verified_count"] == 2
         pin = {"dataset_id": dataset["dataset_id"], "version": dataset["version"]}
         for model, expected in [("demo-fast", "keep"), ("demo-balanced", "trial")]:

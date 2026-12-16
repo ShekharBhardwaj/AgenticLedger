@@ -73,6 +73,7 @@ export function replayModels(provider: string): Promise<{ models: string[] }> {
 }
 
 export interface BatchStep {
+  source_session_id?: string | null;
   prompt_preview?: string;
   original_action_id: string;
   original_model: string | null;
@@ -96,6 +97,10 @@ export interface BatchStep {
 }
 
 export interface BatchJob {
+  dataset_version?: number;
+  cancel_requested?: boolean;
+  evaluation?: import("./views/ReplayEvaluation").Evaluation;
+  evaluation_error?: string;
   initial_total?: number | null;
   job_id: string;
   scope: string;
@@ -116,21 +121,23 @@ export interface BatchJob {
 
 /** Replay a whole run/session on another model — returns a job to poll. */
 export function startBatchReplay(body: {
-  run_id?: string; session_id?: string; model: string; provider?: string; selection?: string;
+  run_id?: string; session_id?: string; dataset_id?: string; version?: number; model: string; provider?: string; selection?: string;
 }): Promise<{ job_id: string; total: number; replay_session_id: string }> {
   return post("/api/replay/batch", body);
 }
 
 export interface JobSummary {
+  dataset_version?: number;
   job_id: string; status: string; scope: string; ref_id: string;
   model: string; replay_session_id: string;
 }
 
 export function listReplayJobs(params: {
-  scope?: string; refId?: string; replaySessionId?: string;
+  scope?: string; refId?: string; replaySessionId?: string; version?: number;
 }): Promise<{ jobs: JobSummary[] }> {
   const q = new URLSearchParams();
   if (params.scope) q.set("scope", params.scope);
+  if (params.version) q.set("version", String(params.version));
   if (params.refId) q.set("ref_id", params.refId);
   if (params.replaySessionId) q.set("replay_session_id", params.replaySessionId);
   return get(`/api/replay/jobs?${q.toString()}`);

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Call, del, get, getCall, post, put } from "../api";
 import { Catalog, Dataset, datasets, eligible, Example, promptText, Revision } from "../datasets";
 import { ThresholdFields, ThresholdSummary, thresholdValues } from "./Thresholds";
+import BatchReplay from "./BatchReplay";
 import "./datasets.css";
 
 const home = "#/evaluations";
@@ -293,10 +294,11 @@ function Detail({ data, canEdit, initial }: { data: Dataset; canEdit: boolean; i
       </div>
     </div>
     <p>{[data.project || "Unfiled", ...data.tags].join(" · ")} · Saved by {data.created_by}</p>
-    <p>{data.verified_count} of {data.case_count} verified. Use <b>Compare models</b> on the source trace to check a replay against verified cases in the latest version.</p>
+    <p>{data.verified_count} of {data.case_count} verified. Replay linked cases together or compare models on a single source trace.</p>
     {data.version !== data.versions[0].version && <p>Historical version · <a href={link(data)}>Open latest version</a></p>}
     {data.case_count < data.original_count && <p role="alert">Some source calls were erased or expired. Save a new version with the remaining cases to evaluate again.</p>}
     <ThresholdSummary values={data.thresholds} />
+    <BatchReplay scope="dataset" refId={data.dataset_id} version={data.version} canEdit={canEdit} />
     {editable && <details>
       <summary>Set replay thresholds</summary>
       <form onSubmit={e => {

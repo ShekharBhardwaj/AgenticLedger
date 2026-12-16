@@ -12,7 +12,7 @@ interface Check {
   expected_json?: Record<string, unknown>;
 }
 
-interface Result {
+export interface Evaluation {
   dataset?: Pick<Revision, "dataset_id" | "name" | "version" | "case_count">;
   thresholds: ThresholdReport;
   original_p95_latency_ms: number | null;
@@ -89,9 +89,9 @@ const verdict = { review: "Review both answers", trial: "Trial the replay model"
 const latency = (ms: number | null) => ms == null ? "Unknown" : Number(ms.toFixed(2)) + " ms";
 const labels = { excludes: "Forbidden phrase check", exact: "Answer", response: "Response", arguments: "Arguments", contains: "Text", tools: "Tools", json: "JSON" };
 
-function EvaluationResult({ result: r, model, indices, select, reference }: {
+export function EvaluationResult({ result: r, model, indices, select, reference }: {
   reference: boolean;
-  result: Result; model: string; indices: Map<string, number>; select: (id: string) => void;
+  result: Evaluation; model: string; indices: Map<string, number>; select: (id: string) => void;
 }) {
   return <section aria-label="Replay evaluation results" className="eval-result">
     <h4 role="status">{verdict[r.recommendation]}</h4>
@@ -142,7 +142,7 @@ export default function ReplayEvaluation({ job }: { job: BatchJob }) {
   const [expanded, setExpanded] = useState(false);
   const [selected, setSelected] = useState(eligible[0]?.original_action_id ?? "");
   const [drafts, setDrafts] = useState(new Map<string, Draft>());
-  const [result, setResult] = useState<Result | null>(null);
+  const [result, setResult] = useState<Evaluation | null>(null);
   const [referenceResult, setReferenceResult] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -180,7 +180,7 @@ export default function ReplayEvaluation({ job }: { job: BatchJob }) {
       const checks = dataset ? [] : reference
         ? eligible.map((s) => ({ action_id: s.original_action_id, reference: true }))
         : Array.from(drafts, ([id, values]) => makeCheck(id, values, indices.get(id)!));
-      const data = await post<Result>(`/api/replay/jobs/${encodeURIComponent(job.job_id)}/evaluate`,
+      const data = await post<Evaluation>(`/api/replay/jobs/${encodeURIComponent(job.job_id)}/evaluate`,
         dataset ? { dataset_id: dataset.dataset_id, version: dataset.version } : { checks, thresholds });
       setResult(data);
     } catch (e) {

@@ -13,7 +13,7 @@ export default defineConfig({
   timeout: 30_000,
   retries: process.env.CI ? 1 : 0,
   use: { baseURL: `http://127.0.0.1:${PORT}`, headless: true },
-  webServer: {
+  webServer: [{
     command:
       `cd .. && ${PY} scripts/seed_smoke_ledger.py ${DB} && ` +
       // Its own HOME: the settings editor writes a config file there, never
@@ -25,5 +25,11 @@ export default defineConfig({
     url: `http://127.0.0.1:${PORT}/health`,
     reuseExistingServer: false,
     timeout: 60_000,
-  },
+  }, {
+    // Exercise actual batch dispatch against the local scripted provider only.
+    command: `cd .. && ${PY} scripts/replay_demo.py --port 8100`,
+    url: "http://127.0.0.1:8100/health",
+    reuseExistingServer: false,
+    timeout: 60_000,
+  }],
 });

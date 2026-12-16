@@ -207,7 +207,7 @@ function SessionHeader({ session, sessionId, onOpenSession }: {
   }, [sessionId, callCount]);
   useEffect(() => {
     setSourceJob(null);
-    if (!sessionId.startsWith("replay-sess-") && !sessionId.startsWith("replay-run-")) return;
+    if (!/^replay-(sess|run|dataset)-/.test(sessionId)) return;
     let active = true;
     listReplayJobs({ replaySessionId: sessionId })
       .then((r) => { if (active) setSourceJob(r.jobs[r.jobs.length - 1] ?? null); })
@@ -258,6 +258,8 @@ function SessionHeader({ session, sessionId, onOpenSession }: {
               </button>
             </>
           )}
+          {sourceJob.scope === "dataset" && <a href={"#/evaluations?id=" + sourceJob.ref_id + "&version=" + sourceJob.dataset_version}>
+            {" "}Open dataset v{sourceJob.dataset_version}</a>}
           {sourceJob.scope === "run" && <> ({sourceJob.ref_id} in Loop Lens).</>}
         </div>
       )}

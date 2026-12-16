@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Replay evaluation
+- Replay verified cases across traces in one dataset version. Review cost,
+  cancel pending calls and reopen reports scored against the pinned checks
+  and thresholds. [Try the simulated support desk](docs/replay-evaluation.md#replay-three-support-cases).
 - Set versioned replay thresholds for step success, quality, tool accuracy,
   savings, cost per pass, P95 latency and sample size. Inspect missed targets,
   changed outcomes, forbidden phrases and exact tool arguments offline.

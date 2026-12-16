@@ -88,6 +88,28 @@ class DatasetReads:
             matches.update((r["dataset_id"], r["version"]) for r in rows)
         return matches
 
+    async def dataset_report_calls(self, job_id, replay_session_id):
+        # A thousand long prompt histories can dwarf the actual evaluation.
+        # Fetch the answer and grading fields only, including any unattached
+        # result saved immediately before an interruption.
+        fields = """SELECT c.action_id, c.session_id, c.parent_action_id, c.framework,
+                    c.model_id, c.provider, c.content, c.tool_calls, c.latency_ms,
+                    c.cost_usd, c.stop_reason, c.error_detail, c.status_code FROM llm_calls c """
+        originals = await self._dataset_read(
+            fields + "JOIN replay_steps s ON s.original_action_id=c.action_id WHERE s.job_id=?", [job_id])
+        copies = await self._dataset_read(
+            fields + "WHERE c.session_id=? AND c.framework='replay'", [replay_session_id])
+        for row in originals + copies:
+            if isinstance(row["tool_calls"], str) and row["tool_calls"]:
+                row["tool_calls"] = json.loads(row["tool_calls"])
+        return originals, copies
+
+    async def dataset_replayable(self, dataset_id, version, action_id):
+        rows = await self._dataset_read(
+            """SELECT 1 FROM eval_cases WHERE dataset_id=? AND version=?
+               AND action_id=? AND verified=1""", [dataset_id, version, action_id])
+        return bool(rows)
+
     async def dataset_inputs(self, ids):
         rows = []
         for start in range(0, len(ids), 400):
@@ -95,6 +117,8 @@ class DatasetReads:
             marks = ",".join("?" for _ in batch)
             rows.extend(await self._dataset_read(
                 f"""SELECT action_id,session_id,run_id,app_id,framework,stop_reason,provider,
+                    tokens_in,tokens_out,cache_read_tokens,cache_write_tokens,cache_write_1h_tokens,
+                    cost_usd,error_detail,
                     CASE WHEN CAST(messages AS TEXT) IN ('[]','null','') THEN 0 ELSE 1 END AS messages
                     FROM llm_calls WHERE action_id IN ({marks})""", batch))
         return rows

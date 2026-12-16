@@ -69,7 +69,7 @@ from fastapi.responses import (
     StreamingResponse,
 )
 
-from . import providers
+from . import bulk_replay, providers
 from .alerts import AlertConfig, check_and_fire
 from .attribution import AttributionResolver
 from .auth import (
@@ -479,6 +479,9 @@ def create_app(
             if lab.get("budget_usd")}
         app.state.run_spend = {}
         app.state.replay_jobs = {}
+        app.state.replay_tasks = set()
+        app.state.dataset_reviews = bulk_replay.Reviews()
+        app.state.dataset_slots = asyncio.Semaphore(4)
         app.state.stop_generation = 0
         # 0.15 stop all calls: the fleet-wide emergency stop rides a marker
         # row like the per-run kill switch, so a restart cannot lift it.
@@ -582,6 +585,11 @@ def create_app(
             worker.cancel()
             with suppress(asyncio.CancelledError):
                 await worker
+        pending_replays = list(app.state.replay_tasks)
+        for task in pending_replays:
+            task.cancel()
+        if pending_replays:
+            await asyncio.gather(*pending_replays, return_exceptions=True)
         await app.state.store.close()
         await app.state.client.aclose()
         if app.state.client_anthropic is not None:
@@ -2590,7 +2598,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         return provider
 
     async def _replay_once(app_ref, original: dict, model: str, provider: str,
-                           replay_session_id: str, stop_generation: int) -> dict:
+                           replay_session_id: str, stop_generation: int, *, batch=None) -> dict:
         """Re-execute one captured call and store the result. Raises
         _ReplayError with an HTTP-shaped payload on any describable failure —
         the single-call endpoint maps it to a response, the batch job files
@@ -2619,6 +2627,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         # A queued batch may have lost its source while an earlier step ran.
         if await app_ref.state.store.get(original["action_id"]) is None:
             raise _ReplayError(404, {"error": "Original call was removed."})
+        if batch and batch["cancel_requested"]:
+            raise _ReplayError(409, {"error": "Batch cancelled."})
         if app_ref.state.calls_stopped or stop_generation != app_ref.state.stop_generation:
             raise _ReplayError(409, {"error": STOPPED_REPLAY})
         start = time.time()
@@ -2757,12 +2767,42 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         ids = [step["action_id"] for step in steps if replayable_reason(step) is None]
         return hashlib.sha256(json.dumps(ids).encode()).hexdigest()
 
+    dataset_checks, read_dataset, visible_datasets = install_datasets(
+        app, _require, _scope_for, _audit, _redactor, _capture_level)
+
+    async def _dataset_plan(request, principal, dataset_id, version, model, provider):
+        if not isinstance(dataset_id, str) or not dataset_id.strip() or type(version) is not int or version < 1:
+            raise HTTPException(400, "Choose a dataset and a specific version.")
+        state = request.app.state
+        data = await read_dataset(request, dataset_id, version)
+        steps, info = await bulk_replay.plan_dataset(
+            state.store, data, model, provider, _resolve_replay_provider, replay_targets or {}, replay_api_key)
+        if not role_satisfies(principal.role, ROLE_EDITOR):
+            info["blocked"] = "An editor can run a dataset replay. You can view saved results."
+        elif state.calls_stopped:
+            info["blocked"] = "Calls are stopped on this proxy."
+        elif _capture_level != "full":
+            info["blocked"] = "Dataset replay requires full capture for evaluation."
+        elif not (replay_api_key or replay_targets):
+            info["blocked"] = "Configure a replay destination on the proxy to run a dataset replay."
+        return steps, info
+
     @app.get("/api/replay/preview")
     async def api_replay_preview(request: Request, run_id: str = "", session_id: str = "",
-                                 model: str = "", provider: str = "") -> JSONResponse:
+                                 model: str = "", provider: str = "", dataset_id: str = "",
+                                 version: Optional[int] = None) -> JSONResponse:
         """Local preflight. Apply the same visibility and eligibility rules as dispatch."""
         principal = await _require(request, ROLE_VIEWER)
         run_id, session_id, model = run_id.strip(), session_id.strip(), model.strip()
+        if dataset_id or version is not None:
+            if run_id or session_id:
+                raise HTTPException(400, "Choose only one dataset, trace or run.")
+            state = request.app.state
+            steps, info = await _dataset_plan(request, principal, dataset_id, version, model, provider)
+            if model and not info["blocked"]:
+                key = bulk_replay.review_key(principal, info, model, steps, state.stop_generation)
+                info["selection"] = state.dataset_reviews.issue(key)
+            return JSONResponse(info, headers={"Cache-Control": "no-store"})
         if bool(run_id) == bool(session_id):
             raise HTTPException(400, "Choose one trace or run.")
         steps = await _batch_steps(request, principal, run_id, session_id)
@@ -2831,42 +2871,76 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             payload = await request.json()
         except Exception:
             return JSONResponse({"error": "invalid JSON"}, status_code=400)
+        if not isinstance(payload, dict):
+            raise HTTPException(400, "Expected a replay request.")
         run_id = str(payload.get("run_id") or "").strip()
         session_id = str(payload.get("session_id") or "").strip()
-        if bool(run_id) == bool(session_id):
-            return JSONResponse({"error": "pass exactly one of run_id, session_id"},
-                                status_code=400)
+        dataset_id, version = payload.get("dataset_id"), payload.get("version")
+        dataset = "dataset_id" in payload or "version" in payload
+        if sum((bool(run_id), bool(session_id), dataset)) != 1:
+            raise HTTPException(400, "Choose only one dataset, trace or run.")
         model = str(payload.get("model") or "").strip()
         if not model:
             return JSONResponse({"error": "model is required"}, status_code=400)
         store = request.app.state.store
-        steps = await _batch_steps(request, principal, run_id, session_id)
-        if not steps:
-            raise HTTPException(status_code=404, detail="no calls found for that scope")
-        if "selection" in payload and payload["selection"] != _replay_selection(steps):
-            return JSONResponse({"error": "The calls changed. Review the updated cost before replaying."},
-                                status_code=409)
-        source = next((step for step in steps if replayable_reason(step) is None), steps[0])
-        provider = _resolve_replay_provider(source, model, str(payload.get("provider") or ""))
+        requested = str(payload.get("provider") or "")
+        if dataset:
+            steps, info = await _dataset_plan(request, principal, dataset_id, version, model, requested)
+            if info["blocked"]:
+                raise HTTPException(409, info["blocked"])
+            key = bulk_replay.review_key(principal, info, model, steps, stop_generation)
+            request.app.state.dataset_reviews.consume(payload.get("selection"), key)
+            provider = info["provider"]
+        else:
+            steps = await _batch_steps(request, principal, run_id, session_id)
+            if not steps:
+                raise HTTPException(status_code=404, detail="no calls found for that scope")
+            if "selection" in payload and payload["selection"] != _replay_selection(steps):
+                return JSONResponse({"error": "The calls changed. Review the updated cost before replaying."},
+                                    status_code=409)
+            source = next((step for step in steps if replayable_reason(step) is None), steps[0])
+            provider = _resolve_replay_provider(source, model, requested)
 
-        ref = run_id or session_id
+        ref = dataset_id or run_id or session_id
+        scope = "dataset" if dataset else "run" if run_id else "session"
         job_id = str(uuid.uuid4())
         job = {
-            "job_id": job_id, "scope": "run" if run_id else "session", "ref_id": ref,
+            "job_id": job_id, "scope": scope, "ref_id": ref, "dataset_version": version,
             "model": model, "provider": provider,
-            "replay_session_id": f"replay-{'run' if run_id else 'sess'}-{job_id}",
+            "replay_session_id": f"replay-{scope if scope != 'session' else 'sess'}-{job_id}",
             "started_at": time.time(),
             "total": len(steps), "done": 0, "status": "running",
             "steps": [], "error": None,
         }
-        await store.start_replay(job, steps)
-        request.app.state.replay_jobs[job_id] = job
+        if dataset:
+            job.update(cancel_requested=False, initial_total=len(steps))
         await _audit(principal, request, "replay_batch", ref,
-                     f"model={model} steps={len(steps)}")
+                     f"model={model} steps={len(steps)} provider={provider} version={version}")
+        async with _erasure_lock:
+            if dataset and len(await store.dataset_inputs([s["action_id"] for s in steps])) != len(steps):
+                raise HTTPException(409, "The dataset changed. Review the updated cost.")
+            await store.start_replay(job, steps)
+        request.app.state.replay_jobs[job_id] = job
 
         app_ref = request.app
 
+        async def _load_case(action_id):
+            if not await store.dataset_replayable(dataset_id, version, action_id):
+                return None
+            original = await store.get(action_id)
+            if original is None or not (await _scope_for(request, principal)).allows_row(original):
+                return None
+            return original
+
+        async def _send_case(original):
+            return await _replay_once(app_ref, original, model, provider, job["replay_session_id"],
+                                      stop_generation, batch=job)
+
         async def _run_job() -> None:
+            if dataset:
+                await bulk_replay.run_dataset(
+                    app_ref.state, job, steps, stop_generation, _load_case, _send_case)
+                return
             for position, original in enumerate(steps):
                 reason = replayable_reason(original)
                 if app_ref.state.calls_stopped or stop_generation != app_ref.state.stop_generation:
@@ -2896,28 +2970,46 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         # reports from the retained rows so deletion and repricing take
         # effect without keeping stale response snippets in the process.
         def _finished(task):
+            app_ref.state.replay_tasks.discard(task)
             app_ref.state.replay_jobs.pop(job_id, None)
             if not task.cancelled() and task.exception():
                 logger.error("Replay task exited early", exc_info=task.exception())
 
         task = asyncio.create_task(_run_job())
+        app_ref.state.replay_tasks.add(task)
         task.add_done_callback(_finished)
         return JSONResponse({"job_id": job_id, "total": job["total"],
                              "provider": provider,
                              "replay_session_id": job["replay_session_id"]},
                             status_code=202)
 
-    async def _visible_replay(store, visible, job):
+    async def _visible_replay(store, visible, job, datasets=None):
         # Unfiled generated copies inherit access through their source.
         # A later explicit filing on the copy can narrow that access.
         assigned = visible.project_of({"session_id": job["replay_session_id"]})
         if assigned and not visible.allows_project(assigned):
             return False
+        if job["scope"] == "dataset":
+            if datasets is None:
+                datasets = {}
+            ref = job["ref_id"]
+            if ref not in datasets:
+                try:
+                    versions = await visible_datasets(store, visible, ref)
+                except HTTPException as exc:
+                    if exc.status_code != 404:
+                        raise
+                    versions = []
+                datasets[ref] = {v["version"] for v in versions}
+            return job["dataset_version"] in datasets[ref]
         return await visible.allows_group(store, job["scope"], job["ref_id"])
 
     def _cached_replay(state, row):
         job = state.replay_jobs.get(row["job_id"])
         # Cascading erasure can remove steps while the process is running.
+        if job and job["scope"] == "dataset" and job["total"] != row["total"]:
+            # Hide removed action IDs without prematurely marking a live job done.
+            return dict(job, steps=[])
         if job and job["total"] == row["total"]:
             return job
         return None
@@ -2925,16 +3017,18 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
     @app.get("/api/replay/jobs")
     async def api_replay_jobs(request: Request, scope: str = "",
                               ref_id: str = "",
-                              replay_session_id: str = "") -> JSONResponse:
+                              replay_session_id: str = "", version: Optional[int] = None) -> JSONResponse:
         """Find every retained batch, including older retries on other models."""
         principal = await _require(request, ROLE_VIEWER)
         visible = await _scope_for(request, principal)
         state = request.app.state
+        if version is not None and (scope != "dataset" or not 1 <= version <= 2147483647):
+            raise HTTPException(400, "A version filter requires a dataset and a positive version number.")
         rows = await state.store.list_replays(
-            scope=scope, ref_id=ref_id, replay_session_id=replay_session_id)
-        jobs = []
+            scope=scope, ref_id=ref_id, replay_session_id=replay_session_id, dataset_version=version)
+        jobs, datasets = [], {}
         for row in rows:
-            if await _visible_replay(state.store, visible, row):
+            if await _visible_replay(state.store, visible, row, datasets):
                 jobs.append(_cached_replay(state, row) or
                             dict(row, rebuilt=True, done=row["total"], status="done"))
         if not rows:
@@ -2950,10 +3044,10 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         return JSONResponse({"jobs": [
             {**{k: j[k] for k in ("job_id", "scope", "ref_id", "model", "provider",
                                   "status", "done", "total", "replay_session_id")},
-             "rebuilt": bool(j.get("rebuilt"))}
+             "dataset_version": j.get("dataset_version"), "rebuilt": bool(j.get("rebuilt"))}
             for j in jobs]})
 
-    async def _read_replay(job_id: str, request: Request, *, pairs=None):
+    async def _read_replay(job_id: str, request: Request, *, pairs=None, score_dataset=False):
         principal = await _require(request, ROLE_VIEWER)
         visible = await _scope_for(request, principal)
         state = request.app.state
@@ -2967,17 +3061,40 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                 job = _cached_replay(state, rows[0])
                 if job and pairs is not None and job["status"] == "running":
                     raise HTTPException(status_code=409, detail="Wait for this replay to finish.")
+                auto = score_dataset and rows[0]["scope"] == "dataset" and not job
+                if auto:
+                    pairs = {}
                 if not job or pairs is not None:
                     job = await rebuild_replay(state.store, rows[0], pairs=pairs)
+                if job and auto:
+                    pin = {"dataset_id": job["ref_id"], "version": job["dataset_version"]}
+                    try:
+                        checks, metadata = await dataset_checks(request, pin, pairs)
+                        job["evaluation"] = dict(evaluate_replay(
+                            pairs, job["initial_total"] or job["total"], checks,
+                            known_size=job["initial_total"] is not None), dataset=metadata)
+                    except ValueError as exc:
+                        job["evaluation_error"] = str(exc)
                 if job:
                     return job
         raise HTTPException(status_code=404, detail="job not found")
 
     @app.get("/api/replay/jobs/{job_id}")
     async def api_replay_job(job_id: str, request: Request) -> JSONResponse:
-        return JSONResponse(await _read_replay(job_id, request))
+        return JSONResponse(await _read_replay(job_id, request, score_dataset=True),
+                            headers={"Cache-Control": "no-store"})
 
-    dataset_checks = install_datasets(app, _require, _scope_for, _audit, _redactor, _capture_level)
+    @app.post("/api/replay/jobs/{job_id}/cancel")
+    async def api_cancel_dataset_replay(job_id: str, request: Request) -> JSONResponse:
+        principal = await _require(request, ROLE_EDITOR)
+        state = request.app.state
+        job = state.replay_jobs.get(job_id)
+        if not job or job["scope"] != "dataset" or not await _visible_replay(
+                state.store, await _scope_for(request, principal), job):
+            raise HTTPException(404, "Active dataset replay not found.")
+        await _audit(principal, request, "dataset_replay_cancel", job_id)
+        job["cancel_requested"] = True
+        return JSONResponse({"cancel_requested": True})
 
     @app.post("/api/replay/jobs/{job_id}/evaluate")
     async def api_replay_evaluate(job_id: str, request: Request) -> JSONResponse:
@@ -2988,6 +3105,9 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         try:
             payload = await request.json()
             dataset = None
+            if job["scope"] == "dataset" and payload != {
+                    "dataset_id": job["ref_id"], "version": job["dataset_version"]}:
+                raise ValueError("Use this replay's pinned dataset version.")
             if isinstance(payload, dict) and "dataset_id" in payload:
                 payload, dataset = await dataset_checks(request, payload, pairs)
             result = evaluate_replay(

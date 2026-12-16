@@ -35,6 +35,26 @@ the demo database.
    **Run comparison**. Shipping is nonrefundable. See whether the reply
    includes the $6 shipping charge.
 
+## Replay three support cases
+
+With the same demo running, open [Support desk](http://127.0.0.1:8097/app#/evaluations?id=6df36a38-f614-4738-a790-6fc7c891a9b9).
+The team wants to halve costs while answering all three questions correctly.
+Each case checks a final answer with the original order lookup already in
+the conversation.
+
+1. Choose **Replay dataset → demo-fast → Review cost**. Confirm that
+   three inputs will be sent, then select **Run dataset replay**.
+2. The model saves 90% but gets only **1 of 3** right. It predicts Friday
+   correctly, gives a return window of 2 days instead of 18 and refunds
+   $95 including nonrefundable shipping. Open each failed check to compare
+   answers against the reviewed facts.
+3. Choose **Compare another model → demo-balanced → Review cost → Run
+   dataset replay**. It passes **3 of 3** and saves 60%. This meets the
+   demo thresholds for a trial. Three examples are a small sample.
+4. Switch between **Saved replay** entries to revisit the reports without
+   sending requests again. [Dataset replay details](evaluation-datasets.md#replay-a-dataset)
+   cover eligibility, cancellation and API calls.
+
 ## Start a comparison on your own data
 
 Choose **Compare another model** if a report is already open. Pick a

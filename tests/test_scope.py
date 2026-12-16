@@ -373,3 +373,34 @@ def test_dataset_scopes_follow_source_calls_across_revisions(world):
     assert client.get(url).status_code == 404
     assert client.post(root, json=data, headers=same).status_code == 404
     assert client.delete(url + "?version=2", headers=same).status_code == 404
+
+
+def test_dataset_replay_reports_follow_scoped_source_and_copy(world):
+    client, idp, _ = world
+    _erin(world)
+    same = {"sec-fetch-site": "same-origin"}
+    store = client.app.state.store
+    source, = client.get("/session/s-alpha").json()
+    case = {"action_id": source["action_id"], "verify": True, "checks": {"contains": "hello"}}
+    pin = client.post("/api/datasets", headers=same, json={"name": "Test", "cases": [case]}).json()
+    ref = pin["dataset_id"]
+    job = dict(scope="dataset", ref_id=ref, dataset_version=1, model="other", job_id="bulk",
+               provider="openai", replay_session_id="replay-dataset-bulk", started_at=1)
+    client.portal.call(store.start_replay, job, [source])
+    query = dict(scope="dataset", ref_id=ref, version=1)
+    assert client.get("/api/replay/preview", params=pin).json()["eligible"] == 1
+    assert client.get("/api/replay/jobs", params=query).json()["jobs"][0]["job_id"] == "bulk"
+    assert client.get("/api/replay/jobs/bulk").json()["report"]["cancelled"] == 1
+    client.cookies.clear()
+    sign_in(client, idp, "alice")
+    for session in ("replay-dataset-bulk", "s-alpha"):
+        assert client.put("/api/labels/session/" + session, json={"project": "beta"}, headers=same).is_success
+        client.cookies.clear()
+        _erin(world)
+        assert client.get("/api/replay/jobs", params=query).json()["jobs"] == []
+        assert client.get("/api/replay/jobs/bulk").status_code == 404
+        if session == "s-alpha":
+            assert client.get("/api/replay/preview", params=pin).status_code == 404
+        client.cookies.clear()
+        sign_in(client, idp, "alice")
+        assert client.put("/api/labels/session/" + session, json={"project": "alpha"}, headers=same).is_success

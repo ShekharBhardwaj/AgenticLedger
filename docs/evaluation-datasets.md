@@ -49,6 +49,29 @@ All model calls, reviewers, prices and orders in this demo are simulated.
    Each evaluation uses the selected version and only matching, completed
    steps. Full replay coverage is required for a trial recommendation.
 
+## Replay a dataset
+
+Open **Evaluations**, choose a dataset and version, then select **Replay
+dataset**. Editors and admins with full capture and a configured replay
+destination can choose one model and **Review cost**. Check the destination,
+number of inputs and exclusions. Estimates use historical tokens. An
+unavailable estimate does not mean the replay is free.
+
+**Run dataset replay** sends each verified linked request to that provider
+in dataset order. A real provider may charge for every request. Each step
+uses its own recorded conversation, including any tool results. Tools never
+run. Unverified cases and standalone questions are skipped. An expired
+source blocks the version until you save a new version.
+
+Cancel to stop unsent requests. An in-flight request may still finish and
+incur charges. Failed or interrupted calls are never retried automatically.
+Open a saved replay to see the original and candidate scored against that
+version's checks and thresholds. The report is rebuilt from retained calls,
+including after a restart. Missing results prevent a trial recommendation.
+No replay changes traffic routing.
+
+[Try three support cases across separate traces](replay-evaluation.md#replay-three-support-cases).
+
 ## Decide when to trial a replay
 
 Use **Set replay thresholds** on a dataset to save limits for quality,
@@ -94,7 +117,18 @@ the current limits or send `{}` to clear them.
 | `GET /api/datasets/{id}/export?version=2` | Download the interchange document. |
 | `POST /api/datasets/import` | Import a document with `format` set to `agenticledger.dataset.v1`. |
 | `POST /api/datasets/matches` | Find latest verified datasets for an `action_ids` array. |
+| `GET /api/replay/preview?dataset_id=ID&version=1&model=MODEL&provider=openai` | Review eligible cases, exclusions, destination and estimated cost. |
+| `POST /api/replay/batch` | Send the same `dataset_id`, integer `version`, `model`, `provider` and the preview's `selection` to start one job. |
+| `GET /api/replay/jobs?scope=dataset&ref_id=ID&version=1` | List saved and running jobs for the selected version. |
+| `GET /api/replay/jobs/{job_id}` | Poll progress. Completed dataset reports include `evaluation` or an `evaluation_error` when grading is unavailable. |
+| `POST /api/replay/jobs/{job_id}/cancel` | Stop the remaining steps in an active dataset replay. |
 | `POST /api/replay/jobs/{job_id}/evaluate` | Send `dataset_id` and integer `version` together to pin a review. |
+
+The dataset preview returns a single-use confirmation tied to the caller,
+version, calls, destination, model and estimate. It lasts up to ten minutes.
+Each proxy process keeps the latest 256 pending confirmations in memory.
+Use the same process for preview, dispatch, progress and cancellation.
+After a restart, a fleet stop or a stale confirmation, review the cost again.
 
 A case has either an `action_id` or standalone `input`. Supported checks are
 `contains`, `excludes`, `exact`, `expected_tools`, `expected_arguments` and
