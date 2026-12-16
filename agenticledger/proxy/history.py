@@ -66,6 +66,18 @@ def _filing(kind, alias):
     return f"COALESCE({own}, {bound}{inherited})"
 
 
+def hidden_members(kind: str, refs: str, allowed: str) -> str:
+    """Parent IDs containing at least one inaccessible call. A single
+    MAX(app_id) or MAX(run_id) is not evidence of access to every member.
+    An explicit session filing covers all of that session's calls."""
+    field = "run_id" if kind == "run" else "session_id"
+    return f"""SELECT m.{field} FROM llm_calls m
+        LEFT JOIN labels l ON l.scope = CASE WHEN NULLIF(m.session_id, '') IS NULL
+                                            THEN 'run' ELSE 'session' END
+                          AND l.ref_id = COALESCE(NULLIF(m.session_id, ''), m.run_id)
+        WHERE m.{field} {refs} AND ({_filing('session', 'm')} {allowed}) IS NOT TRUE"""
+
+
 def history_sql(request: History, columns: str, *, pg: bool) -> tuple[str, list]:
     """All external values are bound parameters, including lists of projects."""
     args = []
@@ -124,6 +136,8 @@ def history_sql(request: History, columns: str, *, pg: bool) -> tuple[str, list]
         allowed = (f"= ANY({bind(list(request.projects))}::text[])" if pg else
                    f"IN (SELECT value FROM json_each({bind(json.dumps(list(request.projects)))}))")
         tests.append(f"{_filing(kind, 'g')} {allowed}")
+        visible = f"NOT EXISTS ({hidden_members(kind, '= g.ref', allowed)})"
+        tests.append(visible if run else f"(l.project IS NOT NULL OR {visible})")
     if by_star:
         tests.append("l.pinned")
     elif by_run:

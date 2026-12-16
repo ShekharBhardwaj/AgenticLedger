@@ -54,14 +54,23 @@ transfer; your LLM providers may, under your agreements with them.
 
 | Mechanism | What it does | Who |
 |---|---|---|
-| `AGENTICLEDGER_RETENTION_DAYS` | A background worker deletes captured calls older than N days. Unset means keep forever. | Configuration |
-| `DELETE /api/users/{user_id}` | Right to erasure: deletes every captured call carrying that `user_id`. Audited. | Admin |
-| `DELETE /api/sessions/{session_id}` | Deletes one session's calls. Audited. | Editor |
+| `AGENTICLEDGER_RETENTION_DAYS` | A background worker expires calls, events and tools older than N days. Tool records also expire with either linked call. Unset means keep forever. | Configuration |
+| `DELETE /api/users/{user_id}` | Deletes attributed calls, linked tool executions and replay copies. Audited. | Unscoped admin |
+| `DELETE /api/sessions/{session_id}` | Deletes the session's calls, events, tools and linked replay copies. Audited. | Editor |
 | `DELETE /api/projects/{name}?purge=true` | Deletes a project and everything filed under it, including sessions inherited from its runs. Audited. | Editor |
 | Database controls | Backups, encryption at rest, and access to the database file or server are yours to manage; the ledger does not encrypt at rest by itself. | You |
 
-The audit trail is not deleted by these operations: it records that the
-deletion happened, not the content that was deleted.
+The audit trail retains the deletion event and its target identifier.
+User deletion follows attribution and parent links. It cannot identify
+unattributed hook data or text about the person in other users' prompts.
+Review those sessions separately. These operations affect the active
+ledger. Apply the same retention requirements to backups and exports.
+
+Each proxy waits for its own queued captures before erasure. Pause writers
+across replicas and drain pending requests first if a purge must cover all
+in-flight activity. A provider request already sent cannot be recalled.
+When a session spans multiple projects, file it explicitly before purging
+the project. Scoped readers require access to every member of the group.
 
 ## Security measures (summary)
 

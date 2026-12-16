@@ -123,7 +123,9 @@ from .ratelimit import RateLimitConfig, RateLimiter
 from .redact import (
     Redactor,
     apply_capture_policy,
+    apply_event_policy,
     apply_tool_execution_policy,
+    captured_error,
     normalize_capture_level,
 )
 from .replay import (
@@ -339,9 +341,12 @@ class _Broadcaster:
 
     async def broadcast(self, data: dict) -> None:
         dead: set[WebSocket] = set()
-        for client in self._clients:
+        for client in tuple(self._clients):
             try:
-                await client.send_json(data)
+                # Scoped browsers re-fetch through their normal project checks.
+                # Never broadcast cross-project IDs, model names or tool metadata.
+                refresh = client.state.scoped and data.get("type") != "calls_stopped"
+                await client.send_json({"type": "refresh"} if refresh else data)
             except Exception:
                 dead.add(client)
         self._clients -= dead
@@ -421,6 +426,9 @@ def create_app(
     # only (never to the response returned to the agent).
     _capture_level = normalize_capture_level(capture_level)
     _redactor = redactor
+    # Serialize the final replay source check + save with erasure. Never
+    # hold the lock over an upstream request.
+    _erasure_lock = asyncio.Lock()
     # Retention: when set, a background worker periodically deletes calls older than
     # this many days. None = keep forever.
     _retention_days = retention_days
@@ -630,6 +638,7 @@ def create_app(
         )
         tool_executions = loop_fields.pop("tool_executions", [])
         apply_capture_policy(job.req, job.resp, _capture_level, _redactor)
+        job.error_detail = captured_error(job.error_detail, _capture_level, _redactor)
         # Tool arguments are prompt-shaped content and follow the same policy
         # (dropped at metadata level, redacted at full). Stored copy only.
         apply_tool_execution_policy(tool_executions, _capture_level, _redactor)
@@ -739,6 +748,10 @@ def create_app(
         """Drain the capture queue, persisting each job off the request hot path."""
         while True:
             job = await _capture_queue.get()
+            if isinstance(job, asyncio.Event):
+                job.set()
+                _capture_queue.task_done()
+                continue
             try:
                 await _persist(job)
             except Exception:
@@ -750,12 +763,21 @@ def create_app(
                 release_reservation(job.reservation)
                 _capture_queue.task_done()
 
+    async def _flush_prior_captures() -> None:
+        # Wait only for captures already accepted when deletion starts.
+        # Joining the entire queue could starve while agents keep writing.
+        if _async_capture:
+            barrier = asyncio.Event()
+            await _capture_queue.put(barrier)
+            await barrier.wait()
+
     async def _retention_worker(app: FastAPI) -> None:
         """Periodically delete captured calls older than the retention window."""
         while True:
             try:
                 cutoff = time.time() - _retention_days * 86400
-                deleted = await app.state.store.purge_older_than(cutoff)
+                async with _erasure_lock:
+                    deleted = await app.state.store.purge_older_than(cutoff)
                 if deleted:
                     logger.info(
                         "Retention: purged %d calls older than %s days", deleted, _retention_days
@@ -1459,9 +1481,14 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         if not _auth_enabled and not (ticketed or _open_access_allowed(websocket)):
             await websocket.close(code=4401)
             return
-        if _auth_enabled and not ticketed and await _authenticate(websocket) is None:
-            await websocket.close(code=1008)
-            return
+        principal = ticket_principal
+        if _auth_enabled:
+            if not ticketed:
+                principal = await _authenticate(websocket)
+            if principal is None or not role_satisfies(principal.role, ROLE_VIEWER):
+                await websocket.close(code=1008)
+                return
+        websocket.state.scoped = principal is not None and principal.projects is not None
         await broadcaster.connect(websocket)
         try:
             while True:
@@ -1598,6 +1625,28 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         def keep(self, rows: list) -> list:
             return rows if self.unscoped else [r for r in rows if self.allows_row(r)]
 
+        def allows_calls(self, calls: list) -> bool:
+            return self.unscoped or all(self.allows_row(call) for call in calls)
+
+        async def keep_groups(self, store, kind, rows):
+            if self.unscoped:
+                return rows
+            visible = self.keep(rows)
+            if not visible:
+                return []
+            key = f"{kind}_id"
+            hidden = await store.hidden_groups(kind, [r[key] for r in visible], self.projects)
+            return [r for r in visible if r[key] not in hidden]
+
+        async def allows_group(self, store, kind: str, ref: str) -> bool:
+            if self.unscoped:
+                return True
+            if kind == "session":
+                calls = await store.get_session(ref)
+                return self.allows_calls(calls) if calls else self.allows_row({"session_id": ref})
+            run = await store.get_run(ref)
+            return run is not None and bool(await self.keep_groups(store, "run", [run]))
+
     async def _scope_for(request: Request, principal: Principal, *, with_labels=False) -> "_Scope":
         if principal.projects is None and not with_labels:
             return _Scope(None, {}, {}, {})
@@ -1606,16 +1655,13 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         return _Scope(principal.projects, assigned["session"], assigned["run"],
                       await store.get_project_rules())
 
-    async def _session_row(store, session_id: str) -> Optional[dict]:
-        """Enough of a session to place it: its id, app and run."""
-        calls = await store.get_session(session_id)
-        return calls[0] if calls else None
-
     async def _run_in_scope(request: Request, principal: Principal, run_id: str) -> dict:
         """The run, when it exists and the person may see it; 404 otherwise,
         the same answer for both so existence is not revealed."""
-        run = await request.app.state.store.get_run(run_id)
-        if run is None or not (await _scope_for(request, principal)).allows_row(run):
+        store = request.app.state.store
+        run = await store.get_run(run_id)
+        visible = await _scope_for(request, principal)
+        if run is None or not await visible.keep_groups(store, "run", [run]):
             raise HTTPException(status_code=404, detail="run_id not found")
         return run
 
@@ -1647,7 +1693,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         ids = [] if scoped else None
         projects: dict = {}
         async for st in store.iter_report_sessions(since_ts, totals=not models_only,
-                                                   session_ids=candidates):
+                                                   session_ids=candidates,
+                                                   projects=principal.projects if candidates is None else None):
             resolved = scope.project_of(st)
             if not scope.allows_project(resolved):
                 continue
@@ -1807,10 +1854,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         Live tracker state: what the wall would do to the next call."""
         principal = await _require(request, ROLE_VIEWER)
         scope = await _scope_for(request, principal)
-        if not scope.unscoped:
-            head = await _session_row(request.app.state.store, session_id)
-            if head is None or not scope.allows_row(head):
-                raise HTTPException(status_code=404, detail="session_id not found")
+        if not await scope.allows_group(request.app.state.store, "session", session_id):
+            raise HTTPException(status_code=404, detail="session_id not found")
         reason = _loop_tracker.check_block(session_id) if _loop_action == "block" else None
         return JSONResponse({"session_id": session_id, "blocked": bool(reason),
                              "reason": reason})
@@ -1821,10 +1866,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         so the same loop trips the wall again only by repeating itself."""
         principal = await _require(request, ROLE_EDITOR)
         scope = await _scope_for(request, principal)
-        if not scope.unscoped:
-            head = await _session_row(request.app.state.store, session_id)
-            if head is None or not scope.allows_row(head):
-                raise HTTPException(status_code=404, detail="session_id not found")
+        if not await scope.allows_group(request.app.state.store, "session", session_id):
+            raise HTTPException(status_code=404, detail="session_id not found")
         await _audit(principal, request, "loop_block_lift", session_id,
                      "loop guard lifted; guards re-armed from now")
         lifted = _loop_tracker.lift_block(session_id)
@@ -1900,11 +1943,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         if scope not in ("session", "run"):
             raise HTTPException(status_code=400, detail="scope must be session or run")
         visible = await _scope_for(request, principal)
-        if not visible.unscoped:
-            head = (await _session_row(request.app.state.store, ref_id) if scope == "session"
-                    else await request.app.state.store.get_run(ref_id))
-            if head is None or not visible.allows_row(head):
-                raise HTTPException(status_code=404, detail=f"{scope} not found")
+        if not await visible.allows_group(request.app.state.store, scope, ref_id):
+            raise HTTPException(status_code=404, detail=f"{scope} not found")
         try:
             payload = await request.json()
         except Exception:
@@ -1994,6 +2034,12 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         app_id = payload.get("app_id")
         if app_id is not None and (not isinstance(app_id, str) or len(app_id) > 120):
             raise HTTPException(status_code=400, detail="app_id must be a short string")
+        if principal.projects is not None:
+            if name not in principal.projects:
+                raise HTTPException(status_code=403, detail="Project outside your scope")
+            # An app binding retroactively moves calls across project boundaries.
+            if app_id or name in (await request.app.state.store.get_project_rules()).values():
+                raise HTTPException(status_code=403, detail="App bindings require an unscoped editor")
         await _audit(principal, request, "create_project", name,
                      f"app_id={app_id or '-'}")
         await request.app.state.store.set_label(
@@ -2014,8 +2060,11 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         if not new or len(new) > 60:
             raise HTTPException(status_code=400, detail="name must be 1-60 characters")
         store = request.app.state.store
-        if name not in await store.list_projects():
+        if ((principal.projects is not None and name not in principal.projects)
+                or name not in await store.list_projects()):
             raise HTTPException(status_code=404, detail="project not found")
+        if principal.projects is not None and new not in principal.projects:
+            raise HTTPException(status_code=403, detail="Project outside your scope")
         await _audit(principal, request, "rename_project", name, f"→ {new}")
         moved = await store.rename_project(name, new)
         return JSONResponse({"project": new, "moved_labels": moved})
@@ -2039,12 +2088,16 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         session_ids = []
         counts = {"calls_deleted": 0, "events_deleted": 0, "tools_deleted": 0}
         if purge:
+            await _flush_prior_captures()
             # Resolve membership before removing any filing rules. A project
             # can include older sessions and traces backed entirely by events.
             session_ids = [row["session_id"] for row in await store.session_filing_keys()
                            if scope.project_of(row) == name]
             if session_ids:
-                counts = await store.delete_sessions(session_ids)
+                if await store.hidden_groups("session", session_ids, {name}):
+                    raise HTTPException(status_code=409, detail="File mixed sessions before purging this project")
+                async with _erasure_lock:
+                    counts = await store.delete_sessions(session_ids)
         unfiled = await store.unfile_project(name)
         return JSONResponse({"project": name, "purged": purge,
                              "sessions_deleted": len(session_ids),
@@ -2560,6 +2613,9 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                          f"AGENTICLEDGER_REPLAY_{provider.upper()}_KEY (and _URL for a "
                          "local server like LM Studio, where any key works)."})
 
+        # A queued batch may have lost its source while an earlier step ran.
+        if await app_ref.state.store.get(original["action_id"]) is None:
+            raise _ReplayError(404, {"error": "Original call was removed."})
         if app_ref.state.calls_stopped or stop_generation != app_ref.state.stop_generation:
             raise _ReplayError(409, {"error": STOPPED_REPLAY})
         start = time.time()
@@ -2603,14 +2659,19 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             temperature=original.get("temperature"), max_tokens=original.get("max_tokens"),
         )
         new_id = str(uuid.uuid4())
-        await app_ref.state.store.save(
-            new_id, req, resp,
-            session_id=replay_session_id,
-            agent_name=original.get("agent_name"),
-            framework="replay",
-            parent_action_id=original["action_id"],
-            environment=original.get("environment") or "development",
-        )
+        apply_capture_policy(req, resp, _capture_level, _redactor)
+        async with _erasure_lock:
+            if await app_ref.state.store.get(original["action_id"]) is None:
+                raise _ReplayError(404, {"error": "Original call was removed."})
+            await app_ref.state.store.save(
+                new_id, req, resp,
+                session_id=replay_session_id,
+                agent_name=original.get("agent_name"),
+                user_id=original.get("user_id"),
+                framework="replay",
+                parent_action_id=original["action_id"],
+                environment=original.get("environment") or "development",
+            )
         return {
             "action_id": new_id, "model_id": model, "provider": provider,
             "content": resp.content, "tool_calls": resp.tool_calls,
@@ -2711,7 +2772,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         store = request.app.state.store
         calls = (await store.get_run_calls(run_id) if run_id
                  else await store.get_session(session_id))
-        if calls and not (await _scope_for(request, principal)).allows_row(calls[0]):
+        visible = await _scope_for(request, principal)
+        if not visible.allows_calls(calls) or (run_id and not await visible.allows_group(store, "run", run_id)):
             calls = []
         # Replays of replays and metering calls are noise, not steps.
         steps = [c for c in calls if c.get("framework") != "replay"]
@@ -2763,19 +2825,23 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                 job["done"] += 1
             finish_replay(job)
 
+        # Keep progress in memory only while running. Reopen completed
+        # reports from the retained rows so deletion and repricing take
+        # effect without keeping stale response snippets in the process.
+        def _finished(task):
+            app_ref.state.replay_jobs.pop(job_id, None)
+            if not task.cancelled() and task.exception():
+                logger.error("Replay task exited early", exc_info=task.exception())
+
         task = asyncio.create_task(_run_job())
-        task.add_done_callback(lambda t: t.exception())  # surfaced via job status
+        task.add_done_callback(_finished)
         return JSONResponse({"job_id": job_id, "total": job["total"],
                              "provider": provider,
                              "replay_session_id": job["replay_session_id"]},
                             status_code=202)
 
     async def _visible_replay(store, visible, job):
-        if visible.unscoped:
-            return True
-        head = (await store.get_run(job["ref_id"]) if job["scope"] == "run"
-                else await _session_row(store, job["ref_id"]))
-        return head is not None and visible.allows_row(head)
+        return await visible.allows_group(store, job["scope"], job["ref_id"])
 
     def _cached_replay(state, row):
         job = state.replay_jobs.get(row["job_id"])
@@ -2853,10 +2919,12 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             # The token rows are slim (model and counts); place the target
             # itself, whichever kind it is.
             store = request.app.state.store
-            head = (await _session_row(store, value.strip()) if field == "session_id"
-                    else await store.get_run(value.strip()) if field == "run_id"
-                    else await store.get(value.strip()))
-            if head is None or not visible.allows_row(head):
+            if field == "action_id":
+                head = await store.get(value.strip())
+                allowed = head is not None and visible.allows_row(head)
+            else:
+                allowed = await visible.allows_group(store, field.removesuffix("_id"), value.strip())
+            if not allowed:
                 rows = []
         if not rows:
             raise HTTPException(status_code=404, detail=f"no calls for {field}={value}")
@@ -2969,10 +3037,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         From hooks today; from telemetry and transcripts as they arrive."""
         principal = await _require(request, ROLE_VIEWER)
         scope = await _scope_for(request, principal)
-        if not scope.unscoped:
-            head = await _session_row(request.app.state.store, session_id)
-            if head is None or not scope.allows_row(head):
-                raise HTTPException(status_code=404, detail="session_id not found")
+        if not await scope.allows_group(request.app.state.store, "session", session_id):
+            raise HTTPException(status_code=404, detail="session_id not found")
         events = await request.app.state.store.get_agent_events(session_id)
         return JSONResponse(events)
 
@@ -2987,12 +3053,12 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         store = request.app.state.store
         calls = await store.get_session(session_id)
         scope = await _scope_for(request, principal)
-        if calls and not scope.allows_row(calls[0]):
+        if not scope.allows_calls(calls):
             raise HTTPException(status_code=404, detail="session_id not found")
         events = await store.get_agent_events(session_id)
         if not calls and not events:
             raise HTTPException(status_code=404, detail="session_id not found")
-        if not calls and not scope.unscoped:
+        if not calls and not scope.allows_row({"session_id": session_id}):
             raise HTTPException(status_code=404, detail="session_id not found")
         tools = await store.get_tool_executions(session_id)
         return JSONResponse(build_steps(calls, events, tools))
@@ -3003,10 +3069,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         tool call with the result fed back in the following LLM call."""
         principal = await _require(request, ROLE_VIEWER)
         scope = await _scope_for(request, principal)
-        if not scope.unscoped:
-            head = await _session_row(request.app.state.store, session_id)
-            if head is None or not scope.allows_row(head):
-                raise HTTPException(status_code=404, detail="session_id not found")
+        if not await scope.allows_group(request.app.state.store, "session", session_id):
+            raise HTTPException(status_code=404, detail="session_id not found")
         tools = await request.app.state.store.get_tool_executions(session_id)
         return JSONResponse(tools)
 
@@ -3016,9 +3080,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         when status is 'complete' (completion promise seen) or on budget."""
         principal = await _require(request, ROLE_VIEWER)
         store = request.app.state.store
-        run = await store.get_run(run_id)
-        if run is None or not (await _scope_for(request, principal)).allows_row(run):
-            raise HTTPException(status_code=404, detail="run not found")
+        run = await _run_in_scope(request, principal, run_id)
         ended = await store.get_run_end_markers([run["run_id"]])
         # #76 — the detail view must know the run's custom name too, or a
         # renamed run reads as two different runs (tile vs header).
@@ -3078,15 +3140,15 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
     @app.delete("/api/sessions/{session_id}")
     async def delete_session(session_id: str, request: Request) -> JSONResponse:
         principal = await _require(request, ROLE_EDITOR)
+        await _flush_prior_captures()
         _visible = await _scope_for(request, principal)
-        if not _visible.unscoped:
-            _head = await _session_row(request.app.state.store, session_id)
-            if not _visible.allows_row(_head or {"session_id": session_id}):
-                raise HTTPException(status_code=404, detail="session_id not found")
+        if not await _visible.allows_group(request.app.state.store, "session", session_id):
+            raise HTTPException(status_code=404, detail="session_id not found")
         # Record before the effect: under AGENTICLEDGER_AUDIT_STRICT an
         # unrecordable deletion must not happen. The count is in the reply.
         await _audit(principal, request, "delete_session", session_id, "requested")
-        counts = await request.app.state.store.delete_sessions([session_id])
+        async with _erasure_lock:
+            counts = await request.app.state.store.delete_sessions([session_id])
         if not any(counts.values()):
             raise HTTPException(status_code=404, detail="session_id not found")
         return JSONResponse({"deleted": counts["calls_deleted"], **counts})
@@ -3097,8 +3159,10 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         principal = await _require(request, ROLE_ADMIN)
         if principal.projects is not None:
             raise HTTPException(status_code=403, detail="User erasure requires an unscoped admin")
+        await _flush_prior_captures()
         await _audit(principal, request, "erase_user", user_id, "requested")
-        counts = await request.app.state.store.delete_user_records(user_id)
+        async with _erasure_lock:
+            counts = await request.app.state.store.delete_user_records(user_id)
         return JSONResponse({"deleted": counts["calls_deleted"], **counts})
 
     @app.get("/api/audit")
@@ -3141,9 +3205,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                 kind, target = r.get("target_kind"), r.get("target_id")
                 if not target:
                     continue   # fleet-wide events are not a scoped person's business
-                head = (await request.app.state.store.get_run(target) if kind == "run"
-                        else await _session_row(request.app.state.store, target))
-                if head is not None and scope.allows_row(head):
+                if kind in ("run", "session") and await scope.allows_group(request.app.state.store, kind, target):
                     kept.append(r)
             rows = kept
         return JSONResponse({
@@ -3358,7 +3420,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
     async def session(session_id: str, request: Request) -> JSONResponse:
         principal = await _require(request, ROLE_VIEWER)
         records = await request.app.state.store.get_session(session_id)
-        if not records or not (await _scope_for(request, principal)).allows_row(records[0]):
+        if not records or not (await _scope_for(request, principal)).allows_calls(records):
             raise HTTPException(status_code=404, detail="session_id not found")
         await _audit(principal, request, "view_session", session_id)
         return JSONResponse(records)
@@ -3369,7 +3431,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
     async def export_json(session_id: str, request: Request) -> Response:
         principal = await _require(request, ROLE_VIEWER)
         calls = await request.app.state.store.get_session(session_id)
-        if not calls or not (await _scope_for(request, principal)).allows_row(calls[0]):
+        if not calls or not (await _scope_for(request, principal)).allows_calls(calls):
             raise HTTPException(status_code=404, detail="session_id not found")
         await _audit(principal, request, "export_session", session_id)
         export = build_export(session_id, calls)
@@ -3384,7 +3446,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
     async def export_report(session_id: str, request: Request) -> HTMLResponse:
         principal = await _require(request, ROLE_VIEWER)
         calls = await request.app.state.store.get_session(session_id)
-        if not calls or not (await _scope_for(request, principal)).allows_row(calls[0]):
+        if not calls or not (await _scope_for(request, principal)).allows_calls(calls):
             raise HTTPException(status_code=404, detail="session_id not found")
         await _audit(principal, request, "export_report", session_id)
         export = build_export(session_id, calls)
@@ -3490,7 +3552,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         for call in extract_otlp_calls(payload):
             meta = call["meta"]
             status_code = meta.pop("status_code", 200)
-            error_detail = meta.pop("error_detail", None)
+            error_detail = captured_error(meta.pop("error_detail", None), _capture_level, _redactor)
             try:
                 await store.save(
                     call["action_id"], call["req"], call["resp"],
@@ -3514,6 +3576,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         # keeps its parent links, so the timeline shows what the exporter saw.
         spans = extract_otlp_spans(payload)
         if spans:
+            apply_event_policy(spans, _capture_level, _redactor)
             with suppress(Exception):
                 await store.save_agent_events(spans)
         return _otlp_ack(request)
@@ -3543,7 +3606,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                     for call in extract_otlp_api_requests(payload):
                         meta = call["meta"]
                         status_code = meta.pop("status_code", 200)
-                        error_detail = meta.pop("error_detail", None)
+                        error_detail = captured_error(meta.pop("error_detail", None),
+                                                      _capture_level, _redactor)
                         try:
                             await store.save(call["action_id"], call["req"], call["resp"],
                                              status_code=status_code,
@@ -3579,6 +3643,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         if event is None:
             return Response(status_code=200)
         try:
+            apply_event_policy([event], _capture_level, _redactor)
             await request.app.state.store.save_agent_events([event])
         except Exception as exc:  # recording must never fail the agent
             logger.warning("agent event not recorded: %s", exc)

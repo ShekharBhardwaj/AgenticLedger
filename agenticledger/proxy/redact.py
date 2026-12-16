@@ -139,6 +139,8 @@ def apply_capture_policy(req, resp, level: str, redactor: Optional[Redactor]) ->
 
     if redactor is not None and redactor.enabled:
         req.messages = redactor.scrub(req.messages)
+        if req.tools:
+            req.tools = redactor.scrub(req.tools)
         if req.system_prompt:
             req.system_prompt = redactor.redact_text(req.system_prompt)
         if req.tool_results:
@@ -149,6 +151,36 @@ def apply_capture_policy(req, resp, level: str, redactor: Optional[Redactor]) ->
             resp.tool_calls = redactor.scrub(resp.tool_calls)
         if resp.thinking:
             resp.thinking = redactor.redact_text(resp.thinking)
+
+
+def apply_event_policy(events, level: str, redactor: Optional[Redactor]) -> None:
+    """Hook details can include prompts and replies. OTLP attributes can
+    include arbitrary text. Keep event IDs, names, outcomes and timing."""
+    for event in events:
+        for key in ("tool_input", "tool_response", "reason", "cwd", "detail"):
+            value = event.get(key)
+            if level == CAPTURE_METADATA:
+                event[key] = None
+            elif value and redactor is not None:
+                # Decode escaped text and keep the stored detail valid JSON.
+                event[key] = (json.dumps(redactor.scrub(json.loads(value))) if key == "detail"
+                              else redactor.redact_text(value))
+
+
+def captured_error(detail: Optional[str], level: str, redactor: Optional[Redactor]) -> Optional[str]:
+    """Preserve the status categories used by reports. Provider error
+    messages and span attributes can echo arbitrary request content."""
+    if not detail:
+        return detail
+    if level == CAPTURE_METADATA:
+        if detail.startswith("budget_warning:") and "; stream_error:" in detail:
+            return "budget_warning: omitted; stream_error: omitted"
+        category = detail.partition(":")[0]
+        if category in {"transient", "probe", "upstream_unreachable", "budget_warning",
+                        "partial", "blocked", "stream_error"}:
+            return f"{category}: omitted"
+        return None
+    return redactor.redact_text(detail) if redactor else detail
 
 
 def apply_tool_execution_policy(executions, level: str, redactor: Optional[Redactor]):

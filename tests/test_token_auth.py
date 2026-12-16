@@ -335,3 +335,12 @@ def test_any_key_works_through_any_header(proxy, monkeypatch):
                       headers={"x-agenticledger-api-key": viewer}).status_code == 200
     with client.websocket_connect("/ws", headers={"x-agenticledger-token": "master-key"}):
         pass  # handshake accepted
+
+
+def test_ingest_only_token_cannot_open_live_read_socket(proxy, monkeypatch):
+    monkeypatch.setenv("AGENTICLEDGER_API_KEY", "master-key")
+    client = proxy()
+    token = _mint(client, "capture", "ingest")
+    with pytest.raises(WebSocketDisconnect) as exc, client.websocket_connect("/ws", headers=_bearer(token)):
+        pytest.fail("ingest role must not read live events")
+    assert exc.value.code == 1008

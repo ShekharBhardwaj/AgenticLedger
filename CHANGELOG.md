@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Recovery, retention and project access
+- Retention commits as a unit. Deletions wait for earlier queued captures
+  and remove linked tool data and replay copies. Replays inherit the original
+  user ID and capture policy. Completed reports reopen from retained records.
+- Restricted viewers must have access to every call in an aggregate. Scoped
+  live updates refresh authorized data without sending call details.
+- Readiness checks detect an unavailable ledger. Recovery tests cover
+  interrupted writes, migration, restores, provider outages and reconnects.
+
 ### Financial accuracy
 - Call details now show the effective model, usage, rate source and price.
   Unknown costs remain distinct from free calls. Reports, exports, replay

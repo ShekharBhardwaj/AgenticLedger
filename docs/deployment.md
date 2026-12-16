@@ -104,6 +104,29 @@ curl -fsS http://127.0.0.1:8000/readyz
 
 ---
 
+## Test a restore before upgrading
+
+Keep backups on restricted storage. For SQLite, use the online backup command
+above, check the copy with `sqlite3 ledger-backup.db "PRAGMA integrity_check;"`
+and point a separate proxy at the copy. For PostgreSQL, use a new empty
+restore database with a separate DSN. The following example assumes the two
+DSNs are configured locally.
+
+```sh
+pg_dump --format=custom --file=ledger.dump "$SOURCE_DSN"
+pg_restore --exit-on-error --single-transaction --no-owner --dbname="$RESTORE_DSN" ledger.dump
+```
+
+Start the candidate against the restored copy with retention disabled.
+Check a known call, its pricing evidence, project, replay and tool history.
+Write a synthetic trace, restart and confirm both old and new records.
+Reapply erasures made after the backup before serving restored data.
+
+Readiness queries the calls table. During an outage, a proxy can still
+forward requests and fail to record them. Monitor capture drops and reconcile
+with the provider. A restart can lose pending asynchronous captures. Use
+synchronous capture where that tradeoff is unacceptable.
+
 ## Getting the artifacts
 
 | Channel | Name | Notes |

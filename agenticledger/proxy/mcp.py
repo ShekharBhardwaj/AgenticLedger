@@ -272,7 +272,9 @@ async def _call_tool(id_: Any, params: dict, store, scope=None) -> dict:
 
     if name == "list_sessions":
         limit = max(1, min(int(args.get("limit", 20)), 100))
-        sessions = [r for r in await store.list_sessions(limit=limit) if allows(r)]
+        sessions = await store.list_sessions(limit=limit)
+        if scope is not None:
+            sessions = await scope.keep_groups(store, "session", sessions)
         return (_ok(id_, _text_content(json.dumps(sessions, indent=2, default=str))))
 
     if name == "explain":
@@ -289,7 +291,7 @@ async def _call_tool(id_: Any, params: dict, store, scope=None) -> dict:
         if not session_id:
             return (_err(id_, -32602, "session_id is required"))
         records = await store.get_session(session_id)
-        if records and not allows(records[0]):
+        if not all(allows(r) for r in records):
             records = []
         if not records:
             return (_err(id_, -32602, f"No records found for session_id {session_id!r}"))
@@ -302,7 +304,10 @@ async def _call_tool(id_: Any, params: dict, store, scope=None) -> dict:
         if not query:
             return (_err(id_, -32602, "query is required"))
         limit = max(1, min(int(args.get("limit", 20)), 100))
-        results = [r for r in await store.search(query, limit=limit) if allows(r)]
+        if scope is not None and not scope.unscoped:
+            results = await store.search(query, limit=limit, projects=scope.projects)
+        else:
+            results = await store.search(query, limit=limit)
         if not results:
             return (_ok(id_, _text_content(f"No results found for query {query!r}")))
         if not args.get("include_messages"):
@@ -311,7 +316,9 @@ async def _call_tool(id_: Any, params: dict, store, scope=None) -> dict:
 
     if name == "list_runs":
         limit = max(1, min(int(args.get("limit", 20)), 100))
-        raw = [r for r in await store.list_runs(limit=limit) if allows(r)]
+        raw = await store.list_runs(limit=limit)
+        if scope is not None:
+            raw = await scope.keep_groups(store, "run", raw)
         ended = await store.get_run_end_markers([r["run_id"] for r in raw])
         stopped = set((await store.get_labels("stopped")).keys())
         runs = [_run_status(r, ended_at=ended.get(r["run_id"]),
@@ -323,7 +330,7 @@ async def _call_tool(id_: Any, params: dict, store, scope=None) -> dict:
         if not run_id:
             return (_err(id_, -32602, "run_id is required"))
         run = await store.get_run(run_id)
-        if run is None or not allows(run):
+        if run is None or (scope is not None and not await scope.keep_groups(store, "run", [run])):
             return (_err(id_, -32602, f"No run found for run_id {run_id!r}"))
         ended = await store.get_run_end_markers([run_id])
         stopped = set((await store.get_labels("stopped")).keys())

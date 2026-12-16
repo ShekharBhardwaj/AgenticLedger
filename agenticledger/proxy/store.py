@@ -24,7 +24,7 @@ from collections.abc import AsyncIterator
 from functools import cache
 from typing import Any, Optional
 
-from .history import Cursor, History, history_sql
+from .history import Cursor, History, hidden_members, history_sql
 from .normalize import CanonicalRequest, CanonicalResponse
 from .pricing import has_price, price_evidence
 
@@ -153,18 +153,19 @@ def _search_sql(query: str, limit: int, *, pg: bool, filters: dict, projects) ->
             continue
         needle = bind(filters[key].casefold())
         column = f"{kind}_id"
-        names = (f"SELECT l.ref_id FROM labels l WHERE l.scope = '{kind}' "
-                 f"AND {contains('l.name', needle)}")
+        names = (f"SELECT label.ref_id FROM labels label WHERE label.scope = '{kind}' "
+                 f"AND {contains('label.name', needle)}")
         if projects is not None:
             # Only matching labels need their parent's aggregate filing keys.
             # This subquery is independent of the outer calls, even when many
             # matches share a parent. Equalities use the session/run indexes.
-            parent = f"FROM llm_calls x WHERE x.{column} = l.ref_id"
+            parent = f"FROM llm_calls x WHERE x.{column} = label.ref_id"
             filing = binding(f"(SELECT MAX(x.app_id) {parent})")
             if kind == "session":
                 filing += f""", (SELECT h.project FROM labels h WHERE h.scope = 'run'
                                  AND h.ref_id = (SELECT MAX(x.run_id) {parent}))"""
-            names += f" AND COALESCE(l.project, {filing}) {allowed}"
+            hidden = hidden_members(kind, "= label.ref_id", allowed)
+            names += f" AND COALESCE(label.project, {filing}) {allowed} AND NOT EXISTS ({hidden})"
         where.append(f"({contains(f'c.{column}', needle)} OR c.{column} IN ({names}))")
 
     fields = ["content", "agent_name", "user_id", "system_prompt",
@@ -199,6 +200,8 @@ _HISTORY_INDEXES = (
     "ON llm_calls(session_id, timestamp) WHERE session_id IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS llm_calls_run_time_idx "
     "ON llm_calls(run_id, timestamp, iteration) WHERE run_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS llm_calls_replay_parent_idx "
+    "ON llm_calls(parent_action_id) WHERE framework = 'replay'",
     "CREATE INDEX IF NOT EXISTS labels_binding_idx "
     "ON labels(scope, name, updated_at DESC, ref_id DESC)",
     # The composite index also covers lookups by session alone.
@@ -243,24 +246,45 @@ _SESSION_FILING_KEYS = """
 """
 
 
+def _retention_deletes(*, pg: bool) -> dict[str, str]:
+    """A tool result can arrive well after the call that supplied its arguments.
+    Expire that copy with either parent. OTLP-only rows use their own time."""
+    seconds = "$1" if pg else "?1"  # tool timestamps are unix seconds on both stores
+    cutoff = "to_timestamp($1)" if pg else seconds
+    expired = f"SELECT action_id FROM llm_calls WHERE timestamp < {cutoff}"
+    return {
+        "tools_deleted": f"DELETE FROM tool_executions WHERE timestamp < {seconds} "
+                         f"OR issued_by_action_id IN ({expired}) OR resolved_by_action_id IN ({expired})",
+        "events_deleted": f"DELETE FROM agent_events WHERE timestamp < {cutoff}",
+        "calls_deleted": f"DELETE FROM llm_calls WHERE timestamp < {cutoff}",
+    }
+
+
 def _record_deletes(*, user: bool, pg: bool) -> dict[str, str]:
     """Statements in dependency order. Only action links establish
     ownership of a tool execution when several users share a session."""
-    if user:
-        param = "$1" if pg else "?1"
-        actions = f"SELECT action_id FROM llm_calls WHERE user_id = {param}"
-        return {
-            "tools_deleted": f"DELETE FROM tool_executions WHERE issued_by_action_id IN ({actions}) "
-                             f"OR resolved_by_action_id IN ({actions})",
-            "calls_deleted": f"DELETE FROM llm_calls WHERE user_id = {param}",
-        }
-    # A single array parameter keeps large purges below DB parameter limits.
-    match = "session_id = ANY($1::text[])" if pg else "session_id IN (SELECT value FROM json_each(?))"
-    return {
-        "tools_deleted": f"DELETE FROM tool_executions WHERE {match}",
-        "events_deleted": f"DELETE FROM agent_events WHERE {match}",
-        "calls_deleted": f"DELETE FROM llm_calls WHERE {match}",
-    }
+    # Never follow ordinary agent handoffs. Replay copies created before
+    # user attribution have no user_id. A newer copy has the same owner.
+    param = "$1" if pg else "?1"
+    sessions = ("session_id = ANY($1::text[])" if pg else
+                "session_id IN (SELECT value FROM json_each(?1))")
+    match = f"user_id = {param}" if user else sessions
+    actions = f"""
+        WITH RECURSIVE owned(action_id, user_id) AS (
+            SELECT action_id, user_id FROM llm_calls WHERE {match}
+            UNION
+            SELECT r.action_id, o.user_id FROM llm_calls r
+            JOIN owned o ON r.parent_action_id = o.action_id
+            WHERE r.framework = 'replay' AND (r.user_id IS NULL OR r.user_id = o.user_id)
+        ) SELECT action_id FROM owned"""
+    tools = f"issued_by_action_id IN ({actions}) OR resolved_by_action_id IN ({actions})"
+    if not user:
+        tools += f" OR {sessions}"
+    statements = {"tools_deleted": f"DELETE FROM tool_executions WHERE {tools}"}
+    if not user:
+        statements["events_deleted"] = f"DELETE FROM agent_events WHERE {sessions}"
+    statements["calls_deleted"] = f"DELETE FROM llm_calls WHERE action_id IN ({actions})"
+    return statements
 
 
 # Per-iteration projection for the Loop Lens iteration ribbon.
@@ -366,7 +390,7 @@ def _repriced_calls(rows, price) -> list[tuple]:
     return updates
 
 
-def _report_sessions_sql(*, pg: bool, totals: bool, scoped: bool) -> str:
+def _report_sessions_sql(*, pg: bool, totals: bool, scoped: bool, projects=None) -> str:
     # A scoped export resolves the same filing keys but has no projects table.
     extra = f"""
         , COUNT(*) AS call_count,
@@ -375,10 +399,16 @@ def _report_sessions_sql(*, pg: bool, totals: bool, scoped: bool) -> str:
           {_ERROR_COUNT_SQL} AS error_count,
           SUM(CASE WHEN error_detail LIKE 'blocked:%' THEN 1 ELSE 0 END) AS blocked_count
     """ if totals else ""
+    having = ""
+    if projects is not None:
+        allowed = (f"= ANY(${3 if scoped else 2}::text[])" if pg else
+                   "IN (SELECT value FROM json_each(?))")
+        hidden = hidden_members("session", "= llm_calls.session_id", allowed)
+        having = f"HAVING NOT EXISTS ({hidden})"
     return f"""
         SELECT session_id, MAX(app_id) AS app_id, MAX(run_id) AS run_id {extra}
         FROM llm_calls WHERE {_report_where(pg, scoped)} AND session_id IS NOT NULL
-        GROUP BY session_id"""
+        GROUP BY session_id {having}"""
 
 
 def _report_queries(*, pg: bool, scoped: bool, tz_offset_minutes: int, models_only: bool):
@@ -746,8 +776,12 @@ class Store(ABC):
         ...
 
     @abstractmethod
+    async def hidden_groups(self, kind: str, refs: list[str], projects) -> set[str]:
+        """Subset of the requested groups with at least one out-of-scope call."""
+
+    @abstractmethod
     def iter_report_sessions(self, since_ts: float, *, totals: bool,
-                             session_ids: Optional[list[str]] = None) -> AsyncIterator[dict]:
+                             session_ids: Optional[list[str]] = None, projects=None) -> AsyncIterator[dict]:
         """Windowed filing keys, optionally with call, spend and error totals."""
 
     async def get_session_totals(self, since_ts: float) -> list[dict[str, Any]]:
@@ -1386,13 +1420,17 @@ class _SqliteStore(Store):
     async def save_tool_executions(self, executions: list[dict[str, Any]]) -> None:
         if not executions:
             return
+        # A delayed tool result must not recreate arguments after erasure.
+        # Standalone telemetry has no parent IDs and is still accepted.
         await self._db.executemany(
             """
             INSERT INTO tool_executions
                 (tool_call_id, tool_name, arguments, issued_by_action_id,
                  resolved_by_action_id, session_id, thread_id,
                  latency_ms, is_error, timestamp)
-            VALUES (?,?,?,?,?,?,?,?,?,?)
+            SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10
+            WHERE (?4 IS NULL OR EXISTS (SELECT 1 FROM llm_calls WHERE action_id = ?4))
+              AND (?5 IS NULL OR EXISTS (SELECT 1 FROM llm_calls WHERE action_id = ?5))
             """,
             [
                 (
@@ -1538,10 +1576,19 @@ class _SqliteStore(Store):
         ) as cur:
             return [dict(r) for r in await cur.fetchall()]
 
+    async def hidden_groups(self, kind, refs, projects):
+        ids = "IN (SELECT value FROM json_each(?))"
+        query = f"SELECT DISTINCT * FROM ({hidden_members(kind, ids, ids)}) denied"
+        async with self._db.execute(query, (json.dumps(refs), json.dumps(list(projects)))) as cur:
+            return {row[0] for row in await cur.fetchall()}
+
     async def iter_report_sessions(self, since_ts: float, *, totals: bool,
-                                   session_ids: Optional[list[str]] = None) -> AsyncIterator[dict]:
-        query = _report_sessions_sql(pg=False, totals=totals, scoped=session_ids is not None)
+                                   session_ids: Optional[list[str]] = None, projects=None) -> AsyncIterator[dict]:
+        query = _report_sessions_sql(pg=False, totals=totals, scoped=session_ids is not None,
+                                     projects=projects)
         args = (since_ts,) if session_ids is None else (since_ts, json.dumps(session_ids))
+        if projects is not None:
+            args += (json.dumps(list(projects)),)
         async with self._db.execute(query, args) as cur:
             while rows := await cur.fetchmany(512):
                 for row in rows:
@@ -1793,9 +1840,10 @@ class _SqliteStore(Store):
             return [dict(r) for r in await cur.fetchall()]
 
     async def _delete_records(self, target: str | list[str], *, user: bool) -> dict[str, int]:
-        params = (target if user else json.dumps(target),)
-        statements = _record_deletes(user=user, pg=False)
+        return await self._atomic_delete(_record_deletes(user=user, pg=False),
+                                         target if user else json.dumps(target))
 
+    async def _atomic_delete(self, statements: dict[str, str], target) -> dict[str, int]:
         # This connection is shared with the capture worker. Queue the whole
         # savepoint in one aiosqlite operation so another task's commit cannot
         # split the delete, or be rolled back along with a failed delete.
@@ -1803,7 +1851,7 @@ class _SqliteStore(Store):
             conn = self._db._conn
             conn.execute("SAVEPOINT erase_records")
             try:
-                return {key: conn.execute(sql, params).rowcount for key, sql in statements.items()}
+                return {key: conn.execute(sql, (target,)).rowcount for key, sql in statements.items()}
             except Exception:
                 conn.execute("ROLLBACK TO erase_records")
                 raise
@@ -1847,7 +1895,9 @@ class _SqliteStore(Store):
         return {r["session_id"]: r["n"] for r in rows}
 
     async def ping(self) -> None:
-        await self._db.execute("SELECT 1")
+        # A constant SELECT succeeds even while the database is exclusively locked.
+        async with self._db.execute("SELECT 1 FROM llm_calls LIMIT 1") as cur:
+            await cur.fetchone()
 
     async def create_token(self, token_id, name, token_hash, role, created_at, expires_at,
                            budget_daily=None, policy=None) -> None:
@@ -1886,15 +1936,8 @@ class _SqliteStore(Store):
         return updated
 
     async def purge_older_than(self, cutoff_ts: float) -> int:
-        async with self._db.execute(
-            "DELETE FROM llm_calls WHERE timestamp < ?", (cutoff_ts,)
-        ) as cur:
-            deleted = cur.rowcount
-        # Retention bounds the whole record, not only the model calls.
-        await self._db.execute("DELETE FROM agent_events WHERE timestamp < ?", (cutoff_ts,))
-        await self._db.execute("DELETE FROM tool_executions WHERE timestamp < ?", (cutoff_ts,))
-        await self._db.commit()
-        return deleted
+        counts = await self._atomic_delete(_retention_deletes(pg=False), cutoff_ts)
+        return counts["calls_deleted"]
 
     async def upsert_person(self, issuer, subject, *, email, name, role, groups, projects, now):
         async with self._db.execute(
@@ -2207,7 +2250,7 @@ class _PostgresStore(Store):
             # precision. Both migrations are no-ops when already applied.
             if await conn.fetchval(
                 "SELECT data_type FROM information_schema.columns "
-                "WHERE table_name = 'llm_calls' AND column_name = 'action_id'"
+                "WHERE table_schema = current_schema() AND table_name = 'llm_calls' AND column_name = 'action_id'"
             ) != "text":
                 await conn.execute("ALTER TABLE llm_calls ALTER COLUMN action_id TYPE TEXT")
             for statement in _REPLAY_SCHEMA:
@@ -2227,7 +2270,7 @@ class _PostgresStore(Store):
             # rewrite on already-migrated databases.
             session_type = await conn.fetchval(
                 "SELECT data_type FROM information_schema.columns "
-                "WHERE table_name = 'llm_calls' AND column_name = 'session_id'"
+                "WHERE table_schema = current_schema() AND table_name = 'llm_calls' AND column_name = 'session_id'"
             )
             if session_type == "uuid":
                 await conn.execute(
@@ -2524,7 +2567,9 @@ class _PostgresStore(Store):
                     (tool_call_id, tool_name, arguments, issued_by_action_id,
                      resolved_by_action_id, session_id, thread_id,
                      latency_ms, is_error, timestamp)
-                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+                SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10
+                WHERE ($4::text IS NULL OR EXISTS (SELECT 1 FROM llm_calls WHERE action_id = $4))
+                  AND ($5::text IS NULL OR EXISTS (SELECT 1 FROM llm_calls WHERE action_id = $5))
                 """,
                 [
                     (
@@ -2676,11 +2721,19 @@ class _PostgresStore(Store):
             )
         return [_pg_plain(r) for r in rows]
 
+    async def hidden_groups(self, kind, refs, projects):
+        query = hidden_members(kind, "= ANY($1::text[])", "= ANY($2::text[])")
+        rows = await self._pool.fetch(f"SELECT DISTINCT * FROM ({query}) denied", refs, list(projects))
+        return {row[0] for row in rows}
+
     async def iter_report_sessions(self, since_ts: float, *, totals: bool,
-                                   session_ids: Optional[list[str]] = None) -> AsyncIterator[dict]:
+                                   session_ids: Optional[list[str]] = None, projects=None) -> AsyncIterator[dict]:
         since = _dt.datetime.fromtimestamp(since_ts, tz=_dt.timezone.utc)
-        query = _report_sessions_sql(pg=True, totals=totals, scoped=session_ids is not None)
+        query = _report_sessions_sql(pg=True, totals=totals, scoped=session_ids is not None,
+                                     projects=projects)
         args = (since,) if session_ids is None else (since, session_ids)
+        if projects is not None:
+            args += (list(projects),)
         async with self._pool.acquire() as conn, conn.transaction():
             async for row in conn.cursor(query, *args, prefetch=512):
                 yield _pg_plain(row)
@@ -2920,7 +2973,9 @@ class _PostgresStore(Store):
             return [_pg_plain(r) for r in await conn.fetch(_SESSION_FILING_KEYS)]
 
     async def _delete_records(self, target: str | list[str], *, user: bool) -> dict[str, int]:
-        statements = _record_deletes(user=user, pg=True)
+        return await self._atomic_delete(_record_deletes(user=user, pg=True), target)
+
+    async def _atomic_delete(self, statements: dict[str, str], target) -> dict[str, int]:
         counts = {}
         async with self._pool.acquire() as conn, conn.transaction(isolation="repeatable_read"):
             for key, sql in statements.items():
@@ -2962,7 +3017,7 @@ class _PostgresStore(Store):
 
     async def ping(self) -> None:
         async with self._pool.acquire() as conn:
-            await conn.fetchval("SELECT 1")
+            await conn.fetchval("SELECT 1 FROM llm_calls LIMIT 1")
 
     async def create_token(self, token_id, name, token_hash, role, created_at, expires_at,
                            budget_daily=None, policy=None) -> None:
@@ -3000,14 +3055,8 @@ class _PostgresStore(Store):
         return int(result.split()[-1])  # "UPDATE N"
 
     async def purge_older_than(self, cutoff_ts: float) -> int:
-        async with self._pool.acquire() as conn:
-            result = await conn.execute(
-                "DELETE FROM llm_calls WHERE timestamp < to_timestamp($1)", cutoff_ts
-            )
-            await conn.execute("DELETE FROM agent_events WHERE timestamp < to_timestamp($1)", cutoff_ts)
-            # tool_executions keeps unix seconds (DOUBLE PRECISION), not TIMESTAMPTZ.
-            await conn.execute("DELETE FROM tool_executions WHERE timestamp < $1", cutoff_ts)
-        return int(result.split()[-1])  # "DELETE N"
+        counts = await self._atomic_delete(_retention_deletes(pg=True), cutoff_ts)
+        return counts["calls_deleted"]
 
     async def upsert_person(self, issuer, subject, *, email, name, role, groups, projects, now):
         scope = json.dumps(list(projects)) if projects is not None else None

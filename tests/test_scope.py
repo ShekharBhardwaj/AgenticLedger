@@ -230,3 +230,81 @@ def test_keys_and_the_open_dashboard_stay_unscoped(proxy):
     me = client.get("/api/whoami").json()
     assert me["source"] == "open" and me.get("projects") is None
     assert client.get("/session/open").status_code == 200
+
+
+def test_mixed_groups_check_all_calls_and_explicit_session_filing(world):
+    client, idp_client, _ = world
+    same = {"sec-fetch-site": "same-origin"}
+    sign_in(client, idp_client, "alice")
+    assert client.put("/api/labels/run/run-0", json={"project": "beta"}, headers=same).is_success
+    for parent in ("run/run-alpha", "session/split"):
+        assert client.put(f"/api/labels/{parent}", json={"name": "shared-label"}, headers=same).is_success
+    for sid, rid in (("split", "run-alpha"), ("split", "run-0"), ("s-beta", "run-alpha")):
+        assert client.post("/v1/chat/completions", json={
+            "model": "gpt-4o", "messages": [{"role": "user", "content": "mixed"}]},
+            headers={"x-agenticledger-session-id": sid, "x-agenticledger-run-id": rid}).is_success
+    client.cookies.clear()
+    client = _erin(world)
+
+    # The first call and MAX(run_id) both belong to alpha. One member of
+    # the trace belongs to beta. A distinct beta trace also shares the run.
+    assert client.get("/api/sessions").headers["x-total-count"] == "2"
+    assert client.get("/api/runs").headers["x-total-count"] == "0"
+    assert client.get("/api/reports").json()["totals"]["call_count"] == 2
+    for url in ("/session/split", "/export/split", "/export/split/report",
+                "/api/sessions/split/tools", "/api/sessions/split/events", "/api/traces/split/steps",
+                "/api/whatif?session_id=split&model=gpt-4o", "/api/runs/run-alpha",
+                "/api/runs/run-alpha/calls", "/api/runs/run-alpha/cache-audit"):
+        assert client.get(url).status_code == 404, url
+    for tool, args in (("get_session", {"session_id": "split"}),
+                       ("get_run_status", {"run_id": "run-alpha"})):
+        result = client.post("/mcp", headers=same, json={
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": tool, "arguments": args}}).json()
+        assert "error" in result
+    assert client.delete("/api/sessions/split", headers=same).status_code == 404
+    assert client.delete("/api/projects/alpha?purge=true", headers=same).status_code == 409
+    assert len(client.get("/api/search?q=mixed").json()) == 1
+    for key in ("run", "trace"):
+        assert client.get(f"/api/search?q=mixed&{key}=shared-label").json() == []
+
+    client.cookies.clear()
+    sign_in(client, idp_client, "alice")
+    assert len(client.get("/session/split").json()) == 2
+    for sid in ("split", "s-beta"):
+        assert client.put(f"/api/labels/session/{sid}", json={"project": "alpha"},
+                          headers=same).is_success
+    client.cookies.clear()
+    client = _erin(world)
+    assert len(client.get("/session/split").json()) == 2
+    assert client.get("/api/runs/run-alpha/calls").is_success
+    assert client.get("/api/runs").headers["x-total-count"] == "1"
+    for key in ("run", "trace"):
+        assert len(client.get(f"/api/search?q=mixed&{key}=shared-label").json()) == 2
+
+
+def test_scoped_project_changes_and_event_only_trace(world):
+    client, idp_client, _ = world
+    same = {"sec-fetch-site": "same-origin"}
+    sign_in(client, idp_client, "alice")
+    assert client.post("/v1/hooks/claude-code", json={
+        "session_id": "event", "hook_event_name": "SessionStart"}).is_success
+    assert client.put("/api/labels/session/event", json={"project": "alpha"}, headers=same).is_success
+    client.cookies.clear()
+    client = _erin(world)
+    assert client.get("/api/traces/event/steps").is_success
+    assert client.get("/api/sessions/event/events").json()[0]["event"] == "SessionStart"
+    assert client.post("/api/projects", json={"name": "beta"}, headers=same).status_code == 403
+    assert client.post("/api/projects", json={"name": "alpha", "app_id": "x"},
+                       headers=same).status_code == 403
+    assert client.put("/api/projects/beta", json={"name": "alpha"}, headers=same).status_code == 404
+    assert client.put("/api/projects/alpha", json={"name": "beta"}, headers=same).status_code == 403
+
+
+def test_scoped_socket_uses_refresh_without_other_projects_metadata(world):
+    client = _erin(world)
+    ticket = client.post("/api/ws/ticket", headers={"sec-fetch-site": "same-origin"}).json()["ticket"]
+    with client.websocket_connect(f"/ws?ticket={ticket}") as ws:
+        assert client.post("/v1/hooks/claude-code", json={
+            "session_id": "s-beta", "hook_event_name": "SessionStart"}).is_success
+        assert ws.receive_json() == {"type": "refresh"}
