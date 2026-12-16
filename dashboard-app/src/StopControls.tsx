@@ -8,7 +8,7 @@ import { fmtTime, liveUpdates, resumeAllCalls, stopAllCalls, stopState, StopStat
 function useStopState(): [StopState | null, () => void] {
   const [stop, setStop] = useState<StopState | null>(null);
   const refetch = useCallback(() => { stopState().then(setStop).catch(() => {}); }, []);
-  useEffect(() => { refetch(); return liveUpdates(refetch); }, [refetch]);
+  useEffect(() => { refetch(); return liveUpdates(refetch, undefined, true); }, [refetch]);
   return [stop, refetch];
 }
 

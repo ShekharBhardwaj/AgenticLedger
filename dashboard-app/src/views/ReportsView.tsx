@@ -1,5 +1,5 @@
 import React from "react";
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { downloadReportsCsv, fmtNum, fmtUsd, get, listProjects, liveUpdates, Run } from "../api";
 import { RUN_PREFIX } from "./LabelBits";
 import ProviderMark from "./ProviderMark";
@@ -142,20 +142,34 @@ export default function ReportsView() {
   // Bucket days in the viewer's local timezone (JS offset is minutes behind
   // UTC, the API wants minutes ahead — hence the negation).
   const tzOffset = -new Date().getTimezoneOffset();
-  const refresh = useCallback(() => {
-    get<Report>(`/api/reports?days=${days}&tz_offset_minutes=${tzOffset}`
-                + (project ? `&project=${encodeURIComponent(project)}` : ""))
-      .then(setReport).catch(() => {});
-    listProjects().then((r) => setProjects(r.projects)).catch(() => {});
-    get<Run[]>("/api/runs")
-      .then((runs) => setRunGroups(runs.filter((r) => !r.project).map((r) => r.run_id)))
-      .catch(() => {});
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const url = `/api/reports?days=${days}&tz_offset_minutes=${tzOffset}`
+      + (project ? `&project=${encodeURIComponent(project)}` : "");
+    let pending = false;
+    let queued = false;
+    const refresh = async () => {
+      if (pending) { queued = true; return; }
+      pending = true;
+      do {
+        queued = false;
+        await get<Report>(url, signal)
+          .then((r) => { if (!signal.aborted) setReport(r); }).catch(() => {});
+      } while (queued && !signal.aborted);
+      pending = false;
+    };
+    void refresh();
+    const stop = liveUpdates(refresh);
+    return () => { stop(); controller.abort(); };
   }, [days, tzOffset, project]);
 
   useEffect(() => {
-    refresh();
-    return liveUpdates(refresh);
-  }, [refresh]);
+    listProjects().then((r) => setProjects(r.projects)).catch(() => {});
+    get<Run[]>("/api/runs?limit=50")
+      .then((runs) => setRunGroups(runs.filter((r) => !r.project).map((r) => r.run_id)))
+      .catch(() => {});
+  }, []);
 
   if (!report) return <div className="main"><div className="empty">Loading…</div></div>;
 

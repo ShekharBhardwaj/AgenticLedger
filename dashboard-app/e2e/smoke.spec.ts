@@ -269,21 +269,30 @@ test("the command palette searches the whole ledger and jumps", async ({ page })
   await expect(page.locator(".palette")).toHaveCount(0);
 });
 
-test("the palette finds older runs and traces across multiple history pages", async ({ page }) => {
+test("the palette finds archived metadata without downloading 6,001 rows", async ({ page }) => {
   await page.goto("/app");
   await expect(page.locator(".sidebar .card").first()).toBeVisible();
+  const ids = Array.from({ length: 6001 }, (_, i) => i === 6000 ? "archived" : String(i));
+  const filtered: string[] = [];
   for (const kind of ["runs", "sessions"]) {
     await page.route(`**/api/${kind}?*`, async (route) => {
       const params = new URL(route.request().url()).searchParams;
-      const offset = Number(params.get("offset"));
       const limit = Number(params.get("limit"));
-      const total = 602;
-      const rows = Array.from({ length: Math.min(limit, total - offset) }, (_, i) => {
-        const id = i + offset === total - 1 ? "archived" : String(i + offset);
-        return kind === "runs" ? { run_id: `run-${id}`, call_count: 1 }
-          : { session_id: `trace-${id}`, agent_name: `agent-${id}` };
-      });
-      await route.fulfill({ json: rows, headers: { "X-Total-Count": String(total) } });
+      const text = params.get("q") ?? "";
+      expect(limit).toBe(text ? 6 : 4);
+      expect(params.has("offset") || params.has("cursor")).toBe(false);
+      if (text) {
+        expect(params.get("palette")).toBe("1");
+        filtered.push(kind);
+      }
+      const found = ids.filter((id) => id.includes(text));
+      const rows = found.slice(0, limit).map((id) => kind === "runs"
+        ? { run_id: `run-${id}`, call_count: 1 }
+        : { session_id: `trace-${id}`, agent_name: `agent-${id}` });
+      await route.fulfill({ json: rows, headers: {
+        "X-Total-Count": String(found.length),
+        "X-Palette-Agents": JSON.stringify([{ name: "agent-archived", traces: 99 }]),
+      } });
     });
   }
   await page.keyboard.press("ControlOrMeta+k");
@@ -291,6 +300,85 @@ test("the palette finds older runs and traces across multiple history pages", as
   for (const name of ["run-archived", "trace-archived", "agent-archived"]) {
     await expect(page.locator(".palette-text", { hasText: name })).toBeVisible();
   }
+  await expect(page.locator(".palette-meta", { hasText: "99 traces" })).toBeVisible();
+  expect(filtered.sort()).toEqual(["runs", "sessions"]);
+});
+
+function historyRow(kind: string, index: number, project: string | null = null) {
+  const time = new Date(Date.UTC(2026, 0, 1) + index * 1000).toISOString();
+  return {
+    [kind === "runs" ? "run_id" : "session_id"]: `item-${index}`,
+    status: "ended", call_count: 1, started_at: time, last_call_at: time,
+    total_cost_usd: 0, project, pinned: false,
+  };
+}
+
+for (const kind of ["runs", "sessions"]) {
+  test(`${kind} page past 500 and keep their place when new records arrive`, async ({ page }) => {
+    let total = 6001;
+    let heads = 0;
+    const cursors: string[] = [];
+    const token = (id: number) => `next:${id}?a=1&b=+`;
+    let notify: (() => void) | undefined;
+    await page.routeWebSocket(/\/ws(?:\?.*)?$/, (ws) => {
+      notify = () => ws.send(JSON.stringify({ type: "call", run_id: "other", session_id: "other" }));
+    });
+    await page.route("**/api/projects", (route) => route.fulfill({ json: { projects: ["Archive"] } }));
+    await page.route(`**/api/${kind}?*`, async (route) => {
+      const params = new URL(route.request().url()).searchParams;
+      expect(params.get("limit")).toBe("50");
+      expect(params.has("offset")).toBe(false);
+      const cursor = params.get("cursor");
+      if (params.has("project")) {
+        expect(params.get("project")).toBe("Archive");
+        expect(cursor).toBeNull();
+        return route.fulfill({ json: [historyRow(kind, 1, "Archive")], headers: { "X-Total-Count": "1" } });
+      }
+      if (cursor) cursors.push(cursor);
+      else heads++;
+      const start = cursor ? Number(cursor.match(/:(\d+)/)![1]) : total;
+      const rows = Array.from({ length: 50 }, (_, i) => historyRow(kind, start - i));
+      await route.fulfill({ json: rows, headers: {
+        "X-Total-Count": String(total), "X-Next-Cursor": token(start - rows.length), "X-Next-Offset": "50",
+      } });
+    });
+    await page.goto(kind === "runs" ? "/app#/runs" : "/app#/traces");
+    const cards = page.locator(".sidebar .card-title");
+    await expect(cards).toHaveCount(50);
+    for (let i = 1; i <= 10; i++) {
+      await page.locator(".load-older").click();
+      await expect(cards).toHaveCount((i + 1) * 50);
+    }
+    await expect.poll(() => !!notify).toBe(true);
+    const before = heads;
+    total++;
+    for (let i = 0; i < 30; i++) notify!();
+    await expect(cards).toHaveCount(551);
+    await page.locator(".load-older").click();
+    await expect(cards).toHaveCount(601);
+    expect(heads).toBe(before + 1);
+    expect(cursors).toEqual(Array.from({ length: 11 }, (_, i) => token(6001 - (i + 1) * 50)));
+    expect(await cards.allTextContents()).toEqual(Array.from({ length: 601 }, (_, i) => `item-${total - i}`));
+    await page.locator(".project-filter").selectOption("Archive");
+    await expect(cards).toHaveText(["item-1"]);
+    await expect(page.locator(".load-older")).toHaveCount(0);
+  });
+}
+
+test("phone navigation crosses a page boundary with offset-only history", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.route("**/api/runs?*", (route) => {
+    const offset = new URL(route.request().url()).searchParams.get("offset");
+    const first = { ...historyRow("runs", 2), run_id: "smoke-loop" };
+    const second = { ...historyRow("runs", 1), run_id: "old-batch" };
+    return route.fulfill({ json: offset === "1" ? [first, second] : [first],
+      headers: { "X-Total-Count": "2", "X-Next-Offset": "1" } });
+  });
+  await page.goto("/app#/runs/smoke-loop");
+  await page.locator(".mobile-step").last().click();
+  await expect(page).toHaveURL(/#\/runs\/old-batch$/);
+  await expect(page.locator(".mobile-pos")).toHaveText("2 / 2");
+  await expect(page.locator(".mobile-step").last()).toBeDisabled();
 });
 
 test("the palette applies changing field filters to call text before jumping", async ({ page, request }) => {

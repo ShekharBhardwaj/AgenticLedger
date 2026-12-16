@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Call, fmtUsd, get, getPage, listQuery, plural, Run, Session } from "./api";
+import { AgentMatch, Call, fmtUsd, get, getPage, plural, Run, Session } from "./api";
 import ProviderMark from "./views/ProviderMark";
 
 /** One bar over everything the ledger knows. Cmd+K (Ctrl+K) opens it;
- *  typing narrows runs, traces and agents instantly from the lists the
- *  ledger already serves, and any free text of three or more characters
+ *  the server filters metadata before applying the result limit.
+ *  Any free text of three or more characters
  *  also searches inside the recorded calls themselves. field:value
  *  tokens narrow one field: agent:barcode model:sonnet run:find
  *  project:demo trace:s1. Everything else is matched as plain text.
@@ -65,33 +65,54 @@ function snippet(call: Call, text: string): string {
   return fallback;
 }
 
-// Opening the palette only needs recent rows. Once the user searches,
-// follow the API's total, sharing the pages across keystrokes. New calls
-// can shift the page boundaries, so keep just one row per id.
-function useHistory<T extends Run | Session>(path: string, searching: boolean) {
-  const [rows, setRows] = useState<T[]>([]);
-  const [offset, setOffset] = useState<number | null>(0);
-  const [failed, setFailed] = useState(false);
-  const pending = offset !== null && (offset === 0 || searching);
+// Match against the full ledger without walking its history from the browser.
+// Keep metadata independent of the slower search inside captured calls.
+function useMatches(query: Query) {
+  const [runs, setRuns] = useState<Run[]>([]);
+  const [sessions, setSessions] = useState<Session[]>([]);
+  const [agents, setAgents] = useState<AgentMatch[]>([]);
+  const [calls, setCalls] = useState<Call[]>([]);
+  const [searching, setSearching] = useState(true);
+  const [incomplete, setIncomplete] = useState(false);
+
   useEffect(() => {
-    if (!pending || offset === null || failed) return;
     const controller = new AbortController();
-    const url = path + listQuery(offset === 0 ? 50 : 500, "", `&offset=${offset}`);
-    getPage<T>(url, controller.signal).then(({ items, total }) => {
-      if (controller.signal.aborted) return;
-      setRows((prev) => {
-        const all = new Map<string, T>();
-        for (const row of [...prev, ...items]) {
-          all.set("session_id" in row ? row.session_id : row.run_id, row);
-        }
-        return [...all.values()];
+    const { signal } = controller;
+    const { text, fields } = query;
+    const filtered = !!text || Object.keys(fields).length > 0;
+    setRuns([]); setSessions([]); setAgents([]); setCalls([]);
+    setSearching(true); setIncomplete(false);
+    const t = window.setTimeout(() => {
+      const params = new URLSearchParams({ limit: filtered ? "6" : "4", ...fields });
+      if (filtered) params.set("palette", "1");
+      if (text) params.set("q", text);
+      const requests = [
+        getPage<Session>(`/api/sessions?${params}`, signal).then(({ items, agents }) => {
+          if (signal.aborted) return;
+          setSessions(items.slice(0, 6));
+          if (filtered && !fields.agent) setAgents(agents.slice(0, 4));
+        }),
+      ];
+      if (!fields.agent && !fields.trace && !fields.session) {
+        requests.push(getPage<Run>(`/api/runs?${params}`, signal).then(({ items }) => {
+          if (!signal.aborted) setRuns(items.slice(0, 6));
+        }));
+      }
+      if (text.length >= 3) {
+        const search = new URLSearchParams({ q: text, limit: "8", ...fields });
+        requests.push(get<Call[]>(`/api/search?${search}`, signal).then((matches) => {
+          if (!signal.aborted) setCalls(matches.slice(0, 8));
+        }));
+      }
+      Promise.allSettled(requests).then((results) => {
+        if (signal.aborted) return;
+        setSearching(false);
+        setIncomplete(results.some((r) => r.status === "rejected"));
       });
-      const next = offset + items.length;
-      setOffset(items.length > 0 && next < total ? next : null);
-    }).catch(() => { if (!controller.signal.aborted) setFailed(true); });
-    return () => controller.abort();
-  }, [path, offset, pending, failed]);
-  return { rows, pending: pending && !failed, failed };
+    }, filtered ? 220 : 0);
+    return () => { window.clearTimeout(t); controller.abort(); };
+  }, [query]);
+  return { runs, sessions, agents, calls, searching, incomplete };
 }
 
 export default function CommandPalette({ onClose, onGoTab, onOpenRun, onOpenTrace, onOpenCall }: {
@@ -102,80 +123,27 @@ export default function CommandPalette({ onClose, onGoTab, onOpenRun, onOpenTrac
   onOpenCall: (sessionId: string, actionId: string) => void;
 }) {
   const [raw, setRaw] = useState("");
-  const runs = useHistory<Run>("/api/runs", !!raw.trim());
-  const sessions = useHistory<Session>("/api/sessions", !!raw.trim());
-  const [calls, setCalls] = useState<Call[]>([]);
-  const [callPending, setCallPending] = useState(false);
-  const [callFailed, setCallFailed] = useState(false);
-  const searching = runs.pending || sessions.pending || callPending;
-  const incomplete = runs.failed || sessions.failed || callFailed;
   const [cursor, setCursor] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
   const query = useMemo(() => parseQuery(raw), [raw]);
 
-  // The server applies every field to the matching calls before limiting
-  // the result. A filter change invalidates the previous request too.
-  useEffect(() => {
-    setCalls([]);
-    setCallFailed(false);
-    setCallPending(query.text.length >= 3);
-    if (query.text.length < 3) return;
-    const controller = new AbortController();
-    const t = window.setTimeout(() => {
-      const params = new URLSearchParams({ q: query.text, ...query.fields });
-      get<Call[]>(`/api/search?${params}`, controller.signal)
-        .then((v) => { if (!controller.signal.aborted) setCalls(v.slice(0, 8)); })
-        .catch(() => { if (!controller.signal.aborted) setCallFailed(true); })
-        .finally(() => { if (!controller.signal.aborted) setCallPending(false); });
-    }, 250);
-    return () => { window.clearTimeout(t); controller.abort(); };
-  }, [query]);
+  const { runs, sessions, agents, calls, searching, incomplete } = useMatches(query);
 
   const items = useMemo<Item[]>(() => {
-    const { text, fields } = query;
     const out: Item[] = [];
-
-    const runOk = (r: Run) =>
-      (!fields.run || has(r.run_id, fields.run) || has(r.label, fields.run)) &&
-      (!fields.project || has(r.project, fields.project)) &&
-      (!fields.model || has(r.models, fields.model)) &&
-      !fields.agent && !fields.trace && !fields.session &&
-      (!text || has(r.run_id, text) || has(r.label, text) || has(r.project, text));
-    const traceOk = (s: Session) =>
-      (!fields.trace || has(s.session_id, fields.trace) || has(s.label, fields.trace)) &&
-      (!fields.session || has(s.session_id, fields.session) || has(s.label, fields.session)) &&
-      (!fields.agent || has(s.agent_name, fields.agent)) &&
-      (!fields.model || has(s.model_id, fields.model)) &&
-      (!fields.run || has(s.run_id, fields.run)) &&
-      (!fields.project || has(s.project, fields.project)) &&
-      (!text || has(s.session_id, text) || has(s.label, text) ||
-        has(s.agent_name, text) || has(s.run_id, text));
-
-    if (!raw.trim()) {
-      out.push(...PAGES.map((p) => ({ kind: "page", ...p }) as Item));
-      out.push(...runs.rows.slice(0, 4).map((run) => ({ kind: "run", run }) as Item));
-      out.push(...sessions.rows.slice(0, 4).map((session) => ({ kind: "trace", session }) as Item));
-      return out;
+    if (!Object.keys(query.fields).length) {
+      for (const page of PAGES) {
+        if (!query.text || has(page.label, query.text)) out.push({ kind: "page", ...page });
+      }
     }
-    out.push(...PAGES.filter((p) => !Object.keys(query.fields).length &&
-      has(p.label, text) && text).map((p) => ({ kind: "page", ...p }) as Item));
-    out.push(...runs.rows.filter(runOk).slice(0, 6).map((run) => ({ kind: "run", run }) as Item));
-    const matched = sessions.rows.filter(traceOk);
-    out.push(...matched.slice(0, 6).map((session) => ({ kind: "trace", session }) as Item));
-
-    // Agents the matching traces belong to, as a one-click narrowing.
-    const byAgent = new Map<string, number>();
-    for (const s of matched) if (s.agent_name) byAgent.set(s.agent_name, (byAgent.get(s.agent_name) ?? 0) + 1);
-    if (!query.fields.agent) {
-      out.push(...[...byAgent.entries()]
-        .slice(0, 4)
-        .map(([name, traces]) => ({ kind: "agent", name, traces }) as Item));
-    }
-    out.push(...calls.map((call) => ({ kind: "call", call }) as Item));
+    for (const run of runs) out.push({ kind: "run", run });
+    for (const session of sessions) out.push({ kind: "trace", session });
+    for (const agent of agents) out.push({ kind: "agent", ...agent });
+    for (const call of calls) out.push({ kind: "call", call });
     return out;
-  }, [query, raw, runs.rows, sessions.rows, calls]);
+  }, [query, runs, sessions, agents, calls]);
 
   useEffect(() => { setCursor(0); }, [raw, items.length]);
 

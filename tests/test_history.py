@@ -166,3 +166,69 @@ def test_an_untagged_batch_reaches_loop_lens_at_five_calls(proxy):
     assert client.post("/v1/chat/completions", json=body(4)).status_code == 200
     runs = client.get("/api/runs").json()
     assert len(runs) == 1 and runs[0]["run_id"].startswith("auto-run-") and runs[0]["call_count"] == 5
+
+
+@pytest.mark.parametrize("kind", ["session", "run"])
+def test_large_history_ties_and_live_insert(proxy, kind):
+    """Tie breaker must survive inserts and filters must precede pagination."""
+    client = proxy(handler=lambda r: httpx.Response(200, json=openai_response()))
+    store = client.app.state.store
+
+    async def seed():
+        # Every row has the same activity time, including on Postgres.
+        insert = """INSERT INTO llm_calls
+            (action_id, session_id, run_id, timestamp, model_id, provider, messages, agent_name)
+            SELECT 'a-' || i, 's-' || i, 'r-' || i, {}, 'x', 'openai', '[]', 'bot-' || (i%2)
+            FROM {}"""
+        if hasattr(store, "_pool"):
+            await store._pool.execute(insert.format(
+                "to_timestamp(1700000000.123456)", "generate_series(10000,16000) n(i)"))
+        else:
+            await store._db.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 10000 UNION ALL SELECT i+1 FROM n WHERE i<16000) "
+                + insert.format("1700000000.123456", "n"))
+            await store._db.commit()
+
+    client.portal.call(seed)
+    url, key = f"/api/{kind}s", kind + "_id"
+    prefix = kind[0] + "-"
+    first = client.get(url, params={"limit": 500})
+    assert first.headers["x-total-count"] == "6001"
+    assert first.json()[0][key] == prefix + "16000"
+    ids = [row[key] for row in first.json()]
+    _capture(client, "live", run_id="live")
+    page = first
+    while cursor := page.headers.get("x-next-cursor"):
+        page = client.get(url, params={"limit": 500, "cursor": cursor})
+        assert page.headers["x-total-count"] == "6002"
+        assert int(page.headers["x-offset"]) == len(ids)
+        ids.extend(row[key] for row in page.json())
+    assert ids == [prefix + str(i) for i in range(16000, 9999, -1)]
+    oldest = prefix + "10000"
+    client.put(f"/api/labels/{kind}/{oldest}", json={"name": "Oldest match", "project": "Archive"})
+    hit = client.get(url, params={"q": "oldest", "project": "Archive", "limit": 1})
+    assert hit.headers["x-total-count"] == "1"
+    assert hit.json()[0][key] == oldest
+    empty = client.get(url, params={"offset": 7000})
+    assert empty.json() == [] and empty.headers["x-total-count"] == "6002"
+
+
+def test_palette_combines_filters_and_counts_agents_before_limiting(history):
+    sessions = history.get("/api/sessions", params={
+        "palette": 1, "project": "LPH", "q": "run", "trace": "s-", "limit": 1})
+    assert sessions.headers["x-total-count"] == "2"
+    assert sessions.json()[0]["project_auto"]
+    import json
+    assert json.loads(sessions.headers["x-palette-agents"]) == [{"name": "planner", "traces": 2}]
+    runs = history.get("/api/runs?palette=1&run=GOOd&q=RUN")
+    assert [r["run_id"] for r in runs.json()] == ["run-3"]
+    assert history.get("/api/runs?palette=1&agent=planner").json() == []
+    assert history.get("/api/sessions?palette=1&q=%25").json() == []
+
+
+def test_invalid_and_cross_list_cursors(history):
+    cursor = history.get("/api/runs?limit=1").headers["x-next-cursor"]
+    for url, params in (("/api/runs", {"cursor": "??"}),
+                        ("/api/runs", {"cursor": cursor, "offset": 1}),
+                        ("/api/sessions", {"cursor": cursor})):
+        assert history.get(url, params=params).status_code == 400

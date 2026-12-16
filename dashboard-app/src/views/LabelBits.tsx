@@ -7,8 +7,13 @@ import { IconPicker, LabelMark, Mark, MarkPlaceholder } from "../LabelMarks";
  *  (and, since marks, an icon and a color).
  *  Ids stay stable underneath; the label is just how humans refer to it. */
 
+type SavedLabel = {
+  pinned?: boolean; label?: string | null; project?: string | null;
+  icon?: string | null; color?: string | null;
+};
+
 export function PinButton({ scope, refId, pinned, onSaved }: {
-  scope: "session" | "run"; refId: string; pinned: boolean; onSaved: () => void;
+  scope: "session" | "run"; refId: string; pinned: boolean; onSaved: (patch: SavedLabel) => void;
 }) {
   return (
     <button
@@ -16,7 +21,7 @@ export function PinButton({ scope, refId, pinned, onSaved }: {
       title={pinned ? "Unpin" : "Pin: keeps it at the top of the list"}
       onClick={(e) => {
         e.stopPropagation();
-        setLabel(scope, refId, { pinned: !pinned }).then(onSaved).catch(() => {});
+        setLabel(scope, refId, { pinned: !pinned }).then(() => onSaved({ pinned: !pinned })).catch(() => {});
       }}
     >
       {pinned ? "★" : "☆"}
@@ -27,7 +32,7 @@ export function PinButton({ scope, refId, pinned, onSaved }: {
 export function LabelEditor({ scope, refId, label, project, projects, icon, color, onSaved, onClose }: {
   scope: "session" | "run"; refId: string;
   label: string | null; project: string | null;
-  projects: string[]; onSaved: () => void; onClose: () => void;
+  projects: string[]; onSaved: (patch: SavedLabel) => void; onClose: () => void;
   icon?: string | null; color?: string | null;
 }) {
   // A human-chosen id (agenticledger run <name>, or a caller-set session id)
@@ -46,7 +51,7 @@ export function LabelEditor({ scope, refId, label, project, projects, icon, colo
   const marked = Boolean(mark.icon || mark.color);
   const save = () => {
     setLabel(scope, refId, { name, project: proj, icon: mark.icon ?? "", color: mark.color ?? "" })
-      .then(() => { onSaved(); onClose(); })
+      .then(() => { onSaved({ label: name || null, project: proj || null, ...mark }); onClose(); })
       .catch(() => {});
   };
   return (
@@ -99,7 +104,7 @@ export const RUN_PREFIX = "run:";
  *  matching work — past and future — files itself. */
 export function ProjectFilter({ projects, value, onChange, hasPinned, knownApps, onCreated, sessionCount, runGroups }: {
   projects: string[]; value: string; onChange: (v: string) => void;
-  hasPinned?: boolean; knownApps?: string[]; onCreated?: () => void;
+  hasPinned?: boolean; knownApps?: string[]; onCreated?: (rebound?: boolean) => void;
   sessionCount?: number;   // how many items the current project filter shows
   runGroups?: string[];    // run ids acting as default projects for unfiled work
 }) {
@@ -127,14 +132,14 @@ export function ProjectFilter({ projects, value, onChange, hasPinned, knownApps,
     createProject(name.trim(), appId.trim() || undefined)
       .then(() => {
         setCreating(false); setName(""); setAppId(""); setError(null);
-        onCreated?.();
+        onCreated?.(!!appId.trim());
       })
       .catch((e) => setError(e.message));
   };
 
   return (
     <div className="project-filter-row">
-      {(projects.length > 0 || hasPinned || (runGroups?.length ?? 0) > 0) && (
+      {(value || projects.length > 0 || hasPinned || (runGroups?.length ?? 0) > 0) && (
         <select
           className="project-filter"
           value={value}
@@ -144,6 +149,8 @@ export function ProjectFilter({ projects, value, onChange, hasPinned, knownApps,
           <option value="">all projects</option>
           <option value={STARRED}>★ all starred</option>
           {projects.map((p) => <option key={p} value={p}>{p}</option>)}
+          {value.startsWith(RUN_PREFIX) && !runGroups?.includes(value.slice(RUN_PREFIX.length)) &&
+            <option value={value}>{value.slice(RUN_PREFIX.length)}</option>}
           {(runGroups?.length ?? 0) > 0 && (
             <optgroup label="runs (unfiled work groups under its run)">
               {runGroups!.map((r) => (
@@ -184,7 +191,7 @@ export function ProjectFilter({ projects, value, onChange, hasPinned, knownApps,
             Delete “{value}”? Two very different things:
           </div>
           <button className="link-btn" onClick={() => doDelete(false)}>
-            remove project; its {sessionCount ?? "…"} sessions survive, unfiled
+            remove project; its {sessionCount ?? ""} sessions survive, unfiled
           </button>
           <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
             …or destroy everything under it. Type <b>{value}</b> to unlock:
@@ -198,7 +205,7 @@ export function ProjectFilter({ projects, value, onChange, hasPinned, knownApps,
           <button className="link-btn project-purge"
                   disabled={confirmText !== value}
                   onClick={() => doDelete(true)}>
-            ⚠ permanently delete project AND its {sessionCount ?? "…"} sessions, calls and all
+            ⚠ permanently delete project AND its {sessionCount ?? ""} sessions, calls and all
           </button>
           {error && <div className="key-status warn">{error}</div>}
           <div className="key-actions">

@@ -52,15 +52,8 @@ def _cache_savings(
     return without - actual
 
 
-def build_report(
-    daily: list[dict[str, Any]],
-    models: list[dict[str, Any]],
-    agents: list[dict[str, Any]],
-    days: int,
-    teams: Optional[list[dict[str, Any]]] = None,
-    projects: Optional[list[dict[str, Any]]] = None,
-) -> dict[str, Any]:
-    """Assemble the /api/reports payload from the store's raw aggregates."""
+def add_cache_savings(models: list[dict[str, Any]]) -> None:
+    """Add signed savings to the model rows shared by JSON and CSV."""
     for row in models:
         row["cache_savings_usd"] = _cache_savings(
             row.get("model_id") or "",
@@ -70,6 +63,17 @@ def build_report(
             int(row.get("cache_write_tokens") or 0),
         )
 
+
+def build_report(
+    daily: list[dict[str, Any]],
+    models: list[dict[str, Any]],
+    agents: list[dict[str, Any]],
+    days: int,
+    teams: Optional[list[dict[str, Any]]] = None,
+    projects: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """Assemble the /api/reports payload from the store's raw aggregates."""
+    add_cache_savings(models)
     totals = {
         "total_cost_usd": sum(float(r.get("cost_usd") or 0) for r in daily),
         "call_count": sum(int(r.get("call_count") or 0) for r in daily),

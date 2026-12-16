@@ -16,11 +16,15 @@ import datetime
 import datetime as _dt
 import decimal as _decimal
 import json
+import sys
 import time
 import uuid
 from abc import ABC, abstractmethod
-from typing import Any, Callable, Optional
+from collections.abc import AsyncIterator
+from functools import cache
+from typing import Any, Optional
 
+from .history import Cursor, History, history_sql
 from .normalize import CanonicalRequest, CanonicalResponse
 
 _MIGRATION_COLUMNS = [
@@ -78,44 +82,97 @@ _RUN_AGGREGATE_COLUMNS_PG = _RUN_AGGREGATE_COLUMNS_BASE.format(
     models_agg="STRING_AGG(DISTINCT model_id, ',')")
 
 
-def _search_sql(*, pg: bool, filtered: bool, label_scopes: set[str]) -> str:
-    """Ordinary search returns calls directly. For filtered searches stream
-    just the metadata needed to decide which calls to load. A scoped label
-    lookup needs the parent row's filing keys as in list_runs/list_sessions:
-    a visible call can belong to a run in a different project."""
-    columns = "c.*"
+@cache
+def _pg_casefold_map() -> str:
+    """Older PostgreSQL versions lack Unicode casefold. Send one compact
+    JSONB parameter per filtered query, independent of the ledger size."""
+    return json.dumps({ch: ch.casefold() for ch in map(chr, range(sys.maxunicode + 1))
+                       if ch != ch.casefold()}, ensure_ascii=False, separators=(",", ":"))
+
+
+def _search_sql(query: str, limit: int, *, pg: bool, filters: dict, projects) -> tuple[str, list]:
+    """Filter and limit in one snapshot. Only the requested page of call
+    bodies leaves the database. Match parent names separately from IDs:
+    a visible call can belong to a run filed under another project."""
+    args: list[Any] = []
+
+    def bind(value):
+        args.append(value)
+        return ("$" if pg else "?") + str(len(args))
+
+    pattern = bind(f"%{query}%")
+    cap = bind(limit)
+    folds = bind(_pg_casefold_map()) if pg and filters else None
+
+    def contains(field, needle):
+        # Native ASCII path for common IDs. Non-ASCII values must match
+        # Python casefold (including expansions such as ß -> ss).
+        if pg:
+            return f"""strpos(CASE WHEN octet_length({field}) <> length({field}) THEN
+                (SELECT string_agg(COALESCE({folds}::jsonb ->> ch, ch), '' ORDER BY ord)
+                 FROM unnest(string_to_array({field}, NULL)) WITH ORDINALITY AS u(ch, ord))
+                ELSE lower({field} COLLATE "C") END, {needle}) > 0"""
+        return f"""instr(CASE WHEN length(CAST({field} AS BLOB)) <> length({field})
+                        THEN casefold({field}) ELSE lower({field}) END, {needle}) > 0"""
+
+    def binding(app):
+        # As in get_project_rules(), the most recent binding for an app wins.
+        return f"""(SELECT b.ref_id FROM labels b WHERE b.scope = 'project'
+                    AND b.name = {app} ORDER BY b.updated_at DESC, b.ref_id DESC LIMIT 1)"""
+
+    where = []
     joins = ""
-    if filtered:
-        columns = "c.action_id, c.agent_name, c.model_id, c.session_id, c.run_id, c.app_id"
-        if "run" in label_scopes:
-            columns += ", r.run_app_id"
-            joins += """
-                LEFT JOIN (SELECT run_id, MAX(app_id) AS run_app_id
-                           FROM llm_calls WHERE run_id IS NOT NULL GROUP BY run_id) r
-                  ON r.run_id = c.run_id"""
-        if "session" in label_scopes:
-            columns += ", s.session_app_id, s.session_run_id"
-            joins += """
-                LEFT JOIN (SELECT session_id, MAX(app_id) AS session_app_id,
-                                  MAX(run_id) AS session_run_id
-                           FROM llm_calls WHERE session_id IS NOT NULL GROUP BY session_id) s
-                  ON s.session_id = c.session_id"""
-    fields = ["messages::text" if pg else "messages", "content", "system_prompt",
-              "agent_name", "user_id"]
-    op = "ILIKE $1" if pg else "LIKE ?1"
-    where = " OR ".join(f"c.{field} {op}" for field in fields)
-    sql = f"SELECT {columns} FROM llm_calls c {joins} WHERE {where} ORDER BY c.timestamp DESC"
-    return sql if filtered else sql + (" LIMIT $2" if pg else " LIMIT ?2")
+    for key, field in (("agent", "agent_name"), ("model", "model_id")):
+        if key in filters:
+            where.append(contains(f"c.{field}", bind(filters[key].casefold())))
 
+    if projects is not None or "project" in filters:
+        joins = f"""
+            LEFT JOIN labels s ON s.scope = 'session' AND s.ref_id = c.session_id
+            LEFT JOIN labels r ON r.scope = 'run' AND r.ref_id = c.run_id
+            LEFT JOIN labels p ON p.scope = 'project' AND p.ref_id =
+                CASE WHEN c.app_id IS NOT NULL THEN {binding("c.app_id")} END"""
+        # A call with no session uses its run as its own label.
+        project = """COALESCE(CASE WHEN NULLIF(c.session_id, '') IS NULL
+                              THEN r.project ELSE s.project END, p.ref_id, r.project)"""
+        if projects is not None:
+            allowed = (f"= ANY({bind(list(projects))}::text[])" if pg else
+                       f"IN (SELECT value FROM json_each({bind(json.dumps(list(projects)))}))")
+            where.append(f"{project} {allowed}")
+        if "project" in filters:
+            where.append(contains(project, bind(filters["project"].casefold())))
 
-async def _matching_ids(cursor, matches, limit: int) -> list[str]:
-    ids = []
-    async for row in cursor:
-        if matches(dict(row)):
-            ids.append(row["action_id"])
-            if len(ids) >= limit:
-                break
-    return ids
+    for key, kind in (("run", "run"), ("trace", "session"), ("session", "session")):
+        if key not in filters:
+            continue
+        needle = bind(filters[key].casefold())
+        column = f"{kind}_id"
+        names = (f"SELECT l.ref_id FROM labels l WHERE l.scope = '{kind}' "
+                 f"AND {contains('l.name', needle)}")
+        if projects is not None:
+            # Only matching labels need their parent's aggregate filing keys.
+            # This subquery is independent of the outer calls, even when many
+            # matches share a parent. Equalities use the session/run indexes.
+            parent = f"FROM llm_calls x WHERE x.{column} = l.ref_id"
+            filing = binding(f"(SELECT MAX(x.app_id) {parent})")
+            if kind == "session":
+                filing += f""", (SELECT h.project FROM labels h WHERE h.scope = 'run'
+                                 AND h.ref_id = (SELECT MAX(x.run_id) {parent}))"""
+            names += f" AND COALESCE(l.project, {filing}) {allowed}"
+        where.append(f"({contains(f'c.{column}', needle)} OR c.{column} IN ({names}))")
+
+    fields = ["content", "agent_name", "user_id", "system_prompt",
+              "messages::text" if pg else "messages"]
+    op = "ILIKE" if pg else "LIKE"
+    text = " OR ".join(f"c.{field} {op} {pattern}" for field in fields)
+    if where:
+        # PG otherwise reorders AND and converts every JSONB body to text
+        # even for calls that a cheap metadata filter would have excluded.
+        metadata = " AND ".join(where)
+        text = (f"CASE WHEN {metadata} THEN ({text}) ELSE FALSE END" if pg else
+                f"({text}) AND {metadata}")
+    return (f"SELECT c.* FROM llm_calls c {joins} WHERE {text} "
+            f"ORDER BY c.timestamp DESC LIMIT {cap}", args)
 
 
 # An HTTP 200 stream may have failed after its headers. Mirror stream.call_failed
@@ -127,6 +184,42 @@ _ERROR_COUNT_SQL = """SUM(CASE WHEN
         error_detail NOT LIKE 'blocked:%' AND error_detail NOT LIKE 'transient:%'
         AND error_detail NOT LIKE 'probe:%')))
     THEN 1 ELSE 0 END)"""
+
+
+# Cover grouping and page selection without fetching prompt bodies. Install
+# only after legacy run_id and iteration columns have been migrated.
+_HISTORY_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS llm_calls_session_time_idx "
+    "ON llm_calls(session_id, timestamp) WHERE session_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS llm_calls_run_time_idx "
+    "ON llm_calls(run_id, timestamp, iteration) WHERE run_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS labels_binding_idx "
+    "ON labels(scope, name, updated_at DESC, ref_id DESC)",
+    # The composite index also covers lookups by session alone.
+    "DROP INDEX IF EXISTS llm_calls_session_idx",
+)
+
+
+_SESSION_COLUMNS = f"""
+                session_id,
+                COUNT(*)         AS call_count,
+                MIN(timestamp)   AS started_at,
+                MAX(timestamp)   AS last_call_at,
+                SUM(latency_ms)  AS total_latency_ms,
+                SUM(tokens_in)   AS total_tokens_in,
+                SUM(tokens_out)  AS total_tokens_out,
+                SUM(cost_usd)    AS total_cost_usd,
+                MAX(model_id)    AS model_id,
+                MAX(agent_name)  AS agent_name,
+                MAX(user_id)     AS user_id,
+                MAX(environment) AS environment,
+                MAX(team)        AS team,
+                MAX(app_id)      AS app_id,
+                MAX(run_id)      AS run_id,
+                {_ERROR_COUNT_SQL} AS error_count,
+                SUM(CASE WHEN error_detail LIKE 'blocked:%'
+                         THEN 1 ELSE 0 END) AS blocked_count
+"""
 
 
 # All filing keys, with no history display limit. Include traces captured
@@ -189,17 +282,113 @@ _FLAGGED_CALL_COLUMNS = (
 )
 
 
-def _attach_percentiles(rows: list[dict], key: str, latencies: dict[str, list[float]]) -> None:
-    """Nearest-rank p50/p95/p99 from per-group latency samples (SQLite path;
-    Postgres computes percentile_cont natively in SQL)."""
-    for row in rows:
-        values = sorted(latencies.get(row.get(key) or "", []))
-        for pct, name in ((0.50, "p50_latency_ms"), (0.95, "p95_latency_ms"), (0.99, "p99_latency_ms")):
-            if values:
-                idx = max(0, min(len(values) - 1, int(pct * len(values) + 0.999999) - 1))
-                row[name] = round(values[idx], 1)
-            else:
-                row[name] = None
+class _SQLiteLatency:
+    """One exact nearest-rank sample per SQLite group, on its worker thread.
+
+    The SQL filter admits only successful calls with recorded latency. The
+    group is released before the next one, and only three numbers cross back
+    to the event loop. PostgreSQL keeps its native continuous percentiles.
+    """
+
+    def __init__(self):
+        self.values = []
+
+    def step(self, latency):
+        self.values.append(latency)
+
+    def finalize(self):
+        self.values.sort()
+        n = len(self.values)
+        return json.dumps([self.values[(p * n - 1) // 100] for p in (50, 95, 99)])
+
+
+def _sqlite_connection(*args, **kwargs):
+    # Register on the aiosqlite worker at connection creation. Its public
+    # create_function API only supports scalar functions.
+    import sqlite3
+    conn = sqlite3.Connection(*args, **kwargs)
+    conn.create_aggregate("report_latency", 1, _SQLiteLatency)
+    conn.create_function("casefold", 1, lambda s: s.casefold() if s else s, deterministic=True)
+    return conn
+
+
+_PROJECT_ASSIGNMENTS = """
+    SELECT scope, ref_id, project FROM labels
+    WHERE scope IN ('session', 'run') AND project IS NOT NULL
+"""
+
+
+def _report_where(pg: bool, scoped: bool) -> str:
+    if pg:
+        return "timestamp >= $1" + (" AND session_id = ANY($2::text[])" if scoped else "")
+    # One array binding even when a project exceeds SQLite's variable limit.
+    return "timestamp >= ?" + (" AND session_id IN (SELECT value FROM json_each(?))" if scoped else "")
+
+
+def _report_sessions_sql(*, pg: bool, totals: bool, scoped: bool) -> str:
+    # A scoped export resolves the same filing keys but has no projects table.
+    extra = f"""
+        , COUNT(*) AS call_count, SUM(COALESCE(cost_usd, 0)) AS cost_usd,
+          {_ERROR_COUNT_SQL} AS error_count,
+          SUM(CASE WHEN error_detail LIKE 'blocked:%' THEN 1 ELSE 0 END) AS blocked_count
+    """ if totals else ""
+    return f"""
+        SELECT session_id, MAX(app_id) AS app_id, MAX(run_id) AS run_id {extra}
+        FROM llm_calls WHERE {_report_where(pg, scoped)} AND session_id IS NOT NULL
+        GROUP BY session_id"""
+
+
+def _report_queries(*, pg: bool, scoped: bool, tz_offset_minutes: int, models_only: bool):
+    """Each result is grouped by the database, including latency. CSV
+    needs one query. The full report adds daily, agent and team breakdowns."""
+    where = _report_where(pg, scoped)
+    if pg:
+        day = (f"to_char((timestamp + make_interval(mins => {int(tz_offset_minutes)})) "
+               "AT TIME ZONE 'UTC', 'YYYY-MM-DD')")
+        latency = "percentile_cont(ARRAY[0.50, 0.95, 0.99]) WITHIN GROUP (ORDER BY latency_ms)"
+    else:
+        day = f"date(timestamp + {int(tz_offset_minutes) * 60}, 'unixepoch')"
+        latency = "report_latency(latency_ms)"
+    latency += " FILTER (WHERE status_code = 200 AND latency_ms IS NOT NULL) AS latency"
+    counts = """
+        COUNT(*) AS call_count, SUM(COALESCE(cost_usd, 0)) AS cost_usd"""
+    tokens = """
+        SUM(COALESCE(tokens_in, 0)) AS tokens_in,
+        SUM(COALESCE(tokens_out, 0)) AS tokens_out,
+        SUM(COALESCE(cache_read_tokens, 0)) AS cache_read_tokens,
+        SUM(COALESCE(cache_write_tokens, 0)) AS cache_write_tokens"""
+    blocked = "SUM(CASE WHEN error_detail LIKE 'blocked:%' THEN 1 ELSE 0 END)"
+    errors = f"{_ERROR_COUNT_SQL} AS error_calls, {blocked} AS blocked_calls"
+    queries = {"models": f"""
+        SELECT model_id, provider, {counts}, {tokens}, {errors}, {latency}
+        FROM llm_calls WHERE {where}
+        GROUP BY model_id, provider ORDER BY cost_usd DESC"""}
+    if not models_only:
+        queries["daily"] = f"""
+            SELECT {day} AS day, {counts}, {tokens}, {errors}
+            FROM llm_calls WHERE {where}
+            GROUP BY day ORDER BY day"""
+        queries["agents"] = f"""
+            SELECT COALESCE(agent_name, '(unattributed)') AS agent_name, {counts},
+                   COUNT(DISTINCT session_id) AS session_count, {errors}, {latency}
+            FROM llm_calls WHERE {where}
+            GROUP BY COALESCE(agent_name, '(unattributed)') ORDER BY cost_usd DESC"""
+        queries["teams"] = f"""
+            SELECT team, {counts}, COUNT(DISTINCT session_id) AS session_count,
+                   {_ERROR_COUNT_SQL} AS error_count, {blocked} AS blocked_count
+            FROM llm_calls WHERE {where} AND team IS NOT NULL
+            GROUP BY team ORDER BY cost_usd DESC"""
+    return queries
+
+
+def _report_row(row: dict) -> dict:
+    if "latency" in row:
+        values = row.pop("latency")
+        if isinstance(values, str):
+            values = json.loads(values)
+        for i, p in enumerate((50, 95, 99)):
+            row[f"p{p}_latency_ms"] = round(float(values[i]), 1) if values else None
+    return row
 
 
 def _flagged_row(d: dict) -> dict:
@@ -327,6 +516,37 @@ def _replay_list(filters, *, pg):
     return sql + f" GROUP BY {fields} ORDER BY started_at", params
 
 
+def _history_page(rows, request: History, *, pg: bool):
+    # The LEFT JOIN on totals guarantees a metadata row even on an empty page.
+    total = rows[0]["_total"]
+    agents = json.loads(rows[0]["_agents"] or "[]") if request.agents else []
+    items, cursor = [], None
+    for raw in rows[:request.limit]:
+        if raw["_ts"] is None:
+            break
+        row = _pg_plain(raw) if pg else dict(raw)
+        if not pg:
+            row = _sqlite_session_row(row) if not row.get("_events") else row
+        if row.get("_events"):
+            data = _event_only_session_row({
+                "session_id": row["_ref"], "started_at": row["_start"],
+                "last_call_at": row["_ts"], "event_count": row["_events"],
+                "source": row.get("_source"),
+            })
+            if "_agent" in row:
+                data["agent_name"] = row["_agent"]
+            row.update(data)
+        row["pinned"] = bool(row["pinned"])
+        row["project_auto"] = row["_own"] is None and bool(row["project"])
+        row.pop("promise_seen", None)
+        items.append({k: v for k, v in row.items() if not k.startswith("_")})
+    if len(rows) > request.limit:
+        last = items[-1]
+        pos = request.cursor.position if request.cursor else request.offset
+        cursor = Cursor(rows[request.limit - 1]["_ts"], last[request.kind + "_id"], pos + len(items))
+    return items, total, cursor, agents
+
+
 class Store(ABC):
     """Common interface — use Store.connect(), not the subclasses directly."""
 
@@ -363,6 +583,10 @@ class Store(ABC):
         loop_flags: Optional[str] = None,
         team: Optional[str] = None,
     ) -> None: ...
+
+    @abstractmethod
+    async def history(self, request: History):
+        """A bounded page, total visible matches, continuation and palette agents."""
 
     @abstractmethod
     async def list_runs(self, limit: int = 50) -> list[dict[str, Any]]:
@@ -442,8 +666,8 @@ class Store(ABC):
 
     @abstractmethod
     async def search(self, query: str, limit: int = 50, *,
-                     matches: Optional[Callable[[dict], bool]] = None,
-                     label_scopes: Optional[set[str]] = None) -> list[dict[str, Any]]:
+                     filters: Optional[dict[str, str]] = None,
+                     projects: Optional[frozenset[str]] = None) -> list[dict[str, Any]]:
         """Apply any scope and field predicate before limiting full-text hits."""
 
     @abstractmethod
@@ -459,6 +683,10 @@ class Store(ABC):
     async def get_team_cost(self, team: str, since_ts: float) -> float: ...
 
     @abstractmethod
+    async def get_team_costs(self, teams: list[str], since_ts: float) -> dict[str, float]:
+        """Today's billable costs for the report's budgeted teams, in one query."""
+
+    @abstractmethod
     async def get_team_budgets(self) -> dict[str, float]:
         """team name → daily allowance, from live (unrevoked) team cards that
         carry one. A team with several cards gets the strictest (smallest)."""
@@ -471,10 +699,12 @@ class Store(ABC):
         ...
 
     @abstractmethod
+    def iter_report_sessions(self, since_ts: float, *, totals: bool,
+                             session_ids: Optional[list[str]] = None) -> AsyncIterator[dict]:
+        """Windowed filing keys, optionally with call, spend and error totals."""
+
     async def get_session_totals(self, since_ts: float) -> list[dict[str, Any]]:
-        """Per-session calls/cost/errors/blocked within the window — joined
-        with labels at the endpoint layer for the by-project report."""
-        ...
+        return [row async for row in self.iter_report_sessions(since_ts, totals=True)]
 
     @abstractmethod
     async def get_run_calls(self, run_id: str) -> list[dict[str, Any]]:
@@ -545,6 +775,10 @@ class Store(ABC):
         ...
 
     @abstractmethod
+    async def project_assignments(self) -> dict[str, dict[str, str]]:
+        """Only explicit session and run projects, without other label metadata."""
+
+    @abstractmethod
     async def get_project_rules(self) -> dict[str, str]:
         """app_id → project for declared projects bound to an app."""
         ...
@@ -598,10 +832,12 @@ class Store(ABC):
     @abstractmethod
     async def get_report_aggregates(self, since_ts: float,
                                     tz_offset_minutes: int = 0,
-                                    session_ids: Optional[list[str]] = None) -> dict[str, list[dict[str, Any]]]:
+                                    session_ids: Optional[list[str]] = None, *,
+                                    models_only: bool = False) -> dict[str, list[dict[str, Any]]]:
         """Raw per-day / per-model / per-agent aggregates for calls at or
         after since_ts — the input to reports.build_report(). Days are
-        'YYYY-MM-DD' strings bucketed at UTC + tz_offset_minutes."""
+        'YYYY-MM-DD' strings bucketed at UTC + tz_offset_minutes.
+        CSV exports set models_only to skip all other breakdowns."""
         ...
 
     @abstractmethod
@@ -789,7 +1025,7 @@ class _SqliteStore(Store):
     async def _connect(cls, dsn: str) -> "_SqliteStore":
         import aiosqlite
         path = dsn.split("sqlite:///", 1)[1] or ":memory:"
-        db = await aiosqlite.connect(path)
+        db = await aiosqlite.connect(path, factory=_sqlite_connection)
         db.row_factory = aiosqlite.Row
         await db.execute("PRAGMA foreign_keys = ON")
         await db.execute("""
@@ -808,10 +1044,6 @@ class _SqliteStore(Store):
                 tokens_out  INTEGER,
                 latency_ms  INTEGER
             )
-        """)
-        await db.execute("""
-            CREATE INDEX IF NOT EXISTS llm_calls_session_idx
-            ON llm_calls (session_id) WHERE session_id IS NOT NULL
         """)
         await db.execute("""
             CREATE INDEX IF NOT EXISTS llm_calls_ts_idx
@@ -992,6 +1224,8 @@ class _SqliteStore(Store):
         for col in ("icon", "color"):
             with contextlib.suppress(Exception):
                 await db.execute(f"ALTER TABLE labels ADD COLUMN {col} TEXT")
+        for statement in _HISTORY_INDEXES:
+            await db.execute(statement)
         for statement in _REPLAY_SCHEMA:
             await db.execute(statement)
         await db.commit()
@@ -1039,16 +1273,25 @@ class _SqliteStore(Store):
         )
         await self._db.commit()
 
+    async def history(self, request: History):
+        columns = _RUN_AGGREGATE_COLUMNS if request.kind == "run" else _SESSION_COLUMNS
+        sql, args = history_sql(request, columns, pg=False)
+        async with self._db.execute(sql, args) as cur:
+            return _history_page(await cur.fetchall(), request, pg=False)
+
     async def list_runs(self, limit: int = 50) -> list[dict[str, Any]]:
         async with self._db.execute(
             f"""
             SELECT {_RUN_AGGREGATE_COLUMNS}
             FROM llm_calls
-            WHERE run_id IS NOT NULL
+            WHERE run_id IN (
+                SELECT run_id FROM llm_calls WHERE run_id IS NOT NULL
+                GROUP BY run_id
+                HAVING run_id NOT LIKE 'auto-run-%' OR MAX(iteration) >= 2 OR COUNT(*) >= 5
+                ORDER BY MAX(timestamp) DESC, run_id DESC LIMIT ?
+            )
             GROUP BY run_id
-            HAVING run_id NOT LIKE 'auto-run-%' OR MAX(iteration) >= 2 OR COUNT(*) >= 5
-            ORDER BY MAX(timestamp) DESC
-            LIMIT ?
+            ORDER BY last_call_at DESC, run_id DESC
             """,
             (limit,),
         ) as cur:
@@ -1143,30 +1386,15 @@ class _SqliteStore(Store):
     async def list_sessions(self, limit: int = 50) -> list[dict[str, Any]]:
         async with self._db.execute(
             f"""
-            SELECT
-                session_id,
-                COUNT(*)         AS call_count,
-                MIN(timestamp)   AS started_at,
-                MAX(timestamp)   AS last_call_at,
-                SUM(latency_ms)  AS total_latency_ms,
-                SUM(tokens_in)   AS total_tokens_in,
-                SUM(tokens_out)  AS total_tokens_out,
-                SUM(cost_usd)    AS total_cost_usd,
-                MAX(model_id)    AS model_id,
-                MAX(agent_name)  AS agent_name,
-                MAX(user_id)     AS user_id,
-                MAX(environment) AS environment,
-                MAX(team)        AS team,
-                MAX(app_id)      AS app_id,
-                MAX(run_id)      AS run_id,
-                {_ERROR_COUNT_SQL} AS error_count,
-                SUM(CASE WHEN error_detail LIKE 'blocked:%'
-                         THEN 1 ELSE 0 END) AS blocked_count
+            SELECT {_SESSION_COLUMNS}
             FROM llm_calls
-            WHERE session_id IS NOT NULL
+            WHERE session_id IN (
+                SELECT session_id FROM llm_calls WHERE session_id IS NOT NULL
+                GROUP BY session_id
+                ORDER BY MAX(timestamp) DESC, session_id DESC LIMIT ?
+            )
             GROUP BY session_id
-            ORDER BY last_call_at DESC
-            LIMIT ?
+            ORDER BY last_call_at DESC, session_id DESC
             """,
             (limit,),
         ) as cur:
@@ -1192,17 +1420,8 @@ class _SqliteStore(Store):
             rows = await cur.fetchall()
         return [_event_only_session_row(dict(r)) for r in rows]
 
-    async def search(self, query: str, limit: int = 50, *, matches=None, label_scopes=None):
-        sql = _search_sql(pg=False, filtered=matches is not None, label_scopes=label_scopes or set())
-        params = (f"%{query}%", limit)
-        if matches is not None:
-            async with self._db.execute(sql, params[:1]) as cur:
-                ids = await _matching_ids(cur, matches, limit)
-            if not ids:
-                return []
-            sql = ("SELECT * FROM llm_calls WHERE action_id IN ("
-                   + ",".join("?" for _ in ids) + ") ORDER BY timestamp DESC")
-            params = tuple(ids)
+    async def search(self, query: str, limit: int = 50, *, filters=None, projects=None):
+        sql, params = _search_sql(query, limit, pg=False, filters=filters or {}, projects=projects)
         async with self._db.execute(sql, params) as cur:
             rows = await cur.fetchall()
         return [_sqlite_row(r) for r in rows]
@@ -1248,6 +1467,15 @@ class _SqliteStore(Store):
             rows = await cur.fetchall()
         return {r["name"]: float(r["budget"]) for r in rows}
 
+    async def get_team_costs(self, teams: list[str], since_ts: float) -> dict[str, float]:
+        async with self._db.execute(
+            "SELECT team, SUM(cost_usd) AS spent FROM llm_calls "
+            "WHERE timestamp >= ? AND status_code = 200 "
+            "AND team IN (SELECT value FROM json_each(?)) GROUP BY team",
+            (since_ts, json.dumps(teams)),
+        ) as cur:
+            return {r["team"]: float(r["spent"] or 0) for r in await cur.fetchall()}
+
     async def get_token_rows(self, scope: str, value: str) -> list[dict[str, Any]]:
         if scope not in ("session_id", "run_id", "action_id"):
             raise ValueError(f"invalid what-if scope: {scope!r}")
@@ -1261,22 +1489,14 @@ class _SqliteStore(Store):
         ) as cur:
             return [dict(r) for r in await cur.fetchall()]
 
-    async def get_session_totals(self, since_ts: float) -> list[dict[str, Any]]:
-        async with self._db.execute(
-            f"""
-            SELECT session_id, MAX(app_id) AS app_id, MAX(run_id) AS run_id,
-                   COUNT(*) AS call_count,
-                   SUM(COALESCE(cost_usd, 0)) AS cost_usd,
-                   {_ERROR_COUNT_SQL} AS error_count,
-                   SUM(CASE WHEN error_detail LIKE 'blocked:%'
-                            THEN 1 ELSE 0 END) AS blocked_count
-            FROM llm_calls
-            WHERE timestamp >= ? AND session_id IS NOT NULL
-            GROUP BY session_id
-            """,
-            (since_ts,),
-        ) as cur:
-            return [dict(r) for r in await cur.fetchall()]
+    async def iter_report_sessions(self, since_ts: float, *, totals: bool,
+                                   session_ids: Optional[list[str]] = None) -> AsyncIterator[dict]:
+        query = _report_sessions_sql(pg=False, totals=totals, scoped=session_ids is not None)
+        args = (since_ts,) if session_ids is None else (since_ts, json.dumps(session_ids))
+        async with self._db.execute(query, args) as cur:
+            while rows := await cur.fetchmany(512):
+                for row in rows:
+                    yield dict(row)
 
     async def reprice_unpriced(self, price) -> int:
         async with self._db.execute(
@@ -1420,12 +1640,21 @@ class _SqliteStore(Store):
             rows = await cur.fetchall()
         return [r["p"] for r in rows]
 
+    async def project_assignments(self) -> dict[str, dict[str, str]]:
+        assigned = {"session": {}, "run": {}}
+        async with self._db.execute(_PROJECT_ASSIGNMENTS) as cur:
+            while rows := await cur.fetchmany(512):
+                for kind, ref, project in rows:
+                    assigned[kind][ref] = project
+        return assigned
+
     async def get_project_rules(self) -> dict[str, str]:
         """app_id → project, from declared projects bound to an app. A
         declared project's marker row lives in labels with scope='project',
         ref_id=<project name>, and the bound app id in the name column."""
         async with self._db.execute(
-            "SELECT ref_id, name FROM labels WHERE scope = 'project' AND name IS NOT NULL",
+            "SELECT ref_id, name FROM labels WHERE scope = 'project' AND name IS NOT NULL "
+            "ORDER BY updated_at, ref_id",
         ) as cur:
             rows = await cur.fetchall()
         return {r["name"]: r["ref_id"] for r in rows}
@@ -1505,97 +1734,18 @@ class _SqliteStore(Store):
 
     async def get_report_aggregates(self, since_ts: float,
                                     tz_offset_minutes: int = 0,
-                                    session_ids: Optional[list[str]] = None) -> dict[str, list[dict[str, Any]]]:
-        # Project scoping (#107): a resolved list of session ids narrows
-        # every aggregate. None = whole ledger; [] = an empty project.
-        if session_ids is not None and not session_ids:
-            return {"daily": [], "models": [], "agents": [], "teams": []}
-        scope = ("" if session_ids is None
-                 else " AND session_id IN (SELECT value FROM json_each(?))")
-        scope_args: tuple = () if session_ids is None else (json.dumps(session_ids),)
-        day_shift = int(tz_offset_minutes) * 60
-        async with self._db.execute(
-            f"""
-            SELECT
-                date(timestamp + {day_shift}, 'unixepoch') AS day,
-                COUNT(*)                             AS call_count,
-                SUM(COALESCE(cost_usd, 0))           AS cost_usd,
-                SUM(COALESCE(tokens_in, 0))          AS tokens_in,
-                SUM(COALESCE(tokens_out, 0))         AS tokens_out,
-                SUM(COALESCE(cache_read_tokens, 0))  AS cache_read_tokens,
-                SUM(COALESCE(cache_write_tokens, 0)) AS cache_write_tokens,
-                {_ERROR_COUNT_SQL} AS error_calls,
-                SUM(CASE WHEN error_detail LIKE 'blocked:%' THEN 1 ELSE 0 END) AS blocked_calls
-            FROM llm_calls WHERE timestamp >= ?{scope}
-            GROUP BY day ORDER BY day
-            """,
-            (since_ts, *scope_args),
-        ) as cur:
-            daily = [dict(r) for r in await cur.fetchall()]
-        async with self._db.execute(
-            f"""
-            SELECT
-                model_id,
-                provider,
-                COUNT(*)                             AS call_count,
-                SUM(COALESCE(cost_usd, 0))           AS cost_usd,
-                SUM(COALESCE(tokens_in, 0))          AS tokens_in,
-                SUM(COALESCE(tokens_out, 0))         AS tokens_out,
-                SUM(COALESCE(cache_read_tokens, 0))  AS cache_read_tokens,
-                SUM(COALESCE(cache_write_tokens, 0)) AS cache_write_tokens,
-                {_ERROR_COUNT_SQL} AS error_calls,
-                SUM(CASE WHEN error_detail LIKE 'blocked:%' THEN 1 ELSE 0 END) AS blocked_calls
-            FROM llm_calls WHERE timestamp >= ?{scope}
-            GROUP BY model_id, provider ORDER BY cost_usd DESC
-            """,
-            (since_ts, *scope_args),
-        ) as cur:
-            models = [dict(r) for r in await cur.fetchall()]
-        async with self._db.execute(
-            f"""
-            SELECT
-                COALESCE(agent_name, '(unattributed)') AS agent_name,
-                COUNT(*)                               AS call_count,
-                SUM(COALESCE(cost_usd, 0))             AS cost_usd,
-                COUNT(DISTINCT session_id)             AS session_count,
-                {_ERROR_COUNT_SQL} AS error_calls,
-                SUM(CASE WHEN error_detail LIKE 'blocked:%' THEN 1 ELSE 0 END) AS blocked_calls
-            FROM llm_calls WHERE timestamp >= ?{scope}
-            GROUP BY COALESCE(agent_name, '(unattributed)') ORDER BY cost_usd DESC
-            """,
-            (since_ts, *scope_args),
-        ) as cur:
-            agents = [dict(r) for r in await cur.fetchall()]
-        model_lat: dict[str, list[float]] = {}
-        agent_lat: dict[str, list[float]] = {}
-        async with self._db.execute(
-            f"""
-            SELECT model_id, COALESCE(agent_name, '(unattributed)') AS agent_name, latency_ms
-            FROM llm_calls
-            WHERE timestamp >= ?{scope} AND latency_ms IS NOT NULL AND status_code = 200
-            """,
-            (since_ts, *scope_args),
-        ) as cur:
-            for r in await cur.fetchall():
-                model_lat.setdefault(r["model_id"], []).append(float(r["latency_ms"]))
-                agent_lat.setdefault(r["agent_name"], []).append(float(r["latency_ms"]))
-        _attach_percentiles(models, "model_id", model_lat)
-        _attach_percentiles(agents, "agent_name", agent_lat)
-        async with self._db.execute(
-            f"""
-            SELECT team, COUNT(*) AS call_count,
-                   SUM(COALESCE(cost_usd, 0)) AS cost_usd,
-                   COUNT(DISTINCT session_id) AS session_count,
-                   {_ERROR_COUNT_SQL} AS error_count,
-                   SUM(CASE WHEN error_detail LIKE 'blocked:%'
-                            THEN 1 ELSE 0 END) AS blocked_count
-            FROM llm_calls WHERE timestamp >= ?{scope} AND team IS NOT NULL
-            GROUP BY team ORDER BY cost_usd DESC
-            """,
-            (since_ts, *scope_args),
-        ) as cur:
-            teams = [dict(r) for r in await cur.fetchall()]
-        return {"daily": daily, "models": models, "agents": agents, "teams": teams}
+                                    session_ids: Optional[list[str]] = None, *,
+                                    models_only: bool = False) -> dict[str, list[dict[str, Any]]]:
+        result = {"daily": [], "models": [], "agents": [], "teams": []}
+        if session_ids == []:
+            return result
+        queries = _report_queries(pg=False, scoped=session_ids is not None,
+                                  tz_offset_minutes=tz_offset_minutes, models_only=models_only)
+        args = (since_ts,) if session_ids is None else (since_ts, json.dumps(session_ids))
+        for key, query in queries.items():
+            async with self._db.execute(query, args) as cur:
+                result[key] = [_report_row(dict(r)) for r in await cur.fetchall()]
+        return result
 
     async def session_filing_keys(self) -> list[dict[str, Any]]:
         async with self._db.execute(_SESSION_FILING_KEYS) as cur:
@@ -2004,10 +2154,6 @@ class _PostgresStore(Store):
                 )
             """)
             await conn.execute("""
-                CREATE INDEX IF NOT EXISTS llm_calls_session_idx
-                ON llm_calls (session_id) WHERE session_id IS NOT NULL
-            """)
-            await conn.execute("""
                 CREATE INDEX IF NOT EXISTS llm_calls_ts_idx
                 ON llm_calls (timestamp)
             """)
@@ -2206,6 +2352,8 @@ class _PostgresStore(Store):
                 await conn.execute(f"ALTER TABLE labels ADD COLUMN IF NOT EXISTS {col} TEXT")
             await conn.execute("ALTER TABLE llm_calls ALTER COLUMN temperature TYPE DOUBLE PRECISION")
             await conn.execute("ALTER TABLE llm_calls ALTER COLUMN cost_usd TYPE DOUBLE PRECISION")
+            for statement in _HISTORY_INDEXES:
+                await conn.execute(statement)
         return cls(pool)
 
     async def save(self, action_id, req, resp, *, session_id=None, user_id=None,
@@ -2260,17 +2408,26 @@ class _PostgresStore(Store):
                 run_id, iteration, loop_flags, team,
             )
 
+    async def history(self, request: History):
+        columns = _RUN_AGGREGATE_COLUMNS_PG if request.kind == "run" else _SESSION_COLUMNS
+        sql, args = history_sql(request, columns, pg=True)
+        async with self._pool.acquire() as conn:
+            return _history_page(await conn.fetch(sql, *args), request, pg=True)
+
     async def list_runs(self, limit: int = 50) -> list[dict[str, Any]]:
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
                 f"""
                 SELECT {_RUN_AGGREGATE_COLUMNS_PG}
                 FROM llm_calls
-                WHERE run_id IS NOT NULL
+                WHERE run_id IN (
+                    SELECT run_id FROM llm_calls WHERE run_id IS NOT NULL
+                    GROUP BY run_id
+                    HAVING run_id NOT LIKE 'auto-run-%' OR MAX(iteration) >= 2 OR COUNT(*) >= 5
+                    ORDER BY MAX(timestamp) DESC, run_id DESC LIMIT $1
+                )
                 GROUP BY run_id
-                HAVING run_id NOT LIKE 'auto-run-%' OR MAX(iteration) >= 2 OR COUNT(*) >= 5
-                ORDER BY MAX(timestamp) DESC
-                LIMIT $1
+                ORDER BY last_call_at DESC, run_id DESC
                 """,
                 limit,
             )
@@ -2365,30 +2522,15 @@ class _PostgresStore(Store):
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
                 f"""
-                SELECT
-                    session_id::text,
-                    COUNT(*)                    AS call_count,
-                    MIN(timestamp)              AS started_at,
-                    MAX(timestamp)              AS last_call_at,
-                    SUM(latency_ms)             AS total_latency_ms,
-                    SUM(tokens_in)              AS total_tokens_in,
-                    SUM(tokens_out)             AS total_tokens_out,
-                    SUM(cost_usd)               AS total_cost_usd,
-                    MAX(model_id)               AS model_id,
-                    MAX(agent_name)             AS agent_name,
-                    MAX(user_id)                AS user_id,
-                    MAX(environment)            AS environment,
-                    MAX(team)                   AS team,
-                    MAX(app_id)                 AS app_id,
-                    MAX(run_id)                 AS run_id,
-                    {_ERROR_COUNT_SQL} AS error_count,
-                    SUM(CASE WHEN error_detail LIKE 'blocked:%'
-                             THEN 1 ELSE 0 END) AS blocked_count
+                SELECT {_SESSION_COLUMNS}
                 FROM llm_calls
-                WHERE session_id IS NOT NULL
+                WHERE session_id IN (
+                    SELECT session_id FROM llm_calls WHERE session_id IS NOT NULL
+                    GROUP BY session_id
+                    ORDER BY MAX(timestamp) DESC, session_id DESC LIMIT $1
+                )
                 GROUP BY session_id
-                ORDER BY last_call_at DESC
-                LIMIT $1
+                ORDER BY last_call_at DESC, session_id DESC
                 """,
                 limit,
             )
@@ -2413,18 +2555,10 @@ class _PostgresStore(Store):
             )
         return [_event_only_session_row(_pg_plain(r)) for r in rows]
 
-    async def search(self, query: str, limit: int = 50, *, matches=None, label_scopes=None):
-        sql = _search_sql(pg=True, filtered=matches is not None, label_scopes=label_scopes or set())
-        pattern = f"%{query}%"
+    async def search(self, query: str, limit: int = 50, *, filters=None, projects=None):
+        sql, params = _search_sql(query, limit, pg=True, filters=filters or {}, projects=projects)
         async with self._pool.acquire() as conn:
-            if matches is None:
-                rows = await conn.fetch(sql, pattern, limit)
-            else:
-                async with conn.transaction():
-                    ids = await _matching_ids(conn.cursor(sql, pattern), matches, limit)
-                    rows = await conn.fetch(
-                        "SELECT * FROM llm_calls WHERE action_id = ANY($1::text[]) "
-                        "ORDER BY timestamp DESC", ids)
+            rows = await conn.fetch(sql, *params)
         return [_pg_row(r) for r in rows]
 
     async def get_session_cost(self, session_id: str) -> float:
@@ -2474,6 +2608,15 @@ class _PostgresStore(Store):
             )
         return {r["name"]: float(r["budget"]) for r in rows}
 
+    async def get_team_costs(self, teams: list[str], since_ts: float) -> dict[str, float]:
+        since = _dt.datetime.fromtimestamp(since_ts, tz=_dt.timezone.utc)
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT team, SUM(cost_usd) AS spent FROM llm_calls "
+                "WHERE timestamp >= $1 AND status_code = 200 "
+                "AND team = ANY($2::text[]) GROUP BY team", since, teams)
+        return {r["team"]: float(r["spent"] or 0) for r in rows}
+
     async def get_token_rows(self, scope: str, value: str) -> list[dict[str, Any]]:
         if scope not in ("session_id", "run_id", "action_id"):
             raise ValueError(f"invalid what-if scope: {scope!r}")
@@ -2488,29 +2631,14 @@ class _PostgresStore(Store):
             )
         return [_pg_plain(r) for r in rows]
 
-    async def get_session_totals(self, since_ts: float) -> list[dict[str, Any]]:
-        import datetime as _dt
+    async def iter_report_sessions(self, since_ts: float, *, totals: bool,
+                                   session_ids: Optional[list[str]] = None) -> AsyncIterator[dict]:
         since = _dt.datetime.fromtimestamp(since_ts, tz=_dt.timezone.utc)
-        async with self._pool.acquire() as conn:
-            rows = await conn.fetch(
-                f"""
-                SELECT session_id::text, MAX(app_id) AS app_id,
-                       MAX(run_id) AS run_id, COUNT(*) AS call_count,
-                       SUM(COALESCE(cost_usd, 0)) AS cost_usd,
-                       {_ERROR_COUNT_SQL} AS error_count,
-                       SUM(CASE WHEN error_detail LIKE 'blocked:%'
-                                THEN 1 ELSE 0 END) AS blocked_count
-                FROM llm_calls
-                WHERE timestamp >= $1 AND session_id IS NOT NULL
-                GROUP BY session_id
-                """,
-                since)
-        out = []
-        for r in rows:
-            d = _pg_plain(r)
-            d["cost_usd"] = float(d["cost_usd"] or 0)
-            out.append(d)
-        return out
+        query = _report_sessions_sql(pg=True, totals=totals, scoped=session_ids is not None)
+        args = (since,) if session_ids is None else (since, session_ids)
+        async with self._pool.acquire() as conn, conn.transaction():
+            async for row in conn.cursor(query, *args, prefetch=512):
+                yield _pg_plain(row)
 
     async def reprice_unpriced(self, price) -> int:
         async with self._pool.acquire() as conn:
@@ -2641,10 +2769,18 @@ class _PostgresStore(Store):
                 "ORDER BY p")
         return [r["p"] for r in rows]
 
+    async def project_assignments(self) -> dict[str, dict[str, str]]:
+        assigned = {"session": {}, "run": {}}
+        async with self._pool.acquire() as conn, conn.transaction():
+            async for kind, ref, project in conn.cursor(_PROJECT_ASSIGNMENTS, prefetch=512):
+                assigned[kind][ref] = project
+        return assigned
+
     async def get_project_rules(self) -> dict[str, str]:
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
-                "SELECT ref_id, name FROM labels WHERE scope = 'project' AND name IS NOT NULL")
+                "SELECT ref_id, name FROM labels WHERE scope = 'project' AND name IS NOT NULL "
+                "ORDER BY updated_at, ref_id")
         return {r["name"]: r["ref_id"] for r in rows}
 
     async def rename_project(self, old: str, new: str) -> int:
@@ -2727,92 +2863,19 @@ class _PostgresStore(Store):
 
     async def get_report_aggregates(self, since_ts: float,
                                     tz_offset_minutes: int = 0,
-                                    session_ids: Optional[list[str]] = None) -> dict[str, list[dict[str, Any]]]:
-        import datetime as _dt
-        if session_ids is not None and not session_ids:
-            return {"daily": [], "models": [], "agents": [], "teams": []}
-        scope = "" if session_ids is None else " AND session_id = ANY($2::text[])"
-        scope_args: tuple = () if session_ids is None else (session_ids,)
+                                    session_ids: Optional[list[str]] = None, *,
+                                    models_only: bool = False) -> dict[str, list[dict[str, Any]]]:
+        result = {"daily": [], "models": [], "agents": [], "teams": []}
+        if session_ids == []:
+            return result
+        queries = _report_queries(pg=True, scoped=session_ids is not None,
+                                  tz_offset_minutes=tz_offset_minutes, models_only=models_only)
         since = _dt.datetime.fromtimestamp(since_ts, tz=_dt.timezone.utc)
-        day_shift = int(tz_offset_minutes)
+        args = (since,) if session_ids is None else (since, session_ids)
         async with self._pool.acquire() as conn:
-            daily = [_pg_plain(r) for r in await conn.fetch(
-                f"""
-                SELECT
-                    to_char((timestamp + make_interval(mins => {day_shift})) AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day,
-                    COUNT(*)                             AS call_count,
-                    SUM(COALESCE(cost_usd, 0))           AS cost_usd,
-                    SUM(COALESCE(tokens_in, 0))          AS tokens_in,
-                    SUM(COALESCE(tokens_out, 0))         AS tokens_out,
-                    SUM(COALESCE(cache_read_tokens, 0))  AS cache_read_tokens,
-                    SUM(COALESCE(cache_write_tokens, 0)) AS cache_write_tokens,
-                    {_ERROR_COUNT_SQL} AS error_calls,
-                SUM(CASE WHEN error_detail LIKE 'blocked:%' THEN 1 ELSE 0 END) AS blocked_calls
-                FROM llm_calls WHERE timestamp >= $1{scope}
-                GROUP BY day ORDER BY day
-                """,
-                since, *scope_args,
-            )]
-            models = [_pg_plain(r) for r in await conn.fetch(
-                f"""
-                SELECT
-                    model_id,
-                    provider,
-                    COUNT(*)                             AS call_count,
-                    SUM(COALESCE(cost_usd, 0))           AS cost_usd,
-                    SUM(COALESCE(tokens_in, 0))          AS tokens_in,
-                    SUM(COALESCE(tokens_out, 0))         AS tokens_out,
-                    SUM(COALESCE(cache_read_tokens, 0))  AS cache_read_tokens,
-                    SUM(COALESCE(cache_write_tokens, 0)) AS cache_write_tokens,
-                    {_ERROR_COUNT_SQL} AS error_calls,
-                SUM(CASE WHEN error_detail LIKE 'blocked:%' THEN 1 ELSE 0 END) AS blocked_calls,
-                    percentile_cont(0.50) WITHIN GROUP (ORDER BY latency_ms) FILTER (WHERE status_code = 200) AS p50_latency_ms,
-                    percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms) FILTER (WHERE status_code = 200) AS p95_latency_ms,
-                    percentile_cont(0.99) WITHIN GROUP (ORDER BY latency_ms) FILTER (WHERE status_code = 200) AS p99_latency_ms
-                FROM llm_calls WHERE timestamp >= $1{scope}
-                GROUP BY model_id, provider ORDER BY 4 DESC
-                """,
-                since, *scope_args,
-            )]
-            agents = [_pg_plain(r) for r in await conn.fetch(
-                f"""
-                SELECT
-                    COALESCE(agent_name, '(unattributed)') AS agent_name,
-                    COUNT(*)                               AS call_count,
-                    SUM(COALESCE(cost_usd, 0))             AS cost_usd,
-                    COUNT(DISTINCT session_id)             AS session_count,
-                    {_ERROR_COUNT_SQL} AS error_calls,
-                SUM(CASE WHEN error_detail LIKE 'blocked:%' THEN 1 ELSE 0 END) AS blocked_calls,
-                    percentile_cont(0.50) WITHIN GROUP (ORDER BY latency_ms) FILTER (WHERE status_code = 200) AS p50_latency_ms,
-                    percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms) FILTER (WHERE status_code = 200) AS p95_latency_ms,
-                    percentile_cont(0.99) WITHIN GROUP (ORDER BY latency_ms) FILTER (WHERE status_code = 200) AS p99_latency_ms
-                FROM llm_calls WHERE timestamp >= $1{scope}
-                GROUP BY COALESCE(agent_name, '(unattributed)') ORDER BY 3 DESC
-                """,
-                since, *scope_args,
-            )]
-        async with self._pool.acquire() as conn:
-            teams = [_pg_plain(r) for r in await conn.fetch(
-                f"""
-                SELECT team, COUNT(*) AS call_count,
-                       SUM(COALESCE(cost_usd, 0)) AS cost_usd,
-                       COUNT(DISTINCT session_id) AS session_count,
-                       {_ERROR_COUNT_SQL} AS error_count,
-                       SUM(CASE WHEN error_detail LIKE 'blocked:%'
-                                THEN 1 ELSE 0 END) AS blocked_count
-                FROM llm_calls WHERE timestamp >= $1{scope} AND team IS NOT NULL
-                GROUP BY team ORDER BY 3 DESC
-                """,
-                since, *scope_args,
-            )]
-        # asyncpg returns Decimal/float mixes — normalize numerics so JSON
-        # encoding never trips.
-        for rows in (daily, models, agents, teams):
-            for r in rows:
-                for key in ("cost_usd", "p50_latency_ms", "p95_latency_ms", "p99_latency_ms"):
-                    if r.get(key) is not None:
-                        r[key] = round(float(r[key]), 1) if key.endswith("_ms") else float(r[key])
-        return {"daily": daily, "models": models, "agents": agents, "teams": teams}
+            for key, query in queries.items():
+                result[key] = [_report_row(_pg_plain(r)) for r in await conn.fetch(query, *args)]
+        return result
 
     async def session_filing_keys(self) -> list[dict[str, Any]]:
         async with self._pool.acquire() as conn:

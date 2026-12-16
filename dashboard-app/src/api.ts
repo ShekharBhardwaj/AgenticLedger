@@ -247,10 +247,11 @@ export async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
   return resp.json();
 }
 
-/** A list page with its total (#122): the array the endpoint has always
- *  returned, plus the X-Total-Count header so the sidebar can say how much
- *  older history is waiting behind Load older. */
-export async function getPage<T>(path: string, signal?: AbortSignal): Promise<{ items: T[]; total: number }> {
+export type Position = { cursor: string } | { offset: number };
+export interface AgentMatch { name: string; traces: number }
+
+/** Cursors belong to the server. Older proxies advertise offsets only. */
+export async function getPage<T>(path: string, signal?: AbortSignal) {
   const resp = await fetch(path, { headers: headers(), signal });
   if (!resp.ok) {
     const data = await resp.json().catch(() => ({}));
@@ -261,15 +262,21 @@ export async function getPage<T>(path: string, signal?: AbortSignal): Promise<{ 
   }
   const items = (await resp.json()) as T[];
   const total = Number(resp.headers.get("X-Total-Count") ?? items.length);
-  return { items, total: Number.isFinite(total) ? total : items.length };
+  const cursor = resp.headers.get("X-Next-Cursor");
+  const offset = Number(resp.headers.get("X-Next-Offset"));
+  const next: Position | null = cursor ? { cursor }
+    : Number.isSafeInteger(offset) && offset > 0 ? { offset } : null;
+  const matches = resp.headers.get("X-Palette-Agents");
+  const agents: AgentMatch[] = matches ? JSON.parse(matches) : [];
+  return { items, total: Number.isFinite(total) ? total : items.length, next, agents };
 }
 
-/** The list query for a sidebar: how many rows, and the server-side
- *  project filter so filtered views reach the whole history. */
-export function listQuery(limit: number, projectFilter: string, extra = ""): string {
+export function listQuery(limit: number, projectFilter: string, next: Position | null = null): string {
   const q = new URLSearchParams({ limit: String(limit) });
   if (projectFilter) q.set("project", projectFilter);
-  return `?${q.toString()}${extra}`;
+  if (next && "cursor" in next) q.set("cursor", next.cursor);
+  if (next && "offset" in next) q.set("offset", String(next.offset));
+  return `?${q.toString()}`;
 }
 
 export async function del(path: string): Promise<void> {
@@ -472,8 +479,8 @@ export interface RunCall {
   stream_error?: boolean;  // the provider failed after accepting the stream
 }
 
-export function getRunCalls(runId: string): Promise<RunCall[]> {
-  return get<RunCall[]>(`/api/runs/${encodeURIComponent(runId)}/calls`);
+export function getRunCalls(runId: string, signal?: AbortSignal): Promise<RunCall[]> {
+  return get<RunCall[]>(`/api/runs/${encodeURIComponent(runId)}/calls`, signal);
 }
 
 /** One thing the agent did on its machine, as its own hooks (or telemetry,
@@ -539,8 +546,8 @@ export interface StepSummary {
   cost_usd: number;
 }
 
-export function getTraceSteps(sessionId: string): Promise<{ steps: Step[]; summary: StepSummary }> {
-  return get(`/api/traces/${encodeURIComponent(sessionId)}/steps`);
+export function getTraceSteps(sessionId: string, signal?: AbortSignal): Promise<{ steps: Step[]; summary: StepSummary }> {
+  return get(`/api/traces/${encodeURIComponent(sessionId)}/steps`, signal);
 }
 
 export function getSessionEvents(sessionId: string): Promise<AgentEvent[]> {
@@ -654,7 +661,7 @@ export function connectionStatus(listener: (up: boolean) => void): () => void {
 /** One captured call, as the proxy announces it on /ws the moment it
  *  lands — the substance behind the Live Loop stage (#96). */
 export interface LiveCall {
-  type: string;
+  type: "call";
   action_id: string;
   session_id: string | null;
   status_code: number;
@@ -672,14 +679,33 @@ export interface LiveCall {
   flags: string[];
 }
 
-/** Subscribe to live call events; returns an unsubscribe function.
- *  onEvent fires debounced (refetch trigger); onCall fires immediately
- *  per event with the parsed payload, for surfaces that stage calls as
- *  they happen. */
-export function liveUpdates(onEvent: () => void, onCall?: (ev: LiveCall) => void): () => void {
+type LiveRecord = LiveCall | { type: "agent_event"; session_id: string };
+interface Subscriber {
+  refresh: (sync?: boolean) => void;
+  record?: (ev: LiveRecord) => void;
+  stopOnly: boolean;
+}
+const subscribers = new Set<Subscriber>();
+let disconnect: (() => void) | null = null;
+
+/** Share one ticket and socket across the banner, controls and active view. */
+export function liveUpdates(refresh: Subscriber["refresh"], record?: (ev: LiveRecord) => void, stopOnly = false) {
+  const sub = { refresh, record, stopOnly };
+  subscribers.add(sub);
+  if (!disconnect) disconnect = connectLive();
+  return () => {
+    subscribers.delete(sub);
+    if (!subscribers.size) { disconnect?.(); disconnect = null; }
+  };
+}
+
+function connectLive(): () => void {
   let ws: WebSocket | null = null;
   let closed = false;
   let debounce: number | undefined;
+  let retry: number | undefined;
+  const dirty = new Set<Subscriber>();
+  const refreshAll = () => subscribers.forEach((s) => s.refresh(true));
   // Rejections back off (3s doubling to 60s). A dashboard holding a stale
   // key was hammering a rejecting server several times a second, forever —
   // seen live after a key rotation. A socket that OPENS resets the delay.
@@ -708,14 +734,20 @@ export function liveUpdates(onEvent: () => void, onCall?: (ev: LiveCall) => void
       notifyStatus();
     };
     ws.onmessage = (msg) => {
-      if (onCall) {
-        try {
-          const ev = JSON.parse(msg.data) as LiveCall;
-          if (ev && ev.type === "call") onCall(ev);
-        } catch { /* a malformed frame still triggers the refetch below */ }
+      if (closed) return;
+      let event: LiveRecord | { type: "calls_stopped" } | undefined;
+      try { event = JSON.parse(msg.data); } catch { /* refresh on an unknown frame */ }
+      for (const sub of subscribers) {
+        if (event && sub.stopOnly !== (event.type === "calls_stopped")) continue;
+        if (event?.type === "call" || event?.type === "agent_event") sub.record?.(event);
+        dirty.add(sub);
       }
-      window.clearTimeout(debounce);
-      debounce = window.setTimeout(onEvent, 400);
+      // Throttle instead of postponing forever during a busy stream.
+      if (debounce === undefined) debounce = window.setTimeout(() => {
+        debounce = undefined;
+        for (const sub of dirty) if (subscribers.has(sub)) sub.refresh();
+        dirty.clear();
+      }, 400);
     };
     ws.onclose = () => {
       if (counted) {
@@ -724,7 +756,7 @@ export function liveUpdates(onEvent: () => void, onCall?: (ev: LiveCall) => void
         notifyStatus();
       }
       if (!closed) {
-        window.setTimeout(connect, retryDelay);
+        retry = window.setTimeout(connect, retryDelay);
         if (!counted) retryDelay = Math.min(retryDelay * 2, 60000);
       }
     };
@@ -734,10 +766,12 @@ export function liveUpdates(onEvent: () => void, onCall?: (ev: LiveCall) => void
   // websocket events, so "ago" strings and inactivity-derived statuses
   // (running → ended) kept whatever the last render said. A slow steady
   // tick re-fetches even when nothing is happening.
-  const tick = window.setInterval(onEvent, 60_000);
+  const tick = window.setInterval(refreshAll, 60_000);
   return () => {
     closed = true;
     window.clearInterval(tick);
+    window.clearTimeout(debounce);
+    window.clearTimeout(retry);
     ws?.close();
   };
 }

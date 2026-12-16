@@ -1,9 +1,10 @@
-import { useRef, useCallback, useEffect, useState } from "react";
+import { useRef, useCallback, useEffect, useMemo, useState } from "react";
 import {
   Call, del, flagBadgeClass, flagInfo, fmtAgo, fmtNum, fmtTime, fmtUsd, get,
-  getCall, getPage, interactionTags, liftLoopBlock, listProjects, listQuery, liveUpdates, LoopBlock,
+  getCall, interactionTags, liftLoopBlock, LoopBlock,
   loopBlockState, post, ReplayResult,
   replayModels, replayTargets, ReplayTarget, Session, toolNames, Step, StepSummary, getTraceSteps, plural } from "../api";
+import { useHistory, useLiveDetail } from "../useHistory";
 import { LabelEditor, matchesFilter, PinButton, pinnedFirst, ProjectFilter, RUN_PREFIX, TimeSortToggle, timeSorted } from "./LabelBits";
 import { JobSummary, listReplayJobs } from "../api";
 import ProviderMark from "./ProviderMark";
@@ -466,7 +467,6 @@ export default function SessionsView({ focusSession, focusCall, onOpenRun, onSel
   onSelectedChange?: (id: string | null) => void;
   onCallFocused?: (sessionId: string, actionId: string | null) => void;
 }) {
-  const [sessions, setSessions] = useState<Session[]>([]);
   const [selected, setSelected] = useState<string | null>(focusSession ?? null);
 
   const focusSessionRef = useRef<string | null>(focusSession ?? null);
@@ -484,58 +484,30 @@ export default function SessionsView({ focusSession, focusCall, onOpenRun, onSel
   const [detailLoading, setDetailLoading] = useState(false);
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<Call[] | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);   // sessions fetch failed
   const [searchError, setSearchError] = useState<string | null>(null);
   const [mode, setMode] = useState<Mode>("overview");
-  const [projects, setProjects] = useState<string[]>([]);
   const [projectFilter, setProjectFilter] = useState("");
   const [oldestFirst, setOldestFirst] = useState(false);
   const [editing, setEditing] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
   const scope = useScope();
-  // #122: paged loading with the project filter applied server-side, so a
-  // filtered view reaches the whole history. Refs keep refresh's identity.
-  const PAGE = 50;
-  const [total, setTotal] = useState<number | null>(null);
-  const pageLimit = useRef(PAGE);
-  const filterRef = useRef("");
+  const { rows: sessions, projects, refreshProjects, reloadProjects, refresh, loadOlder, older, total,
+    error: loadError, loading, update } = useHistory<Session>("/api/sessions", projectFilter);
+  const selectedRef = useRef(selected);
+  useEffect(() => { selectedRef.current = selected; }, [selected]);
 
-  const refresh = useCallback(() => {
-    getPage<Session>(`/api/sessions${listQuery(pageLimit.current, filterRef.current)}`)
-      .then(({ items: v, total: n }) => { setSessions(v); setTotal(n); setLoadError(null); })
-      .catch((e) => setLoadError(String(e?.message || e)));
-    listProjects().then((r) => setProjects(r.projects)).catch(() => {});
-    // keep an open session view fresh too
-    setSelected((cur) => {
-      if (cur) get<Call[]>(`/session/${encodeURIComponent(cur)}`).then(setCalls).catch(() => {});
-      if (cur) getTraceSteps(cur).then(setTrace).catch(() => setTrace(null));
-      return cur;
-    });
+  const readDetail = useCallback(async (id: string | null, signal: AbortSignal, initial: boolean) => {
+    if (initial) {
+      setCalls([]); setTrace(null); setDetailLoading(!!id);
+    }
+    if (!id) return;
+    await Promise.allSettled([
+      get<Call[]>(`/session/${encodeURIComponent(id)}`, signal).then((v) => { if (!signal.aborted) setCalls(v); }),
+      getTraceSteps(id, signal).then((v) => { if (!signal.aborted) setTrace(v); }),
+    ]);
+    if (!signal.aborted) setDetailLoading(false);
   }, []);
-
-  useEffect(() => {
-    refresh();
-    return liveUpdates(refresh);
-  }, [refresh]);
-
-  useEffect(() => {
-    if (!selected) { setCalls([]); setTrace(null); setDetailLoading(false); return; }
-    let alive = true;
-    const id = selected;
-    setTrace(null);
-    setDetailLoading(true);
-    // Discard an out-of-order response for a session no longer selected.
-    const callsReq = get<Call[]>(`/session/${encodeURIComponent(id)}`)
-      .then((v) => { if (alive && id === selected) setCalls(v); })
-      .catch(() => { if (alive && id === selected) setCalls([]); });
-    const stepsReq = getTraceSteps(id)
-      .then((v) => { if (alive && id === selected) setTrace(v); })
-      .catch(() => { if (alive && id === selected) setTrace(null); });
-    Promise.allSettled([callsReq, stepsReq]).then(() => {
-      if (alive && id === selected) setDetailLoading(false);
-    });
-    return () => { alive = false; };
-  }, [selected]);
+  useLiveDetail(selected, refresh, readDetail);
 
   // A call named in the address (a deep link, a palette jump, or the
   // Timeline's own "Open this call") shows as its expanded card: the
@@ -571,7 +543,7 @@ export default function SessionsView({ focusSession, focusCall, onOpenRun, onSel
   // The grouped list in its rendered order. Computed once so the JSX and
   // the phone's prev/next arrows walk the same sequence — the eye's order,
   // headings and pins included.
-  const groupedList = (() => {
+  const groupedList = useMemo(() => {
     const list = pinnedFirst(timeSorted(sessions.filter((s) => matchesFilter(s, projectFilter)), oldestFirst));
     const groups: { key: string | null; title: string | null; items: typeof list }[] = [];
     if (projectFilter !== "") {
@@ -594,13 +566,15 @@ export default function SessionsView({ focusSession, focusCall, onOpenRun, onSel
       }
     }
     return groups;
-  })();
-  const ordered = groupedList.flatMap((g) => g.items);
-  const changeFilter = (f: string) => {
-    filterRef.current = f; pageLimit.current = PAGE; setProjectFilter(f); refresh();
+  }, [sessions, projectFilter, oldestFirst]);
+  const ordered = useMemo(() => groupedList.flatMap((g) => g.items), [groupedList]);
+  const step = async (index: number) => {
+    const target = ordered[index] ?? (await loadOlder())[0];
+    if (selectedRef.current === selected && target) {
+      setQuery("");
+      setSelected(target.session_id);
+    }
   };
-  const loadOlder = () => { pageLimit.current += PAGE; refresh(); };
-  const older = total !== null ? Math.max(0, total - sessions.length) : 0;
 
   return (
     <div className={`layout ${selected ? "has-detail" : ""}`}>
@@ -614,12 +588,11 @@ export default function SessionsView({ focusSession, focusCall, onOpenRun, onSel
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
-        <ProjectFilter projects={projects} value={projectFilter} onChange={changeFilter}
+        <ProjectFilter projects={projects} value={projectFilter} onChange={setProjectFilter}
                        runGroups={[...new Set(sessions.filter((x) => !x.project && x.run_id).map((x) => x.run_id!))]}
                        hasPinned={sessions.some((x) => x.pinned)}
                        knownApps={[...new Set(sessions.map((x) => x.app_id).filter(Boolean))] as string[]}
-                       onCreated={refresh}
-                       sessionCount={sessions.filter((x) => matchesFilter(x, projectFilter)).length} />
+                       onCreated={reloadProjects} sessionCount={total ?? undefined} />
         <TimeSortToggle oldestFirst={oldestFirst} onChange={setOldestFirst} />
         {(() => {
           return groupedList.map((g) => (
@@ -646,7 +619,7 @@ export default function SessionsView({ focusSession, focusCall, onOpenRun, onSel
             onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); setQuery(""); setSelected(s.session_id); } }}
           >
             <PinButton scope="session" refId={s.session_id} pinned={s.pinned}
-                       onSaved={refresh} />
+                       onSaved={(patch) => { update(s.session_id, patch); refresh(); }} />
             <button
               className="card-edit"
               title="Rename, add an icon and color, or file under a project"
@@ -707,7 +680,7 @@ export default function SessionsView({ focusSession, focusCall, onOpenRun, onSel
               <LabelEditor scope="session" refId={s.session_id}
                            label={s.label} project={s.project} projects={projects}
                            icon={s.icon} color={s.color}
-                           onSaved={refresh} onClose={() => setEditing(null)} />
+                           onSaved={(patch) => { update(s.session_id, patch); refreshProjects(); refresh(); }} onClose={() => setEditing(null)} />
             )}
             <div className="card-meta-row">
               <span className="dim">{fmtAgo(s.last_call_at ?? s.started_at)}</span>
@@ -740,8 +713,9 @@ export default function SessionsView({ focusSession, focusCall, onOpenRun, onSel
             </div>
           ));
         })()}
+        {loadError && sessions.length > 0 && <div className="empty">{loadError}</div>}
         {older > 0 && (
-          <button className="link-btn load-older" onClick={loadOlder}
+          <button className="link-btn load-older" onClick={loadOlder} disabled={loading}
                   title="The list shows the newest first; this brings the next 50 older sessions into it">
             Load older ({older} more)
           </button>
@@ -757,10 +731,10 @@ export default function SessionsView({ focusSession, focusCall, onOpenRun, onSel
               </button>
               <span className="mnav-spacer" />
               {idx >= 0 && <span className="mobile-pos">{idx + 1} / {ordered.length}</span>}
-              <button className="mobile-step" disabled={idx <= 0}
-                      onClick={() => { setQuery(""); setSelected(ordered[idx - 1].session_id); }}>‹</button>
-              <button className="mobile-step" disabled={idx < 0 || idx >= ordered.length - 1}
-                      onClick={() => { setQuery(""); setSelected(ordered[idx + 1].session_id); }}>›</button>
+              <button className="mobile-step" disabled={idx < 0 || (idx === 0 && (!oldestFirst || !older || loading))}
+                      onClick={() => step(idx - 1)}>‹</button>
+              <button className="mobile-step" disabled={idx < 0 || (idx === ordered.length - 1 && (oldestFirst || !older || loading))}
+                      onClick={() => step(idx + 1)}>›</button>
             </div>
           );
         })()}

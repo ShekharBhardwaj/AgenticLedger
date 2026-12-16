@@ -1,5 +1,7 @@
 """Reports: store aggregates, cache savings, digest text, and the API."""
 
+import csv
+import io
 import time
 
 import pytest
@@ -170,6 +172,70 @@ async def test_latency_percentiles_ignore_blocked_calls(store):
     gpt = next(m for m in raw["models"] if m["model_id"] == "gpt-4o")
     assert gpt["p50_latency_ms"] == 200.0
     assert gpt["p99_latency_ms"] == 200.0   # the 400ms call errored — excluded
+
+
+async def test_latency_percentiles_follow_model_provider_and_agent_groups(store):
+    # The same model name can denote different endpoints. Use 101 samples
+    # so nearest-rank and continuous percentiles coincide on both stores.
+    for n in range(101, 0, -1):
+        await store.save(f"direct-{n}", _req("shared", "openai"),
+                         _resp(1, 1, 0.001, latency=n), session_id="a")
+    await store.save("other", _req("shared", "azure-openai"),
+                     _resp(1, 1, 0.002, latency=555), session_id="b", agent_name="azure")
+    await store.save("failed", _req("shared", "gateway"),
+                     _resp(1, 1, 0.0, latency=1), session_id="c", status_code=500,
+                     agent_name="failed")
+    raw = await store.get_report_aggregates(0)
+
+    def percentiles(row):
+        return tuple(row[f"p{p}_latency_ms"] for p in (50, 95, 99))
+
+    models = {r["provider"]: percentiles(r) for r in raw["models"]}
+    agents = {r["agent_name"]: percentiles(r) for r in raw["agents"]}
+    assert models["openai"] == agents["(unattributed)"] == (51, 96, 100)
+    assert models["azure-openai"] == agents["azure"] == (555, 555, 555)
+    assert models["gateway"] == agents["failed"] == (None, None, None)
+
+
+async def test_large_report_scope_and_model_only_export_agree(store):
+    await _seed(store)
+    # More IDs than SQLite's usual 32,766 bind parameters. Repeated IDs
+    # may not multiply the matching calls or let an unselected session in.
+    ids = [f"outside-{i}" for i in range(33_000)] + ["s2", "s2"]
+    full = await store.get_report_aggregates(0, session_ids=ids)
+    exported = await store.get_report_aggregates(0, session_ids=ids, models_only=True)
+    assert full["models"] == exported["models"]
+    assert [(r["model_id"], r["call_count"]) for r in full["models"]] == [("gpt-4o", 2)]
+    assert sum(r["call_count"] for r in full["daily"]) == 2
+    assert [agent["agent_name"] for agent in full["agents"]] == ["writer"]
+    assert exported["daily"] == exported["agents"] == exported["teams"] == []
+    assert not (await store.get_report_aggregates(0, session_ids=[], models_only=True))["models"]
+
+
+def test_csv_uses_one_call_scan_and_matches_json(proxy):
+    client = proxy(dsn="sqlite:///:memory:")
+    store = client.app.state.store
+    client.portal.call(_seed, store)
+    expected = client.get("/api/reports").json()["models"]
+    statements = []
+    client.portal.call(store._db.set_trace_callback, statements.append)
+    try:
+        response = client.get("/api/reports.csv")
+    finally:
+        client.portal.call(store._db.set_trace_callback, None)
+    assert response.status_code == 200
+    assert len([s for s in statements if "from llm_calls" in s.lower()]) == 1
+    rows = list(csv.DictReader(io.StringIO(response.text)))
+    assert rows == [{k: str(v) for k, v in row.items()} for row in expected]
+
+
+async def test_team_costs_include_only_requested_successes_in_window(store):
+    for team, status, cost in (("one", 200, 0.00123), ("one", 500, 0.1),
+                               ("two", 200, 0.005), ("three", 200, 0.03)):
+        await store.save(f"{team}-{status}", _req("gpt-4o", "openai"),
+                         _resp(1, 1, cost), team=team, status_code=status)
+    assert await store.get_team_costs(["one", "two"], 0) == {"one": 0.00123, "two": 0.005}
+    assert await store.get_team_costs(["one", "two"], time.time() + 3600) == {}
 
 
 def test_estimate_whatif_math():
@@ -346,3 +412,18 @@ def test_report_csv_scopes_too(proxy):
     assert "gpt-4o" in body
     full = client.get("/api/reports.csv?days=7").text
     assert body != full
+
+
+def test_explicit_project_labels_keep_unfiled_totals_and_limit_csv(proxy):
+    client = proxy()
+    client.portal.call(_seed, client.app.state.store)
+    assert client.put("/api/labels/session/s2", json={"project": "writers"}).is_success
+    assert client.put("/api/labels/session/s1", json={"name": "unfiled"}).is_success
+    full = client.get("/api/reports").json()
+    assert full["totals"]["call_count"] == 3
+    assert [(p["project"], p["call_count"]) for p in full["projects"]] == [("writers", 2)]
+    scoped = client.get("/api/reports?project=writers").json()
+    assert scoped["totals"]["call_count"] == 2
+    export = client.get("/api/reports.csv?project=writers")
+    assert "gpt-4o,openai,2," in export.text and "claude" not in export.text
+    assert len(client.get("/api/reports.csv?project=missing").text.splitlines()) == 1

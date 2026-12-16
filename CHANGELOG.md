@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance and history
+- Runs and traces now search and page through the whole ledger. The API
+  supports stable cursors alongside offsets. The dashboard fetches a bounded
+  page on live updates and searches metadata on the server.
+- Indexed page selection, scoped call search and grouped report queries
+  reduce data transfer and memory use. See [benchmark results](docs/performance.md)
+  for timing, storage and throughput tradeoffs.
+
 ### Installation and releases
 - The quickstart records a local trace without sending a paid request. It
   includes working OpenAI and Anthropic examples, Docker access instructions

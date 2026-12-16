@@ -87,6 +87,7 @@ from .auth import (
 from .bedrock_auth import BedrockSigner
 from .detect import detect_agent
 from .export import build_export, render_html_report
+from .history import Cursor, History
 from .hooks_ingest import event_from_hook
 from .loops import (
     DEFAULT_REPEAT_THRESHOLD,
@@ -137,7 +138,7 @@ from .replay import (
     replay_step,
     replayable_reason,
 )
-from .reports import build_report, digest_text, estimate_whatif
+from .reports import add_cache_savings, build_report, digest_text, estimate_whatif
 from .reservations import (
     Reservation,
     ReservationLedger,
@@ -1571,16 +1572,16 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             rid = row.get("run_id")
             own = None
             if sid:
-                own = (self._sessions.get(sid) or {}).get("project")
+                own = self._sessions.get(sid)
             elif rid:
-                own = (self._runs.get(rid) or {}).get("project")
+                own = self._runs.get(rid)
             if own:
                 return own
             bound = self._rules.get(row.get("app_id") or "")
             if bound:
                 return bound
             if sid and rid:
-                return (self._runs.get(rid) or {}).get("project")
+                return self._runs.get(rid)
             return None
 
         def allows_project(self, project: Optional[str]) -> bool:
@@ -1592,53 +1593,18 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         def keep(self, rows: list) -> list:
             return rows if self.unscoped else [r for r in rows if self.allows_row(r)]
 
-        def matches_call(self, row: dict, filters: dict[str, str]) -> bool:
-            project = self.project_of(row)
-            if not self.allows_project(project):
-                return False
-
-            def contains(key, *values):
-                return key not in filters or any(
-                    filters[key] in (value or "").casefold() for value in values)
-
-            if not (contains("agent", row["agent_name"]) and contains("model", row["model_id"])
-                    and contains("project", project)):
-                return False
-            # The call exposes its IDs. Only consult the corresponding names
-            # when the run or trace itself is also visible in the sidebar.
-            rid, sid = row["run_id"], row["session_id"]
-            if not contains("run", rid):
-                if not self.unscoped and not self.allows_row(
-                        {"run_id": rid, "app_id": row["run_app_id"]}):
-                    return False
-                if not contains("run", self._runs.get(rid, {}).get("name")):
-                    return False
-            if contains("trace", sid) and contains("session", sid):
-                return True
-            if not self.unscoped and not self.allows_row({
-                "session_id": sid, "app_id": row["session_app_id"], "run_id": row["session_run_id"],
-            }):
-                return False
-            name = self._sessions.get(sid, {}).get("name")
-            return contains("trace", sid, name) and contains("session", sid, name)
-
     async def _scope_for(request: Request, principal: Principal, *, with_labels=False) -> "_Scope":
         if principal.projects is None and not with_labels:
             return _Scope(None, {}, {}, {})
         store = request.app.state.store
-        return _Scope(principal.projects, await store.get_labels("session"),
-                      await store.get_labels("run"), await store.get_project_rules())
+        assigned = await store.project_assignments()
+        return _Scope(principal.projects, assigned["session"], assigned["run"],
+                      await store.get_project_rules())
 
     async def _session_row(store, session_id: str) -> Optional[dict]:
         """Enough of a session to place it: its id, app and run."""
         calls = await store.get_session(session_id)
         return calls[0] if calls else None
-
-    async def _run_project_map(store) -> dict:
-        """run_id → explicitly assigned project, for session inheritance."""
-        return {rid: lab["project"]
-                for rid, lab in (await store.get_labels("run")).items()
-                if lab.get("project")}
 
     async def _run_in_scope(request: Request, principal: Principal, run_id: str) -> dict:
         """The run, when it exists and the person may see it; 404 otherwise,
@@ -1648,53 +1614,58 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             raise HTTPException(status_code=404, detail="run_id not found")
         return run
 
-    async def _scope_report(request: Request, principal: Principal, scope_ids, totals):
-        """Narrow a report's session set to the person's scope: the
-        per-session rows drop out-of-scope sessions, and the aggregate
-        queries run over exactly the ids that remain (an empty scope is an
-        empty report, not the whole ledger)."""
-        scope = await _scope_for(request, principal)
-        if scope.unscoped:
-            return scope_ids, totals
-        kept = [st for st in totals if scope.allows_row(st)]
-        return [st["session_id"] for st in kept], kept
+    async def _project_session_scope(store, principal: Principal, since_ts: float, project: str,
+                                     *, models_only: bool = False) -> tuple[Optional[list[str]], list]:
+        """Apply the viewer's scope and optional project/run filter together.
 
-    async def _project_session_scope(store, since_ts: float, project: str):
-        """Resolve a project filter (a name, or "run:<id>" for a run-default
-        group) to the session ids it covers in the window (#107). Returns
-        (scope_ids, totals_rows, resolved): scope_ids is None when there is
-        no filter; totals_rows are the per-session rows (pre-filtered when
-        scoped) for the by-project table; resolved(st) names a row's
-        project by the same three-source rule the sidebar uses."""
-        labels = await store.get_labels("session")
+        Only scoped reports need an ID list. Accumulate project totals as
+        sessions arrive so even a large history needs no list of session rows.
+        """
+        scoped = bool(project) or principal.projects is not None
+        if models_only and not scoped:
+            return None, []
+
+        assigned = await store.project_assignments()
         rules = await store.get_project_rules()
-        run_projects = await _run_project_map(store)
-        totals = await store.get_session_totals(since_ts)
+        scope = _Scope(principal.projects, assigned["session"], assigned["run"], rules)
+        run_id = project[4:] if project.startswith("run:") else None
+        candidates = None
+        if run_id is None and not (rules or assigned["run"]):
+            # Without inheritance the labels alone determine membership.
+            # Don't group every call just to find a handful of filed traces.
+            candidates = [sid for sid, name in assigned["session"].items()
+                          if scope.allows_project(name) and (not project or name == project)]
+            if not candidates or models_only:
+                # [] is no access, None is the entire ledger.
+                return (candidates if scoped else None), []
 
-        def resolved(st: dict) -> Optional[str]:
-            return ((labels.get(st["session_id"]) or {}).get("project")
-                    or rules.get(st.get("app_id") or "")
-                    or run_projects.get(st.get("run_id") or ""))
-
-        if not project:
-            return None, totals, resolved
-        if project.startswith("run:"):
-            run_id = project[len("run:"):]
-            keep = [st for st in totals if st.get("run_id") == run_id]
-        else:
-            keep = [st for st in totals if resolved(st) == project]
-        return [st["session_id"] for st in keep], keep, resolved
+        ids = [] if scoped else None
+        projects: dict = {}
+        async for st in store.iter_report_sessions(since_ts, totals=not models_only,
+                                                   session_ids=candidates):
+            resolved = scope.project_of(st)
+            if not scope.allows_project(resolved):
+                continue
+            if run_id is not None:
+                if st.get("run_id") != run_id:
+                    continue
+            elif project and resolved != project:
+                continue
+            if ids is not None:
+                ids.append(st["session_id"])
+            if not resolved or models_only:
+                continue
+            agg = projects.setdefault(resolved, {
+                "project": resolved, "call_count": 0, "session_count": 0,
+                "cost_usd": 0.0, "error_count": 0, "blocked_count": 0})
+            agg["call_count"] += st["call_count"]
+            agg["session_count"] += 1
+            agg["cost_usd"] += float(st["cost_usd"] or 0)
+            agg["error_count"] += int(st["error_count"] or 0)
+            agg["blocked_count"] += int(st["blocked_count"] or 0)
+        return ids, sorted(projects.values(), key=lambda p: -p["cost_usd"])
 
     # ── Complete history (#122) ──────────────────────────────────────────
-    # Lists used to stop at the latest 50, so older work vanished from
-    # navigation as history grew. Both lists now take a page (limit,
-    # offset) and server-side filters, and answer with the total in
-    # headers, so a dashboard can keep loading older rows and a script can
-    # walk everything. The aggregate query groups every call whatever the
-    # page size, so the filters run over the whole history in memory,
-    # bounded by _HISTORY_CAP rows; the response shape (an array) is
-    # unchanged for existing clients.
-    _HISTORY_CAP = 5000
     _PAGE_MAX = 500
 
     def _page_params(request: Request) -> tuple[int, int]:
@@ -1704,7 +1675,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         except ValueError:
             raise HTTPException(status_code=400,
                                 detail="limit and offset must be integers") from None
-        if limit < 1 or limit > _PAGE_MAX or offset < 0:
+        if limit < 1 or limit > _PAGE_MAX or not 0 <= offset < 2**63:
             raise HTTPException(status_code=400,
                                 detail=f"limit must be 1..{_PAGE_MAX} and offset >= 0")
         return limit, offset
@@ -1727,113 +1698,50 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             parsed = parsed.replace(tzinfo=datetime.timezone.utc)
         return parsed
 
-    def _in_window(row: dict, since, until) -> bool:
-        if since is None and until is None:
-            return True
-        try:
-            last = datetime.datetime.fromisoformat(str(row.get("last_call_at")))
-        except (TypeError, ValueError):
-            return False
-        if last.tzinfo is None:
-            last = last.replace(tzinfo=datetime.timezone.utc)
-        return (since is None or last >= since) and (until is None or last <= until)
-
-    def _project_match(row: dict, wanted: str) -> bool:
-        """Mirrors the dashboard's matchesFilter: a project name, __starred__
-        for pinned rows, run:<id> for a run's own unfiled sessions."""
-        if not wanted:
-            return True
-        if wanted == "__starred__":
-            return bool(row.get("pinned"))
-        if wanted.startswith("run:"):
-            return row.get("run_id") == wanted[4:]
-        return row.get("project") == wanted
-
-    def _model_match(row: dict, wanted: str) -> bool:
-        if not wanted:
-            return True
-        haystack = str(row.get("models") or row.get("model_id") or "").lower()
-        return wanted.lower() in haystack
-
-    def _text_match(row: dict, key: str, wanted: str) -> bool:
-        if not wanted:
-            return True
-        needle = wanted.lower()
-        return any(needle in str(row.get(f) or "").lower() for f in (key, "label", "agent_name"))
-
-    def _paged(rows: list, request: Request) -> JSONResponse:
+    async def _history(request: Request, kind: str) -> JSONResponse:
+        principal = await _require(request, ROLE_VIEWER)
         limit, offset = _page_params(request)
-        page = rows[offset:offset + limit]
-        headers = {"X-Total-Count": str(len(rows)), "X-Limit": str(limit),
-                   "X-Offset": str(offset)}
-        if offset + limit < len(rows):
-            headers["X-Next-Offset"] = str(offset + limit)
-        return JSONResponse(page, headers=headers)
-
-    @app.get("/api/sessions")
-    async def api_sessions(request: Request) -> JSONResponse:
-        """Sessions, newest first. Filters: project (a name, __starred__,
-        run:<id>), run_id, model (substring), since and until (ISO, on the
-        last call), q (session id, label or agent). Page with limit and
-        offset; X-Total-Count, X-Next-Offset in the headers."""
-        principal = await _require(request, ROLE_VIEWER)
-        store = request.app.state.store
-        q = request.query_params
+        q = dict(request.query_params)
         since, until = _time_param(request, "since"), _time_param(request, "until")
-        scope = await _scope_for(request, principal)
-        sessions = await store.list_sessions(limit=_HISTORY_CAP)
-        # Sessions the proxy never saw a call for but the agent's own record
-        # did (hooks behind a managed gateway) list beside the rest.
-        sessions = sorted(sessions + await store.list_event_only_sessions(limit=_HISTORY_CAP),
-                          key=lambda s: s.get("last_call_at") or "", reverse=True)
-        sessions = scope.keep(sessions)
-        sessions = _annotate_labels(
-            sessions, await store.get_labels("session"), "session_id",
-            await store.get_project_rules(),
-            await _run_project_map(store))
-        run_id = q.get("run_id") or ""
-        rows = [s for s in sessions
-                if _project_match(s, q.get("project") or "")
-                and (not run_id or s.get("run_id") == run_id)
-                and _model_match(s, q.get("model") or "")
-                and _in_window(s, since, until)
-                and _text_match(s, "session_id", q.get("q") or "")]
-        return _paged(rows, request)
-
-    @app.get("/api/runs")
-    async def api_runs(request: Request) -> JSONResponse:
-        """Runs, newest first. Filters: project (a name or __starred__),
-        status (running, flagged, complete, ended, stopped), model
-        (substring), since and until (ISO, on the last call), q (run id or
-        label). Page with limit and offset; X-Total-Count, X-Next-Offset in
-        the headers."""
-        principal = await _require(request, ROLE_VIEWER)
-        store = request.app.state.store
-        q = request.query_params
-        since, until = _time_param(request, "since"), _time_param(request, "until")
-        scope = await _scope_for(request, principal)
+        cursor = None
+        if "cursor" in q:
+            if "offset" in q:
+                raise HTTPException(status_code=400, detail="use either cursor or offset")
+            try:
+                cursor = Cursor.decode(q["cursor"], kind)
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e)) from None
         status = (q.get("status") or "").strip().lower()
-        if status and status not in ("running", "flagged", "complete", "ended", "stopped"):
+        if kind == "run" and status and status not in (
+                "running", "flagged", "complete", "ended", "stopped"):
             raise HTTPException(status_code=400,
                                 detail="status must be one of running, flagged, complete, "
                                        "ended, stopped")
-        runs = scope.keep(await store.list_runs(limit=_HISTORY_CAP))
-        ended = await store.get_run_end_markers([r["run_id"] for r in runs])
-        runs = _annotate_labels(runs, await store.get_labels("run"), "run_id",
-                                await store.get_project_rules())
-        rows = [
-            _with_run_status(r, loop_run_gap_seconds,
-                             explicitly_ended=_end_marker_holds(r, ended.get(r["run_id"])),
-                             stopped=r["run_id"] in request.app.state.stopped_runs)
-            for r in runs
-        ]
-        rows = [r for r in rows
-                if _project_match(r, q.get("project") or "")
-                and (not status or r["status"] == status)
-                and _model_match(r, q.get("model") or "")
-                and _in_window(r, since, until)
-                and _text_match(r, "run_id", q.get("q") or "")]
-        return _paged(rows, request)
+        q["status"] = status
+        page = History(kind, q, principal.projects, limit, offset, cursor,
+                       since.timestamp() if since else None,
+                       until.timestamp() if until else None, time.time() - loop_run_gap_seconds)
+        rows, total, more, agents = await request.app.state.store.history(page)
+        headers = {"X-Total-Count": str(total), "X-Limit": str(limit),
+                   "X-Offset": str(cursor.position if cursor else offset)}
+        if more:
+            headers["X-Next-Offset"] = str(more.position)
+            headers["X-Next-Cursor"] = more.encode(kind)
+        if page.agents:
+            headers["X-Palette-Agents"] = json.dumps(agents, ensure_ascii=True)
+        return JSONResponse(rows, headers=headers)
+
+    @app.get("/api/sessions")
+    async def api_sessions(request: Request) -> JSONResponse:
+        """Filter sessions by project, run_id, model, since, until and q.
+        Continue with X-Next-Cursor or use limit and offset."""
+        return await _history(request, "session")
+
+    @app.get("/api/runs")
+    async def api_runs(request: Request) -> JSONResponse:
+        """Filter runs by project, status, model, since, until and q.
+        Continue with X-Next-Cursor or use limit and offset."""
+        return await _history(request, "run")
 
     @app.post("/api/runs/{run_id}/end")
     async def api_run_end(run_id: str, request: Request) -> JSONResponse:
@@ -2053,10 +1961,14 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         principal = await _require(request, ROLE_VIEWER)
         store = request.app.state.store
         rules = await store.get_project_rules()
-        scope = await _scope_for(request, principal)
-        bound = {proj: app_id for app_id, proj in rules.items() if scope.allows_project(proj)}
+        # No row filing to resolve here. The principal's project set suffices.
+        projects = await store.list_projects()
+        if principal.projects is not None:
+            projects = [p for p in projects if p in principal.projects]
+        visible = set(projects)
+        bound = {proj: app_id for app_id, proj in rules.items() if proj in visible}
         return JSONResponse({
-            "projects": [p for p in await store.list_projects() if scope.allows_project(p)],
+            "projects": projects,
             "bindings": bound,   # project → app id it auto-files from
         })
 
@@ -2975,10 +2887,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         tz_offset_minutes = max(-840, min(tz_offset_minutes, 840))
         _since = time.time() - days * 86400
         store = request.app.state.store
-        scope_ids, _totals_rows, _resolved = await _project_session_scope(
-            store, _since, project)
-        scope_ids, _totals_rows = await _scope_report(
-            request, principal, scope_ids, _totals_rows)
+        scope_ids, projects = await _project_session_scope(store, principal, _since, project)
         raw = await store.get_report_aggregates(
             _since, tz_offset_minutes=tz_offset_minutes,
             session_ids=scope_ids)
@@ -2987,39 +2896,23 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             # Answer "who ran dry?" at a glance: pair each team's row with its
             # card's daily allowance and what it has spent TODAY (budgets are
             # daily-UTC, independent of the report window).
-            budgets = await request.app.state.store.get_team_budgets()
-            if budgets:
+            budgets = await store.get_team_budgets()
+            budgeted = [row["team"] for row in teams if row["team"] in budgets]
+            if budgeted:
                 day_start = (datetime.datetime.now(datetime.timezone.utc)
                              .replace(hour=0, minute=0, second=0, microsecond=0)
                              .timestamp())
+                spending = await store.get_team_costs(budgeted, day_start)
                 for row in teams:
-                    allowance = budgets.get(row.get("team"))
+                    allowance = budgets.get(row["team"])
                     if allowance is None:
                         continue
-                    spent = await request.app.state.store.get_team_cost(
-                        row["team"], day_start)
+                    spent = spending.get(row["team"], 0.0)
                     row["budget_daily"] = allowance
                     row["spent_today"] = round(spent, 4)
                     row["over_budget"] = spent >= allowance
-        # By-project rollup: per-session totals joined with the resolved
-        # project mapping (scoped rows only when a filter is active).
-        projects: dict = {}
-        for st in _totals_rows:
-            row_project = _resolved(st)
-            if not row_project:
-                continue
-            agg = projects.setdefault(row_project, {
-                "project": row_project, "call_count": 0, "session_count": 0,
-                "cost_usd": 0.0, "error_count": 0, "blocked_count": 0})
-            agg["call_count"] += st["call_count"]
-            agg["session_count"] += 1
-            agg["cost_usd"] += float(st["cost_usd"] or 0)
-            agg["error_count"] += int(st["error_count"] or 0)
-            agg["blocked_count"] += int(st["blocked_count"] or 0)
         return JSONResponse(build_report(
-            raw["daily"], raw["models"], raw["agents"], days, teams=teams,
-            projects=sorted(projects.values(),
-                            key=lambda p: -p["cost_usd"])))
+            raw["daily"], raw["models"], raw["agents"], days, teams=teams, projects=projects))
 
     @app.get("/api/reports.csv")
     async def api_reports_csv(request: Request, days: int = 30,
@@ -3029,16 +2922,12 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         await _audit(principal, request, "export_reports_csv",
                      details=f"days={days} project={project or '-'}")
         days = max(1, min(days, 365))
-        tz_offset_minutes = max(-840, min(tz_offset_minutes, 840))
         _since = time.time() - days * 86400
-        scope_ids, _rows, _ = await _project_session_scope(
-            request.app.state.store, _since, project)
-        scope_ids, _rows = await _scope_report(request, principal, scope_ids, _rows)
-        raw = await request.app.state.store.get_report_aggregates(
-            _since, tz_offset_minutes=tz_offset_minutes,
-            session_ids=scope_ids)
-        report = build_report(
-            raw["daily"], raw["models"], raw["agents"], days)
+        store = request.app.state.store
+        scope_ids, _ = await _project_session_scope(
+            store, principal, _since, project, models_only=True)
+        raw = await store.get_report_aggregates(_since, session_ids=scope_ids, models_only=True)
+        add_cache_savings(raw["models"])
 
         out = io.StringIO()
         writer = csv.writer(out)
@@ -3048,7 +2937,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             "cache_savings_usd", "error_calls", "blocked_calls",
             "p50_latency_ms", "p95_latency_ms", "p99_latency_ms"
         ])
-        for m in report["models"]:
+        for m in raw["models"]:
             writer.writerow([
                 m.get("model_id"),
                 m.get("provider"),
@@ -3441,27 +3330,19 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
 
     @app.get("/api/search")
     async def api_search(request: Request, q: str = "") -> JSONResponse:
-        """Newest 50 matching calls. Optional field filters are literal,
-        case-insensitive substrings applied together before the result cap."""
+        """Newest matching calls (limit 1–500, default 50). Apply all literal,
+        case-insensitive field filters and project visibility before limiting."""
         principal = await _require(request, ROLE_VIEWER)
+        limit, _ = _page_params(request)
         if not q.strip():
             return JSONResponse([])
-        filters = {key: value.casefold()
+        filters = {key: value
                    for key in ("agent", "model", "project", "run", "trace", "session")
                    if (value := request.query_params.get(key, "").strip())}
-        label_scopes = {"session" if key == "trace" else key
-                        for key in ("run", "trace", "session") if key in filters}
-        scope = await _scope_for(request, principal,
-                                 with_labels=bool(label_scopes) or "project" in filters)
-        store = request.app.state.store
-        if scope.unscoped and not filters:
-            results = await store.search(q.strip())
-        else:
-            results = await store.search(
-                q.strip(), matches=lambda row: scope.matches_call(row, filters),
-                label_scopes=set() if scope.unscoped else label_scopes)
+        results = await request.app.state.store.search(
+            q.strip(), limit=limit, filters=filters, projects=principal.projects)
         await _audit(principal, request, "search", q.strip()[:200])
-        return JSONResponse(scope.keep(results))
+        return JSONResponse(results)
 
     @app.get("/explain/{action_id}")
     async def explain(action_id: str, request: Request) -> JSONResponse:

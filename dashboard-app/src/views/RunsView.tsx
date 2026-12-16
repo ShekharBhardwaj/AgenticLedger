@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { plural,
   del as apiDel,
   FlaggedCall, flagBadgeClass, flagInfo, fmtAgo, fmtNum, fmtTime, fmtUsd, get,
-  getPage, getRunCalls, Iteration, listQuery, LiveCall, liveUpdates, post, Run, RunCall, runStatusInfo,
- listProjects,
+  getRunCalls, Iteration, LiveCall, post, Run, RunCall, runStatusInfo,
 } from "../api";
+import { useHistory, useLiveDetail } from "../useHistory";
 import { LoopAnatomy } from "../Anatomy";
 import RunStrip from "../RunStrip";
 import CompareView from "./CompareView";
@@ -121,7 +121,6 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
   focusRun?: string | null;
   onSelectedChange?: (id: string | null) => void;
 }) {
-  const [runs, setRuns] = useState<Run[]>([]);
   const [selected, setSelected] = useState<string | null>(focusRun ?? null);
   const [compare, setCompare] = useState<string[]>([]);
   const toggleCompare = (id: string) =>
@@ -140,9 +139,7 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
   const [subview, setSubview] = useState<"overview" | "activity" | "cache">("overview");
   const [showTools, setShowTools] = useState(false);
   useEffect(() => { setSubview("overview"); setShowTools(false); }, [selected]);
-  const [error, setError] = useState<string | null>(null);
   const [confirmStop, setConfirmStop] = useState(false);
-  const [projects, setProjects] = useState<string[]>([]);
   const [projectFilter, setProjectFilter] = useState("");
   const [editing, setEditing] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -195,99 +192,73 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
                 occurrences: number; prompt_chars: number; method: string } | null;
   }
   const [audit, setAudit] = useState<CacheAudit | null>(null);
-  const [loaded, setLoaded] = useState(false);   // first /api/runs has settled
+  const [auditLoading, setAuditLoading] = useState(false);
+  const [auditRevision, setAuditRevision] = useState(0);
+  const [detailLoading, setDetailLoading] = useState(false);
   const scope = useScope();
-  // #122: the sidebar loads a page and can keep loading older ones; the
-  // project filter goes to the server so a filtered view reaches the
-  // whole history, not the newest 50. Refs, so refresh keeps one identity
-  // and the live socket is not reopened on every change.
-  const PAGE = 50;
-  const [total, setTotal] = useState<number | null>(null);
-  const pageLimit = useRef(PAGE);
-  const filterRef = useRef("");
+  const { rows: runs, projects, refreshProjects, reloadProjects, refresh, loadOlder, older, total,
+    error, loading, update } = useHistory<Run>("/api/runs", projectFilter);
 
-  // #75 — stop/resume must flip the sidebar tile and the detail badge in
-  // the same render: update both local copies first, then re-fetch.
   const setRunStatus = (id: string, status: Run["status"]) => {
-    setRuns((cur) => cur.map((r) => (r.run_id === id ? { ...r, status } : r)));
-    setDetail((cur) => (cur && cur.run_id === id ? { ...cur, status } : cur));
+    update(id, { status });
+    setDetail((cur) => (cur?.run_id === id ? { ...cur, status } : cur));
   };
 
-  const refresh = useCallback(() => {
-    getPage<Run>(`/api/runs${listQuery(pageLimit.current, filterRef.current)}`)
-      .then(({ items: v, total: n }) => {
-        setRuns(v);
-        setTotal(n);
-        // Labels, ceilings and observed status can change without a new
-        // call. Merge the confirmed summary, preserving detail-only fields
-        // (e.g. burn rate) and the call-count key that prevents fetch loops.
-        setDetail((cur) => {
-          if (!cur) return cur;
-          const summary = v.find((r) => r.run_id === cur.run_id);
-          return summary ? { ...cur, ...summary } : cur;
-        });
-        setError(null);
-      })
-      .catch((e) => setError(String(e?.message || e)))
-      .finally(() => setLoaded(true));
-    listProjects().then((r) => setProjects(r.projects)).catch(() => {});
-  }, []);
-
+  // Keep edits and status changes in sync without losing detail-only fields.
   useEffect(() => {
-    refresh();
-    return liveUpdates(refresh, (ev) => {
-      if (ev.run_id && ev.run_id === selectedRef.current) {
-        setFeed((cur) => [{ ...ev, at: Date.now() }, ...cur].slice(0, 40));
-      }
+    setDetail((cur) => {
+      if (!cur) return cur;
+      const summary = runs.find((r) => r.run_id === cur.run_id);
+      return summary ? { ...cur, ...summary } : cur;
     });
-  }, [refresh]);
+  }, [runs]);
 
-  // Live-refresh key: the selected run's own call count. It changes ONLY
-  // when a real call lands, so the detail refetches as the run works
-  // without refiring on every unrelated /api/runs refresh. Depending on
-  // the whole `runs` array here caused a fetch storm — a new array
-  // identity every ~400ms launched four fetches each time until the
-  // browser ran out of connections (ERR_INSUFFICIENT_RESOURCES).
-  const liveCallCount = runs.find((r) => r.run_id === selected)?.call_count ?? 0;
+  const readDetail = useCallback(async (id: string | null, signal: AbortSignal, initial: boolean) => {
+    if (initial) {
+      setDetail(null); setIterations([]); setAnatomy([]); setFlags([]);
+      setDetailLoading(!!id);
+    }
+    if (!id) return;
+    const url = `/api/runs/${encodeURIComponent(id)}`;
+    await Promise.allSettled([
+      get<Run>(url, signal)
+        .then((v) => { if (!signal.aborted) setDetail(v); })
+        .finally(() => { if (!signal.aborted) setDetailLoading(false); }),
+      get<Iteration[]>(url + "/iterations", signal).then((v) => { if (!signal.aborted) setIterations(v); }),
+      getRunCalls(id, signal).then((v) => { if (!signal.aborted) setAnatomy(v); }),
+      get<FlaggedCall[]>(url + "/flags", signal).then((v) => { if (!signal.aborted) setFlags(v); }),
+    ]);
+  }, []);
+  const recordCall = useCallback((ev: LiveCall) => {
+    setFeed((cur) => [{ ...ev, at: Date.now() }, ...cur].slice(0, 40));
+  }, []);
+  useLiveDetail(selected, refresh, readDetail, recordCall);
 
+  // Only read the full cache audit when the user opens the Cache tab.
   useEffect(() => {
-    if (!selected) { setDetail(null); setIterations([]); setAnatomy([]); setFlags([]); return; }
-    let alive = true;
-    const id = selected;
-    const fresh = () => alive && id === selectedRef.current;
-    get<Run>(`/api/runs/${encodeURIComponent(id)}`).then((v) => { if (fresh()) setDetail(v); }).catch(() => { if (fresh()) setDetail(null); });
-    get<Iteration[]>(`/api/runs/${encodeURIComponent(id)}/iterations`)
-      .then((v) => { if (fresh()) setIterations(v); }).catch(() => { if (fresh()) setIterations([]); });
-    getRunCalls(id)
-      .then((v) => { if (fresh()) setAnatomy(v); }).catch(() => { if (fresh()) setAnatomy([]); });
-    get<FlaggedCall[]>(`/api/runs/${encodeURIComponent(id)}/flags`)
-      .then((v) => { if (fresh()) setFlags(v); }).catch(() => { if (fresh()) setFlags([]); });
-    return () => { alive = false; };
-  }, [selected, liveCallCount]);
-
-  // The cache audit is heavier (it reads the run's calls); fetch it once
-  // per selection, not on every new call.
-  useEffect(() => {
-    if (!selected) { setAudit(null); return; }
-    let alive = true;
-    const id = selected;
-    get<CacheAudit>(`/api/runs/${encodeURIComponent(id)}/cache-audit`)
-      .then((v) => { if (alive && id === selectedRef.current) setAudit(v); })
-      .catch(() => { if (alive && id === selectedRef.current) setAudit(null); });
-    return () => { alive = false; };
-  }, [selected]);
+    if (!selected || subview !== "cache") return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    setAuditLoading(true);
+    get<CacheAudit>(`/api/runs/${encodeURIComponent(selected)}/cache-audit`, signal)
+      .then((v) => { if (!signal.aborted) setAudit(v); })
+      .catch(() => { if (!signal.aborted) setAudit(null); })
+      .finally(() => { if (!signal.aborted) setAuditLoading(false); });
+    return () => controller.abort();
+  }, [selected, subview, auditRevision]);
 
   // The list in its rendered order — the phone's prev/next arrows walk
   // exactly what the eye saw, pins and sort direction included.
-  const ordered = pinnedFirst(timeSorted(runs.filter((r) => matchesFilter(r, projectFilter)), oldestFirst));
+  const ordered = useMemo(() =>
+    pinnedFirst(timeSorted(runs.filter((r) => matchesFilter(r, projectFilter)), oldestFirst)),
+    [runs, projectFilter, oldestFirst]);
   // The costliest loaded run sets the scale for the thin cost bar every
   // card wears, so the eye finds the money without reading numbers.
   const maxCardCost = Math.max(...ordered.map((r) => r.total_cost_usd || 0), 0);
-  const changeFilter = (f: string) => {
-    filterRef.current = f; pageLimit.current = PAGE; setProjectFilter(f); refresh();
+  const stepOlder = async () => {
+    const added = await loadOlder();
+    if (selectedRef.current === selected && added.length) setSelected(added[0].run_id);
   };
-  const loadOlder = () => { pageLimit.current += PAGE; refresh(); };
-  const older = total !== null ? Math.max(0, total - runs.length) : 0;
 
   return (
     <div className={`layout runs ${selected ? "has-detail" : ""}`}>
@@ -315,12 +286,11 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
             </div>
           )
         )}
-        <ProjectFilter projects={projects} value={projectFilter} onChange={changeFilter}
+        <ProjectFilter projects={projects} value={projectFilter} onChange={setProjectFilter}
                        runGroups={[...new Set(runs.filter((x) => !x.project).map((x) => x.run_id))]}
                        hasPinned={runs.some((x) => x.pinned)}
                        knownApps={[...new Set(runs.map((x) => x.app_id).filter(Boolean))] as string[]}
-                       onCreated={refresh}
-                       sessionCount={runs.filter((x) => matchesFilter(x, projectFilter)).length} />
+                       onCreated={reloadProjects} />
         <TimeSortToggle oldestFirst={oldestFirst} onChange={setOldestFirst} />
         {ordered.map((r) => (
           <div
@@ -330,7 +300,7 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
             role="button" tabIndex={0}
             onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); setSelected(r.run_id); } }}
           >
-            <PinButton scope="run" refId={r.run_id} pinned={r.pinned} onSaved={refresh} />
+            <PinButton scope="run" refId={r.run_id} pinned={r.pinned} onSaved={(patch) => { update(r.run_id, patch); refresh(); }} />
             <button
               className="card-edit"
               title="Rename, add an icon and color, or file under a project"
@@ -363,7 +333,7 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
               <LabelEditor scope="run" refId={r.run_id}
                            label={r.label} project={r.project} projects={projects}
                            icon={r.icon} color={r.color}
-                           onSaved={refresh} onClose={() => setEditing(null)} />
+                           onSaved={(patch) => { update(r.run_id, patch); refreshProjects(); refresh(); }} onClose={() => setEditing(null)} />
             )}
             <div className="card-sub">
               <span>{fmtAgo(r.last_call_at)}</span>
@@ -397,7 +367,7 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
           </div>
         ))}
         {older > 0 && (
-          <button className="link-btn load-older" onClick={loadOlder}
+          <button className="link-btn load-older" onClick={loadOlder} disabled={loading}
                   title="The list shows the newest first; this brings the next 50 older runs into it">
             Load older ({older} more)
           </button>
@@ -414,10 +384,10 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
               </button>
               <span className="mnav-spacer" />
               {idx >= 0 && <span className="mobile-pos">{idx + 1} / {ordered.length}</span>}
-              <button className="mobile-step" disabled={idx <= 0}
-                      onClick={() => setSelected(ordered[idx - 1].run_id)}>‹</button>
-              <button className="mobile-step" disabled={idx < 0 || idx >= ordered.length - 1}
-                      onClick={() => setSelected(ordered[idx + 1].run_id)}>›</button>
+              <button className="mobile-step" disabled={idx < 0 || (idx === 0 && (!oldestFirst || !older || loading))}
+                      onClick={() => idx === 0 ? stepOlder() : setSelected(ordered[idx - 1].run_id)}>‹</button>
+              <button className="mobile-step" disabled={idx < 0 || (idx === ordered.length - 1 && (oldestFirst || !older || loading))}
+                      onClick={() => idx === ordered.length - 1 ? stepOlder() : setSelected(ordered[idx + 1].run_id)}>›</button>
             </div>
           );
         })()}
@@ -429,7 +399,7 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
             onSwap={() => setCompare((c) => [c[1], c[0]])}
             onOpenSession={onOpenSession}
           />
-        ) : !detail && !loaded ? (
+        ) : !detail && (detailLoading || (total === null && !error)) ? (
           <div className="landing"><div className="landing-quiet">Loading runs…</div></div>
         ) : !detail && selected ? (
           <div className="landing">
@@ -738,7 +708,11 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
               const saveCeiling = (v: number) => {
                 setCeilingState("saving");
                 setLabel("run", detail.run_id, { budget_usd: v })
-                  .then(() => { setCeilingState(null); setCeilingEdit(null); refresh(); })
+                  .then(() => {
+                    update(detail.run_id, { budget_usd: v || null });
+                    setDetail((cur) => cur?.run_id === detail.run_id ? { ...cur, budget_usd: v || null } : cur);
+                    setCeilingState(null); setCeilingEdit(null); refresh();
+                  })
                   .catch((e) => setCeilingState(
                     `ceiling may not have saved: ${e?.message || "request failed"}. Reopen the run to confirm the current ceiling before retrying.`));
               };
@@ -834,8 +808,8 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
 
 
             {subview === "cache" && (
-              !audit ? (
-                <div className="empty">The cache audit did not load. <button className="link-btn" onClick={refresh}>Retry</button></div>
+              auditLoading ? <div className="empty">Loading the cache audit…</div> : !audit ? (
+                <div className="empty">The cache audit did not load. <button className="link-btn" onClick={() => setAuditRevision((n) => n + 1)}>Retry</button></div>
               ) : (
               <div className={`cache-panel ${audit.verdict}`}>
                 <div className="cache-headline">

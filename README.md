@@ -385,29 +385,15 @@ signature/SBOM verification, enterprise mirrors, and scaling guidance in
 
 ## The numbers
 
-Measured, not promised. Reproduce them with
-`python scripts/loadtest.py --calls 2000 --seed 1000000` (Apple M-series
-MacBook, SQLite backend; re-measured on 0.10 with the provider adapter
-architecture in place - same numbers, 2,580 to 2,800 calls/s on both):
+On an Apple M3 Max with one million synthetic calls, a 50-row session page
+took 73 ms on SQLite and 59 ms on local PostgreSQL 16. A run page took
+83 ms and 77 ms respectively. Both returned the full counts of 25,000
+sessions and 12,500 runs. These are warm median API times on a local test
+machine. Filtering and counting still depend on history size.
 
-| What | Result |
-|---|---|
-| Sustained capture throughput | 2,886 proxied calls/sec |
-| Added latency per call | 10ms p50 · 12ms p95 |
-| Direct store writes | ~38,000 saves/sec |
-| One million calls on disk | 271 MB |
-| Open one session at 1M calls | 2 ms |
-| Session list at 1M calls | 335 ms |
-| 30-day report at 1M calls | 719 ms |
-
-The honest caveats: the session list aggregates every session on every
-load, so it grows with total history; the report window uses a timestamp
-index, so it grows with the window's traffic, not the table. Your agent's
-provider latency (hundreds of ms per call) dwarfs the proxy's overhead by
-an order of magnitude. Postgres numbers vary with your server; the same
-script measures them with `--dsn`. Cost math has its own guardrails and
-a five-minute parity check against your provider console: see
-[docs/accuracy.md](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/accuracy.md).
+See the [reproducible benchmark](docs/performance.md) for the dataset,
+concurrent capture rates, memory use, index cost and before-and-after results.
+See [cost accuracy](docs/accuracy.md) to check pricing against your provider.
 
 ## What gets captured
 
@@ -458,8 +444,8 @@ Beside the model calls, a session can carry the agent's own record: `agenticledg
 | `DELETE` | `/api/users/{user_id}` | Delete a user's captured calls and tool executions linked to those calls. Requires an admin with access to all projects. |
 | `GET` | `/` | Live dashboard |
 | `WS` | `/ws` | WebSocket stream - powers live dashboard updates |
-| `GET` | `/api/sessions` | Sessions with aggregated stats, newest first. Page with `limit` (1 to 500, default 50) and `offset`; filter with `project` (a name, `__starred__`, or `run:<id>`), `run_id`, `model`, `since`, `until` (ISO, on the last call) and `q` (id, label or agent). `X-Total-Count` and `X-Next-Offset` headers say how much more there is. |
-| `GET` | `/api/runs` | Loop runs (explicit or auto-inferred) with iterations, cost, status, and flagged-call counts, newest first. Same paging and headers; filters `project`, `status` (`running`, `flagged`, `complete`, `ended`, `stopped`), `model`, `since`, `until`, `q` (id or label). |
+| `GET` | `/api/sessions` | Sessions with aggregated stats, newest first. Page with `limit` (1 to 500, default 50) and `cursor` or `offset`. Filter with `project` (a name, `__starred__`, or `run:<id>`), `run_id`, `model`, `since`, `until` (ISO, on the last call) and `q` (id, label or agent). Read `X-Total-Count` and pass `X-Next-Cursor` back as `cursor` for the next page. `X-Next-Offset` is also available. |
+| `GET` | `/api/runs` | Loop runs (explicit or auto-inferred) with iterations, cost, status, and flagged-call counts, newest first. Same paging and headers. Filters include `project`, `status` (`running`, `flagged`, `complete`, `ended`, `stopped`), `model`, `since`, `until`, `q` (id or label). |
 | `GET` | `/api/runs/{run_id}` | One run's status (`running` / `flagged` / `complete` / `ended` / `stopped`) - poll this from loop scripts |
 | `POST` | `/api/stop` | Stop all calls: the fleet-wide emergency stop. The proxy refuses new model calls until lifted, including replays. An in-flight replay may finish. All remaining steps are cancelled, even if the stop is lifted immediately. The stop survives a restart (editor). `DELETE` lifts it, `GET` reports who engaged it and since when. |
 | `GET` | `/api/sessions/{session_id}/tools` | Derived tool executions - each tool call paired with its result, latency, and error status |
@@ -488,7 +474,7 @@ Beside the model calls, a session can carry the agent's own record: `agenticledg
 | `GET` | `/api/runs/{run_id}/cache-audit` | The repeat-discount this run was eligible for and received: verdict, reason, fix, exact discount, labeled estimate |
 | `POST` | `/api/redetect` | Re-run framework detection over unattributed history; returns examined, updated, and per-framework counts |
 | `POST` | `/api/replay` | Re-execute a captured call - same provider or translated to the other one (`model` + optional `provider`); result stored linked to the original |
-| `GET` | `/api/search?q=...` | Search captured calls. Optional `agent`, `model`, `project`, `run`, `trace` and `session` filters match case-insensitive substrings. All filters apply before returning the 50 newest matches. |
+| `GET` | `/api/search?q=...` | Search captured calls. Optional `agent`, `model`, `project`, `run`, `trace` and `session` filters match case-insensitive substrings. All filters apply before the `limit` (1 to 500, default 50). |
 | `GET` | `/session/{session_id}` | All calls in a session, ordered by time |
 | `GET` | `/explain/{action_id}` | Single call by action ID |
 | `GET` | `/export/{session_id}` | JSON compliance export with SHA-256 integrity hash |

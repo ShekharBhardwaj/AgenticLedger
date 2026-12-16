@@ -206,7 +206,7 @@ async def store() -> Store:
 
 _FULL_PG_DSN = os.environ.get("AGENTICLEDGER_TEST_FULL_PG_DSN")
 _ALL_TABLES = ("replay_steps, llm_calls, api_tokens, audit_log, tool_executions, agent_events, "
-               "run_markers, run_signatures, labels")
+               "run_markers, run_signatures, labels, notifications, signins, people")
 
 
 async def _drop_all_pg_tables() -> None:

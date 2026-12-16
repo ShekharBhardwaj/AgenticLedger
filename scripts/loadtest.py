@@ -68,25 +68,30 @@ async def measure_throughput(dsn: str, calls: int, concurrency: int) -> dict:
             base_url=UPSTREAM,
         )
         # Warm up (schema, first-connection costs stay out of the number).
-        await client.post("/v1/chat/completions", json=payload)
+        (await client.post("/v1/chat/completions", json=payload)).raise_for_status()
 
         latencies: list[float] = []
-        sem = asyncio.Semaphore(concurrency)
+        pending = iter(range(calls))
 
-        async def one(i: int) -> None:
-            async with sem:
+        async def worker() -> None:
+            for i in pending:
                 t0 = time.perf_counter()
                 r = await client.post(
                     "/v1/chat/completions", json=payload,
-                    headers={"x-agenticledger-session-id": f"load-{i % 50}"},
+                    headers={"x-agenticledger-session-id": f"load-{i % 50}",
+                             "x-agenticledger-run-id": f"load-run-{i % 25}"},
                 )
                 r.raise_for_status()
                 latencies.append(time.perf_counter() - t0)
 
         t0 = time.perf_counter()
-        await asyncio.gather(*(one(i) for i in range(calls)))
+        await asyncio.gather(*(worker() for _ in range(min(calls, concurrency))))
         wall = time.perf_counter() - t0
 
+    if app.state.capture_dropped or app.state.capture_persisted != calls + 1:
+        raise RuntimeError(f"Expected {calls + 1} captures including warmup, "
+                           f"persisted {app.state.capture_persisted}, "
+                           f"dropped {app.state.capture_dropped}")
     latencies.sort()
     return {
         "calls": calls,
@@ -163,6 +168,8 @@ async def main() -> int:
                     help="Postgres DSN; default is a temp SQLite file")
     args = ap.parse_args()
 
+    if args.concurrency < 1 or args.calls < 1 or args.seed < 0:
+        ap.error("calls and concurrency must be positive and seed non-negative")
     if args.dsn:
         dsn, db_path = args.dsn, None
     else:
