@@ -23,13 +23,17 @@ a rule you set (a wall), and shows the recording to the people you allow
   what tools it ran, with an integrity-tagged export;
 - replay and what-if analysis on captured prompts, when configured.
 
-The ledger never changes the content of a call.
+By default calls keep their requested model. The optional
+[intelligent gateway](../intelligent-gateway.md) can change model selection
+and return stored answers for explicitly cacheable requests. Account for
+the local embedding service and its own logs when configuring that feature.
 
 ## Categories of data
 
 | Category | Held when | Notes |
 |---|---|---|
 | Prompt and response content: system prompts, messages, tool definitions, tool results, model output | `AGENTICLEDGER_CAPTURE_LEVEL=full` (the default) | Whatever your agents send: this may contain personal data, confidential business data, or special-category data depending on your use. Redaction (`AGENTICLEDGER_REDACT`, `AGENTICLEDGER_REDACT_PATTERNS`) scrubs email addresses, national id numbers, card numbers, IP addresses, API keys and your own patterns before storage. `metadata` capture level stores none of this category. |
+| Semantic cache | Explicit opt-in, full capture without redaction | Short-lived in-memory vectors, answer text and a scope digest per worker. Eligible prompt text goes to the configured loopback embedding service. |
 | Call metadata | Always | Model, provider, timestamps, token counts, cost, latency, HTTP status, error detail, cache usage. |
 | Attribution | When the agent sends it | Session id, run id, iteration, agent name, `user_id`, environment, team (from a team card), app id, framework detected from the request shape. `user_id` is whatever your agents put in the header: an employee id, a customer id, or nothing. |
 | Operator identity | When operators use the dashboard or API | The audit trail records the acting key (token name and role, or "master", or "open" on the local machine), the client address (forwarded address behind a proxy), the action and its target. |

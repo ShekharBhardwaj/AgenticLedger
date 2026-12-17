@@ -20,7 +20,7 @@ flowchart LR
         C[capture<br/>fail-open: a store outage<br/>never blocks the agent]
     end
 
-    P -->|response, untouched| A
+    P -->|provider response or opted-in cache hit| A
     F <--> U[Provider<br/>OpenAI · Anthropic · gateway · local]
     C --> S[(store.py<br/>SQLite or Postgres,<br/>one contract, two dialects)]
 ```
@@ -47,6 +47,7 @@ flowchart LR
 
 | Module | Owns | Change it when |
 |---|---|---|
+| `proxy/gateway.py`, `proxy/gateway_cache.py` | Optional same-upstream model pools, ordered fallback and worker-local semantic reuse | [Gateway rules and lifecycle](docs/intelligent-gateway.md) |
 | `proxy/app.py` | HTTP surface: proxying, walls, every `/api` route | new endpoint, new enforcement |
 | `proxy/store.py` | persistence, two dialects behind one contract (`_pg_plain` keeps them identical) | schema, queries; always both dialects, CI runs the full suite on real Postgres |
 | `proxy/detect.py` | zero-config fingerprints (Claude Code, BMAD, OpenClaw) | teaching a new framework; `POST /api/redetect` backfills history |

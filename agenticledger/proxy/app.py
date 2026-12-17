@@ -90,6 +90,8 @@ from .datasets import dataset_payload, install_datasets
 from .detect import detect_agent
 from .evaluation import evaluate_replay
 from .export import build_export, render_html_report
+from .gateway import Gateway
+from .gateway_cache import cached_response
 from .history import Cursor, History
 from .hooks_ingest import event_from_hook
 from .loops import (
@@ -188,6 +190,7 @@ _AL_HEADERS = {
     "x-agenticledger-run-id",
     "x-agenticledger-iteration",
     "x-agenticledger-ingest-key",
+    "x-agenticledger-cache",
     "x-agenticledger-api-key",
 }
 
@@ -391,6 +394,7 @@ def create_app(
     replay_api_key: Optional[str] = None,   # enables POST /api/replay when set
     replay_targets: Optional[dict] = None,  # {"openai": {"url", "key"}, "anthropic": {...}}
     oidc_config: Optional[OIDCConfig] = None,   # sign in with an identity provider (0.16)
+    gateway_config: Optional[dict | str] = None,
 ) -> FastAPI:
 
     broadcaster = _Broadcaster()
@@ -429,6 +433,7 @@ def create_app(
     # only (never to the response returned to the agent).
     _capture_level = normalize_capture_level(capture_level)
     _redactor = redactor
+    gateway = Gateway(gateway_config, allow_cache=_capture_level == "full" and not (redactor and redactor.enabled))
     # Serialize the final replay source check + save with erasure. Never
     # hold the lock over an upstream request.
     _erasure_lock = asyncio.Lock()
@@ -590,6 +595,7 @@ def create_app(
             task.cancel()
         if pending_replays:
             await asyncio.gather(*pending_replays, return_exceptions=True)
+        gateway.clear()
         await app.state.store.close()
         await app.state.client.aclose()
         if app.state.client_anthropic is not None:
@@ -790,6 +796,7 @@ def create_app(
                 async with _erasure_lock:
                     deleted = await app.state.store.purge_older_than(cutoff)
                 if deleted:
+                    gateway.clear()
                     logger.info(
                         "Retention: purged %d calls older than %s days", deleted, _retention_days
                     )
@@ -1237,6 +1244,7 @@ def create_app(
             f'agenticledger_notifications_total{{outcome="failed"}} {_notifier.failed}',
             f'agenticledger_notifications_total{{outcome="suppressed"}} {_notifier.suppressed}',
         ]
+        lines.extend(gateway.metrics())
         refusals = getattr(app.state, "refusals", {})
         lines += [f'agenticledger_refusals_total{{reason="{r}"}} {refusals.get(r, 0)}'
                   for r in _REFUSAL_REASONS]
@@ -2109,6 +2117,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                     raise HTTPException(status_code=409, detail="File mixed sessions before purging this project")
                 async with _erasure_lock:
                     counts = await store.delete_sessions(session_ids)
+                    gateway.clear()
         unfiled = await store.unfile_project(name)
         return JSONResponse({"project": name, "purged": purge,
                              "sessions_deleted": len(session_ids),
@@ -2263,6 +2272,22 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
 
         asyncio.get_running_loop().create_task(_later())
         return JSONResponse({"restarting": True})
+
+    @app.get("/api/gateway")
+    async def api_gateway(request: Request) -> JSONResponse:
+        principal = await _require(request, ROLE_ADMIN)
+        if principal.projects is not None:
+            raise HTTPException(403, "Gateway statistics require fleet access.")
+        return JSONResponse(gateway.report(), headers={"Cache-Control": "no-store"})
+
+    @app.delete("/api/gateway/cache")
+    async def clear_gateway_cache(request: Request) -> JSONResponse:
+        principal = await _require(request, ROLE_ADMIN)
+        if principal.projects is not None:
+            raise HTTPException(403, "Clearing the gateway cache requires fleet access.")
+        await _audit(principal, request, "gateway_cache_clear")
+        gateway.clear()
+        return JSONResponse({"cleared": True})
 
     @app.get("/api/settings")
     async def api_settings(request: Request) -> JSONResponse:
@@ -3464,6 +3489,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         await _audit(principal, request, "delete_session", session_id, "requested")
         async with _erasure_lock:
             counts = await request.app.state.store.delete_sessions([session_id])
+            gateway.clear()
         if not any(counts.values()):
             raise HTTPException(status_code=404, detail="session_id not found")
         return JSONResponse({"deleted": counts["calls_deleted"], **counts})
@@ -3478,6 +3504,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         await _audit(principal, request, "erase_user", user_id, "requested")
         async with _erasure_lock:
             counts = await request.app.state.store.delete_user_records(user_id)
+            gateway.clear()
         return JSONResponse({"deleted": counts["calls_deleted"], **counts})
 
     @app.get("/api/audit")
@@ -4179,6 +4206,15 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                     f"DELETE /api/sessions/{_sid}/loop-block",
                     status=429, headers={"Retry-After": "60"})
 
+        route = (gateway.plan(path, body_json, len(body_bytes), request.app.state.stop_generation)
+                 if gateway.pools else None)
+        if route:
+            # Every possible dispatch is governed, including a retry after a 429.
+            for target in route.models:
+                error = check_policies(target, route.pool.rule["provider"], _fleet_policy, card_policy)
+                if error:
+                    return await _file_refusal(refusal_type(error), error, status=403)
+
         # ── Operator kill switch ─────────────────────────────────────────────
         # A stopped run's calls are refused before they cost anything. Same
         # semantics as the budget wall: captured with a "blocked:" detail
@@ -4201,10 +4237,22 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         if (is_llm_path and not is_count_tokens
                 and (_any_budget or request.app.state.run_ceilings)):
             _estimate: Optional[float] = None
-            with suppress(Exception):
-                _estimate = estimate_call_cost(normalize_request(body_json, path))
-            if _estimate is None and _any_budget and _budget_unpriced == "refuse":
-                _model = str((body_json or {}).get("model") or "?").replace("\n", " ")[:120]
+            unpriced = None
+            if route:
+                # One request can settle on any of these models. Reserve the highest estimate.
+                for target in route.models:
+                    cost = None
+                    with suppress(Exception):
+                        cost = estimate_call_cost(normalize_request(dict(body_json, model=target), path))
+                    if cost is None:
+                        unpriced = target
+                    else:
+                        _estimate = max(_estimate or 0.0, cost)
+            else:
+                with suppress(Exception):
+                    _estimate = estimate_call_cost(normalize_request(body_json, path))
+            if (_estimate is None or unpriced) and _any_budget and _budget_unpriced == "refuse":
+                _model = str(unpriced or body_json.get("model") or "?").replace("\n", " ")[:120]
                 unpriced_error = (
                     f"model '{_model}' has no price in the packs, so it cannot be "
                     "counted against a budget, and AGENTICLEDGER_BUDGET_UNPRICED is "
@@ -4369,11 +4417,23 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         # produced silent binary garbage on non-streaming responses.
         forward_headers["accept-encoding"] = "gzip, deflate"
 
+        def stopped():
+            state = request.app.state
+            return (state.calls_stopped or state.stop_generation != route.generation
+                    or (_stopped_run and _stopped_run in state.stopped_runs))
+
+        if route:
+            if stopped():
+                return await _file_refusal("calls_stopped", "Gateway dispatch stopped by operator.")
+            route.pool.stats["requests"] += 1
+
         if is_streaming:
             response = await _streaming_proxy(
                 request, path, body_bytes, body_json, forward_headers, action_id,
-                meta, _capture, _budget_warning, reservation,
+                meta, _capture, _budget_warning, reservation, route, stopped,
             )
+            if route:
+                response.headers.update(route.headers())
             admission.pop_all()
             return response
 
@@ -4382,19 +4442,36 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         query = dict(request.query_params)
         forward_headers = _outbound_headers(request.app, client, path, request.method,
                                             forward_headers, body_bytes, query)
+        lookup = None
+        if (route and route.pool.rule.get("semantic_cache") and gateway.allow_cache
+                and path == "v1/chat/completions"):
+            lookup = await gateway.cache.lookup(request, body_json, route)
+            if stopped():
+                return await _file_refusal("calls_stopped", "Gateway dispatch stopped by operator.")
         try:
-            upstream_resp = await client.request(
-                method=request.method,
-                url=_upstream_path(client, path),
-                content=body_bytes,
-                headers=forward_headers,
-                params=query,
-            )
+            if lookup and lookup.answer:
+                body_json["model"] = route.model
+                upstream_resp = cached_response(route.model, lookup.answer)
+            elif route:
+                upstream_resp, _ = await route.send(
+                    client, _upstream_path(client, path), body_json, forward_headers, query, stopped)
+                if lookup and route.attempts == 1:
+                    gateway.cache.remember(lookup, upstream_resp)
+            else:
+                upstream_resp = await client.request(
+                    method=request.method,
+                    url=_upstream_path(client, path),
+                    content=body_bytes,
+                    headers=forward_headers,
+                    params=query,
+                )
         except httpx.TransportError as exc:
             response = await _upstream_unreachable(
                 request, path, body_json, action_id, meta, _capture,
                 _budget_warning, exc, (time.monotonic() - start) * 1000,
                 is_llm_call, reservation)
+            if route:
+                response.headers.update(route.headers())
             admission.pop_all()
             return response
         latency_ms = (time.monotonic() - start) * 1000
@@ -4435,7 +4512,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         return Response(
             content=upstream_resp.content,
             status_code=upstream_resp.status_code,
-            headers=_response_headers(upstream_resp.headers, action_id, meta),
+            headers={**_response_headers(upstream_resp.headers, action_id, meta),
+                     **(route.headers() if route else {})},
             media_type=upstream_resp.headers.get("content-type"),
         )
 
@@ -4499,23 +4577,25 @@ async def _streaming_proxy(
     capture,
     budget_warning: Optional[str] = None,
     reservation: Optional[Reservation] = None,
+    route=None,
+    stopped=None,
 ) -> Response:
     client: httpx.AsyncClient = _upstream_client(request.app, path)
     query = dict(request.query_params)
     forward_headers = _outbound_headers(request.app, client, path, request.method,
                                         forward_headers, body_bytes, query)
 
-    stream_ctx = client.stream(
-        method=request.method,
-        url=_upstream_path(client, path),
-        content=body_bytes,
-        headers=forward_headers,
-        params=query,
-    )
-
     start = time.monotonic()
     try:
-        upstream = await stream_ctx.__aenter__()
+        if route:
+            upstream, stream_ctx = await route.send(
+                client, _upstream_path(client, path), body_json, forward_headers, query, stopped, stream=True)
+        else:
+            stream_ctx = client.stream(
+                method=request.method, url=_upstream_path(client, path),
+                content=body_bytes, headers=forward_headers, params=query,
+            )
+            upstream = await stream_ctx.__aenter__()
     except httpx.TransportError as exc:
         return await _upstream_unreachable(
             request, path, body_json, action_id, meta, capture,
@@ -4945,7 +5025,8 @@ def _response_headers(
 ) -> dict:
     # httpx decodes the body. Starlette recomputes its length for buffered
     # responses and leaves it unset for streams.
-    strip = {"content-encoding", "transfer-encoding"}
+    strip = {"content-encoding", "transfer-encoding", "x-agenticledger-model",
+             "x-agenticledger-attempts", "x-agenticledger-cache"}
     if "content-encoding" in upstream_headers:
         strip.add("content-length")
     headers = {

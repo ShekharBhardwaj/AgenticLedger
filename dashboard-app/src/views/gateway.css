@@ -1,0 +1,10 @@
+.gateway-panel { margin-bottom: 24px; font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }
+.gateway-controls, .gateway-weight > div { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; }
+.gateway-rule {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr));
+  gap: 16px; padding: 16px; margin: 12px 0; font-variant-numeric: tabular-nums;
+  border: 1px solid var(--border); border-radius: 10px; background: var(--bg-card);
+}
+.gateway-rule p { margin: 6px 0; }
+.gateway-weight > div { justify-content: space-between; }
+.gateway-weight progress { display: block; width: 100%; height: 8px; margin: 6px 0 12px; accent-color: var(--accent); }

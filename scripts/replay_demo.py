@@ -85,6 +85,8 @@ async def simulate(request):
         try:
             data = json.loads(request.content)
             model = data["model"]
+            if model == "demo-busy":
+                return httpx.Response(429, json={"error": "Simulated capacity limit"})
             if model == "demo-judge":
                 payload = json.loads(data["messages"][-1]["content"])
                 expected = payload["expectation"].get("contains") or payload["expectation"].get("exact")
@@ -180,7 +182,13 @@ def demo_app(dsn, url):
     from agenticledger.proxy.app import create_app
 
     target = dict(url=url, key="demo", review_models={"judge": "demo-judge", "similarity": "demo-embed"})
-    app = create_app(upstream_url=url, dsn=dsn, replay_targets={"openai": target})
+    routes = [
+        dict(provider="openai", model="support-auto", tools=True,
+             targets={"demo-busy": 1}, fallbacks=["demo-original"]),
+        dict(provider="openai", model="support-auto", targets={"demo-balanced": 3, "demo-original": 1}),
+    ]
+    app = create_app(upstream_url=url, dsn=dsn, replay_targets={"openai": target},
+                     gateway_config={"routes": routes})
     startup = app.router.lifespan_context
 
     @asynccontextmanager

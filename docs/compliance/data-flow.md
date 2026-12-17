@@ -44,12 +44,15 @@ flowchart LR
 2. **The wall.** Before anything is forwarded, the proxy either refuses
    the call (stop all calls, allow and deny lists, rate limits, loop
    guards, the per-run kill switch, run ceilings, budgets) or lets it
-   through unchanged. The ledger never modifies, compresses, reroutes, or
-   substitutes a call. Every refusal is recorded with its reason.
+   through. Every refusal is recorded with its reason. Optional
+   [gateway rules](../intelligent-gateway.md) can select another model
+   at the same upstream. Selected targets and fallbacks also face policy checks.
 3. **Proxy to provider.** The request is forwarded to the upstream you
    configured (`AGENTICLEDGER_UPSTREAM_URL`, or routed by wire format
    when unset) with the agent's key, which is used for that request and
-   never stored.
+   never stored. For opted-in semantic cache lookups the proxy sends
+   user text to a configured loopback embedding service without caller
+   credentials. A hit returns the cached answer and skips generation.
 4. **Capture.** The request and response are normalized and written to
    the store, with cost computed from local pricing packs. Streaming
    responses are relayed as they arrive and captured when complete.

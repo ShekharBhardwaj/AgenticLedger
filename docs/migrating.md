@@ -67,12 +67,11 @@ your instrumentation: see the OTel section of the README.
 - **Hosted team dashboards.** The ledger's dashboard runs where the
   ledger runs. Team access is pairing links and team cards, not a
   SaaS org with SSO (that posture is deliberately downstream).
-- **Helicone's gateway extras.** Provider fallback routing and
-  vendor-side caching are not this product; the ledger preserves your
-  application content: it never rewrites what your agent said or what
-  the model answered. (Transport is adjusted where the wire demands
-  it: Bedrock calls are re-signed by design, and refusals you
-  configured, budgets and ceilings, answer instead of forwarding.)
+- **Cross-provider fallback and vendor-side caching.** The
+  [intelligent gateway](intelligent-gateway.md) supports weighted model
+  pools and fallbacks within the same upstream, plus an optional local
+  semantic cache. Keep your existing provider gateway for failover across
+  different hosts or credentials.
 
 ## Keeping both
 

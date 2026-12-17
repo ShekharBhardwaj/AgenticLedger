@@ -1213,3 +1213,22 @@ test("cost optimization ranks saved trials, estimates savings and opens the exac
   await expect(page.getByLabel("Saved replay")).toHaveValue(ids[0]);
   expect(posts).toEqual([]);
 });
+
+test("gateway shows the traffic split and a simulated fallback in Settings", async ({ page, request }) => {
+  const host = "http://127.0.0.1:8100";
+  const question = { role: "user", content: "Where is my order 5183? Will it arrive on Friday?" };
+  const data = { model: "support-auto", messages: [question], tools: [{ type: "function",
+    function: { name: "lookup_order", parameters: { type: "object" } } }] };
+  const response = await request.post(host + "/v1/chat/completions", { data });
+  expect(response.headers()["x-agenticledger-model"]).toBe("demo-original");
+  expect(response.headers()["x-agenticledger-attempts"]).toBe("2");
+  await page.goto(host + "/app#/settings");
+  const panel = page.getByRole("region", { name: "Intelligent gateway" });
+  await expect(panel).toContainText("support-auto");
+  await expect(panel).toContainText("75% target");
+  await expect(panel).toContainText("Fallback attempts · 1");
+  await expect(panel).toContainText("Semantic cache off");
+  await panel.getByText("Refresh gateway").click();
+  await page.setViewportSize({ width: 360, height: 800 });
+  expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+});

@@ -15,6 +15,7 @@ the key (the Docker-secrets pattern), so nothing secret lives in the config
 file or shell history.
 """
 
+import json
 import logging
 import os
 import stat
@@ -242,6 +243,12 @@ TEMPLATE = '''\
 # openai_url = "http://localhost:1234"
 # openai_key = "lm-studio"
 
+# Optional model routing. See docs/intelligent-gateway.md for fallback and cache rules.
+# [[gateway.routes]]
+# provider = "openai"
+# model = "support-auto"
+# targets = { "gpt-4o-mini" = 1 }
+
 [env]
 # Escape hatch: any other AGENTICLEDGER_* variable, verbatim.
 # AGENTICLEDGER_RETENTION_DAYS = "30"
@@ -276,6 +283,10 @@ def _file_values(path: Optional[Path]) -> dict[str, str]:
     except Exception as exc:
         raise SystemExit(f"Could not read {path}: {exc}") from None
     for section, keys in data.items():
+        if section == "gateway":
+            # Keep ordered rules and integer weights intact across restarts.
+            values["AGENTICLEDGER_GATEWAY"] = json.dumps(keys)
+            continue
         if not isinstance(keys, dict):
             logger.warning("%s: top-level key %r ignored (expected a [section])", path, section)
             continue

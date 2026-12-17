@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Intelligent gateway
+- [Configure weighted model trials and fallbacks](docs/intelligent-gateway.md)
+  by request size and tool needs. Inspect traffic and fallback attempts in
+  Settings. Opt into a private, short-lived semantic cache for FAQ requests
+  with local embeddings. All gateway features default to off.
+
 ### Replay evaluation
 - [Cost optimization](docs/cost-optimization.md) ranks lower-cost trial
   candidates across current datasets. Inspect cost per successful task,
