@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Call, del, get, getCall, post, put } from "../api";
 import { Catalog, Dataset, datasets, eligible, Example, promptText, Revision } from "../datasets";
 import { ThresholdFields, ThresholdSummary, thresholdValues } from "./Thresholds";
+import { savingsUrl } from "../navigation";
 import Opportunities from "./Opportunities";
 import BatchReplay from "./BatchReplay";
 import "./datasets.css";
@@ -40,15 +41,24 @@ function Library({ catalog }: { catalog: Catalog }) {
       <h2>Evaluation datasets</h2>
       {catalog.can_edit && <a className="compare-primary" href={home + "?new=1"}>New dataset</a>}
     </div>
-    <a href="#/evaluations?view=savings">Cost optimization →</a>
-    <p>Save real examples, decide what a correct answer should say, then test both models against the same expectations.</p>
+    <a href={savingsUrl}>Cost optimization →</a>
+    <p>A dataset groups examples with answers you can check. Compare models on the same questions before switching.</p>
+    <details className="dataset-help">
+      <summary>How do I test a model?</summary>
+      <ol>
+        <li>Open <a href="#/traces">Traces</a>, select a conversation and choose <b>Add to dataset</b>.</li>
+        <li>Check the expected answer against a trusted source, such as an order record. Verify each case.</li>
+        <li>Choose <b>Replay dataset</b> and review the cost before sending any requests. Inspect failed cases before considering savings.</li>
+      </ol>
+      <a href="#/guide">Dashboard guide →</a>
+    </details>
     {catalog.datasets.length > 0 ? <>
       <input type="search" aria-label="Find datasets" placeholder="Find a name, project or tag" value={filter} onChange={e => setFilter(e.target.value)} />
       {rows.map(d => <a className="dataset-row" key={d.dataset_id} href={link(d)}>
         <div><strong>{d.name}</strong> · v{d.version}<small>{[d.project || "Unfiled", ...d.tags].join(" · ")}</small></div>
         <div>{d.verified_count} of {d.case_count} verified<small>{d.original_count > d.case_count ? "Missing source calls" : when(d.created_at)}</small></div>
       </a>)}
-      {!rows.length && <p>No matching datasets.</p>}
+      {!rows.length && <p>No matching datasets. <button className="link-btn" onClick={() => setFilter("")}>Clear search</button></p>}
     </> : <section className="dataset-card">
       <h3>Start with a real customer question</h3>
       <p>Open a trace and choose <b>Add to dataset</b>. For a return request, check the order date and policy before marking the expected answer as verified.</p>
@@ -313,7 +323,7 @@ function Detail({ data, canEdit, initial, job }: { job?: string; data: Dataset; 
     {data.version !== data.versions[0].version && <p>Historical version · <a href={link(data)}>Open latest version</a></p>}
     {data.case_count < data.original_count && <p role="alert">Some source calls were erased or expired. Save a new version with the remaining cases to evaluate again.</p>}
     <ThresholdSummary values={data.thresholds} />
-    <a href="#/evaluations?view=savings">Cost optimization →</a>
+    <a href={savingsUrl}>Cost optimization →</a>
     <BatchReplay initialJob={job} scope="dataset" refId={data.dataset_id} version={data.version} canEdit={canEdit} />
     {editable && <details>
       <summary>Set replay thresholds</summary>
@@ -386,10 +396,10 @@ function DatasetPage({ params }: { params: URLSearchParams }) {
     return () => abort.abort();
   }, [id, version, trace]);
   const adding = trace || params.has("new");
-  return <main className="main datasets"><div className="dataset-inner">
+  return <div className="main datasets"><div className="dataset-inner">
     {(adding || id) && <a href={home}>← All datasets</a>}
     {error ? <p role="alert">{error}</p> : !state ? <p>Loading datasets…</p> :
       state.data ? <Detail job={params.get("job") || undefined} data={state.data} canEdit={state.catalog.can_edit} initial={Number(params.get("case"))} /> :
       adding ? <AddCases catalog={state.catalog} trace={trace} calls={state.calls} /> : <Library catalog={state.catalog} />}
-  </div></main>;
+  </div></div>;
 }

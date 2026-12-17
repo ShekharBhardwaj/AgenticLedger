@@ -1,3 +1,4 @@
+import { settingsTopics } from "../navigation";
 import { useCallback, useEffect, useState } from "react";
 import { fmtAgo, get, health, listNotifications, NotificationList, post, repriceCalls, restartLedger, sendTestNotification, setConfigValue } from "../api";
 import GatewayPanel from "./GatewayPanel";
@@ -52,9 +53,9 @@ function AppearancePicker() {
   );
 }
 
-/** #50 — the oven window: what the proxy is actually running with.
- *  Read-only; secrets arrive pre-masked from the server. */
-export default function SettingsView() {
+export default function SettingsView({ route }: { route: string }) {
+  const topic = settingsTopics.find(t => t.href === route.split("?")[0]) ?? settingsTopics[0];
+  const [filter, setFilter] = useState("");
   const [body, setBody] = useState<SettingsBody | null>(null);
   const [error, setError] = useState<string | null>(null);
   // Edits are written to the config file and wait for one restart; the
@@ -64,9 +65,11 @@ export default function SettingsView() {
   const [reprice, setReprice] = useState<string | null>(null);
 
   useEffect(() => {
-    get<SettingsBody>("/api/settings")
-      .then((r) => setBody(r))
-      .catch((e) => setError(e.message));
+    const controller = new AbortController();
+    get<SettingsBody>("/api/settings", controller.signal)
+      .then(r => { if (!controller.signal.aborted) setBody(r); })
+      .catch(e => { if (!controller.signal.aborted) setError(e.message); });
+    return () => controller.abort();
   }, []);
   const rows = body?.rows ?? null;
   const restartNeeded = Boolean(body?.restart_required) || Object.keys(pending).length > 0;
@@ -93,87 +96,106 @@ export default function SettingsView() {
     return (
       <div className="reports">
         <div className="empty">
-          Settings need an admin key. Set one in the ⚿ panel. ({error})
+          Could not load settings. Check your connection and admin access in Dashboard access key. ({error})
         </div>
       </div>
     );
   }
   if (!rows) return <div className="reports"><div className="empty">Loading…</div></div>;
 
-  const sections = [...new Set(rows.map((r) => r.section))];
+  const query = filter.trim().toLowerCase();
+  const matches = rows.filter(row =>
+    [row.label, row.section, row.means, row.set_with, row.config_key, row.env].join(" ").toLowerCase().includes(query));
+  const sections = [...new Set(matches.map(row => row.section))];
   return (
-    <div className="reports">
-      <h2 className="page-title">Settings</h2>
-      <AppearancePicker />
-      <div className="muted" style={{ marginBottom: 8, maxWidth: 760 }}>
-        What the proxy is running with, secrets hidden. Each row says where
-        its value came from: <b>file</b> = the config file ·{" "}
-        <b>env</b> = typed or exported, which always wins · <b>default</b> =
-        built-in. Change a value with its <b>Change</b> link: it is written to{" "}
-        <span className="mono">{body?.config_path}</span> and takes effect
-        when you restart, which the banner offers.
-      </div>
-      <div className="muted reprice-row" style={{ marginBottom: 16, maxWidth: 760 }}>
-        Calls recorded before their model had a price show as unpriced. After a
-        price pack update or an override, give them one:{" "}
-        <button className="link-btn" onClick={() => {
-          setReprice("working");
-          repriceCalls().then((r) => setReprice(`${r.repriced} ${r.repriced === 1 ? "call" : "calls"} priced`))
-            .catch((e) => setReprice(`could not reprice: ${e.message}`));
-        }} disabled={reprice === "working"}>
-          {reprice === "working" ? "pricing…" : "Reprice unpriced calls"}
-        </button>
-        {reprice && reprice !== "working" && <span className="reprice-result"> {reprice}</span>}
-      </div>
-      {restartNeeded && (
-        <div className="restart-banner" role="status">
-          <span>
-            {restart === "waiting" ? "Restarting, the page reloads when the ledger is back."
-              : restart === "failed" ? "The ledger did not come back within a minute. Check `agenticledger status` in a terminal."
-              : "Saved to the config file. Restart the ledger to apply the change."}
-          </span>
-          {restart !== "waiting" && (
-            <button className="link-btn" disabled={restart === "working"} onClick={doRestart}>
-              {restart === "working" ? "restarting…" : "Restart now"}
+    <div className="reports settings-shell">
+      <nav aria-label="Settings sections" className="settings-nav">
+        <h2 className="page-title">Settings</h2>
+        {settingsTopics.map(item => <a key={item.href} href={item.href}
+          aria-current={topic === item ? "page" : undefined}>
+          <item.icon size={16} aria-hidden />{item.name}
+        </a>)}
+        <select aria-label="Settings section" value={topic.href} onChange={e => { location.hash = e.target.value; }}>
+          {settingsTopics.map(item => <option key={item.href} value={item.href}>{item.name}</option>)}
+        </select>
+      </nav>
+      <div className="settings-content" key={topic.href}>
+        <h3>{topic.name}</h3>
+        <p className="muted">{topic.hint}</p>
+        {restartNeeded && (
+          <div className="restart-banner" role="status">
+            <span>
+              {restart === "waiting" ? "Restarting, the page reloads when the ledger is back."
+                : restart === "failed" ? "The ledger did not come back within a minute. Check `agenticledger status` in a terminal."
+                : "Saved to the config file. Restart the ledger to apply the change."}
+            </span>
+            {restart !== "waiting" && (
+              <button className="link-btn" disabled={restart === "working"} onClick={doRestart}>
+                {restart === "working" ? "restarting…" : "Restart now"}
+              </button>
+            )}
+          </div>
+        )}
+        {!topic.path && <><AppearancePicker /><PlatformPanel /></>}
+        {topic.path === "/agents" && <AgentsPanel />}
+        {topic.path === "/governance" && <GovernancePanel />}
+        {topic.path === "/gateway" && <GatewayPanel />}
+        {topic.path === "/notifications" && <Notifications />}
+        {topic.path === "/maintenance" && <Maintenance />}
+        {topic.path === "/audit" && <AuditTrail />}
+        {topic.path === "/config" && <>
+          <div className="muted">
+            Environment variables override file settings and built-in defaults. Changes save to{" "}
+            <code>{body?.config_path}</code> and take effect after a restart. Secrets stay hidden.
+          </div>
+          <div className="config-filter">
+            <input type="search" className="search" aria-label="Find a setting" placeholder="Search by name or variable"
+              value={filter} onChange={e => setFilter(e.target.value)} />
+            {filter && <button className="link-btn" onClick={() => setFilter("")}>Clear search</button>}
+          </div>
+          <span role="status" className="muted">{matches.length ? `${matches.length} of ${rows.length} settings` : "No matching settings"}</span>
+          {sections.map((sec) => (
+            <div key={sec}>
+              <div className="section-title">{sec}</div>
+              <table className="rtable config-table">
+                <thead><tr><th>setting</th><th>value</th><th>source</th></tr></thead>
+                <tbody>
+                  {matches.filter((r) => r.section === sec).map((r) => (
+                    <tr key={r.label}>
+                      <td className="setting-cell">
+                        <div className="setting-name">{r.label}</div>
+                        {r.means && <div className="setting-means">{r.means}</div>}
+                        {r.set_with && (
+                          <div className="setting-key" title="set it here">
+                            set with: {r.set_with}
+                          </div>
+                        )}
+                      </td>
+                      <td className="mono">
+                        <ValueCell row={r} pending={r.config_key ? pending[r.config_key] : undefined}
+                                   onSaved={(key, shown) => setPending((p) => ({ ...p, [key]: shown }))} />
+                      </td>
+                      <td><span className={`badge src-${r.source}`}>{r.source}</span></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ))}
+          <div className="muted reprice-row" style={{ marginBottom: 16, maxWidth: 760 }}>
+            Calls recorded before their model had a price show as unpriced. After a
+            price pack update or an override, give them one:{" "}
+            <button className="link-btn" onClick={() => {
+              setReprice("working");
+              repriceCalls().then((r) => setReprice(`${r.repriced} ${r.repriced === 1 ? "call" : "calls"} priced`))
+                .catch((e) => setReprice(`could not reprice: ${e.message}`));
+            }} disabled={reprice === "working"}>
+              {reprice === "working" ? "pricing…" : "Reprice unpriced calls"}
             </button>
-          )}
-        </div>
-      )}
-      <AgentsPanel />
-      <PlatformPanel />
-      <GovernancePanel />
-      <GatewayPanel />
-      {sections.map((sec) => (
-        <div key={sec}>
-          <div className="section-title">{sec}</div>
-          <table className="rtable">
-            <thead><tr><th>setting</th><th>value</th><th>source</th></tr></thead>
-            <tbody>
-              {rows.filter((r) => r.section === sec).map((r) => (
-                <tr key={r.label}>
-                  <td className="setting-cell">
-                    <div className="setting-name">{r.label}</div>
-                    {r.means && <div className="setting-means">{r.means}</div>}
-                    {r.set_with && (
-                      <div className="setting-key" title="set it here">
-                        set with: {r.set_with}
-                      </div>
-                    )}
-                  </td>
-                  <td className="mono">
-                    <ValueCell row={r} pending={r.config_key ? pending[r.config_key] : undefined}
-                               onSaved={(key, shown) => setPending((p) => ({ ...p, [key]: shown }))} />
-                  </td>
-                  <td><span className={`badge src-${r.source}`}>{r.source}</span></td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      ))}
-      <Notifications />
-      <Maintenance />
-      <AuditTrail />
+            {reprice && reprice !== "working" && <span className="reprice-result"> {reprice}</span>}
+          </div>
+        </>}
+      </div>
     </div>
   );
 }
@@ -243,7 +265,6 @@ function AuditTrail() {
 
   return (
     <section className="settings-section" aria-label="Audit trail">
-      <div className="section-title">Audit trail</div>
       <div className="muted" style={{ maxWidth: 760, marginBottom: 8 }}>
         Who viewed, exported, deleted or changed what, plus failed logins. Rows
         are hash-chained; verifying walks the chain and names the first break.
@@ -404,7 +425,6 @@ function Notifications() {
   };
   return (
     <section className="settings-section" aria-label="Notifications">
-      <div className="section-title">Notifications</div>
       <div className="muted" style={{ maxWidth: 760, marginBottom: 8 }}>
         Every alert, loop flag, run summary and digest the ledger sends, and
         whether it landed. Each is tried three times with backoff, said once
@@ -463,7 +483,6 @@ function Maintenance() {
   const [result, setResult] = useState<string | null>(null);
   return (
     <div className="settings-section">
-      <div className="section-title">Maintenance</div>
       <div className="muted" style={{ maxWidth: 640, marginBottom: 8 }}>
         When the ledger learns to recognize a new framework, calls captured
         before that knowledge show as unattributed. Re-running detection

@@ -155,6 +155,7 @@ function WiringGuide() {
   return (
     <div className="wiring-guide">
       <div className="section-title">Nothing captured yet</div>
+      <a href="#/guide">How to record your first conversation →</a>
       <div className="muted" style={{ maxWidth: 700 }}>
         The proxy is up (this page is served by it) but no agent traffic
         has arrived. The three usual reasons, in order:
@@ -260,7 +261,7 @@ function SessionHeader({ session, sessionId, onOpenSession }: {
           )}
           {sourceJob.scope === "dataset" && <a href={"#/evaluations?id=" + sourceJob.ref_id + "&version=" + sourceJob.dataset_version}>
             {" "}Open dataset v{sourceJob.dataset_version}</a>}
-          {sourceJob.scope === "run" && <> ({sourceJob.ref_id} in Loop Lens).</>}
+          {sourceJob.scope === "run" && <> ({sourceJob.ref_id} in Runs).</>}
         </div>
       )}
       <div className="session-header-sub">
@@ -584,7 +585,7 @@ export default function SessionsView({ focusSession, focusCall, onOpenRun, onSel
     <div className={`layout ${selected ? "has-detail" : ""}`}>
       <div className="sidebar">
         <div className="sidebar-heading"><Icon name="sessions" /><h2>Traces</h2><span className="sidebar-count" title={older > 0 ? `${sessions.length} loaded of ${total}` : undefined}>{total ?? sessions.length}</span></div>
-        <p className="sidebar-caption">Every step of a run, from prompt to response.</p>
+        <p className="sidebar-caption">Open a conversation to see its calls and compare models.</p>
         <input
           className="search"
           aria-label="Search captured calls"
@@ -674,7 +675,7 @@ export default function SessionsView({ focusSession, focusCall, onOpenRun, onSel
               <span className="title-text"><LabelMark icon={s.icon} color={s.color} size={14} />{s.label ?? s.session_id}</span>
               {s.run_id && (
                 <span className="run-chip"
-                      title={`this session belongs to run "${s.run_id}" — click to open it in the Loop Lens`}
+                      title={`this session belongs to run "${s.run_id}" — click to open it in Runs`}
                       onClick={(e) => { e.stopPropagation(); onOpenRun?.(s.run_id!); }}>
                   ↻ {s.run_id}
                 </span>

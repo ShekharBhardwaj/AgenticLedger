@@ -15,6 +15,8 @@ Trace AI agent calls, inspect tool use and estimate spend from recorded token us
 
 [Website](https://agentic-ledger.dev) · [Integrations](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/integrations/README.md) · [Deployment](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/deployment.md) · [Architecture](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/ARCHITECTURE.md)
 
+**New to the dashboard?** [Try the support desk demo](docs/dashboard.md#try-the-support-desk-demo) with simulated replies, or [find a task](docs/dashboard.md#find-a-task) in your own ledger.
+
 ## Quick Start
 
 ### Record a trace without an API key
@@ -134,34 +136,28 @@ For Postgres, install `agentic-ledger[postgres]` in the proxy environment and se
 
 ## Dashboard
 
-Open the [dashboard](http://127.0.0.1:8000/app). It updates over WebSocket as calls arrive.
+Open the [dashboard](http://127.0.0.1:8000/app) on your running proxy. It updates as calls arrive. Select the information icon and **Dashboard guide** for help inside the app.
 
-- **Search** — Press **⌘K** or **Ctrl+K** to find runs, traces and agents across the dashboard's history pages. Enter at least three characters of free text to search recorded calls too. Combine filters such as `project:demo model:sonnet timeout` or `run:nightly agent:planner trace:build`. Use the arrow keys and Enter to jump to a result.
-- **Run overview** — Expand an iteration to see call durations, token counts, recorded costs and flags. A partial subtotal shows how many calls lack a price. **Play anatomy** replays the run. The spending chart compares up to eight of the most expensive runs loaded in the current project view.
-- **Website-matched design** - the dashboard shares the charcoal surfaces, ice-blue accents, geometric raccoon mark, and typography of agentic-ledger.dev. Session Overview adds recorded cost, calls, token totals, and a per-call cost chart. Loop Lens pairs iteration costs with a "While you were away" timeline. Unknown call prices remain explicit; all charts use captured ledger data. Calls, Flow, Trace, replay, budget controls, and light/dark appearance remain available.
-- **Loop Lens** - every loop run with its observed status (Running / Flagged / Completion declared / Ended / Calls blocked), one open metric strip (recorded spend, the run ceiling with an honest accounting track, model calls), Overview / Activity / Cache views, a recorded-event timeline that jumps straight to the evidence, a **Block calls** action that refuses a running loop's further calls at the wall (and Allow calls again to lift it; the agent being blocked cannot), per-iteration breakdowns, and plain-English explanations of every flag. Pick any two runs with **⇆** to diff them side by side: an **anatomy replay** first (the recorded calls played one at a time, the context pile filling to what the model read, the move going out to its tool, the result rejoining the conversation or dropped when the next call starts fresh, both runs from the same start on one scale), then cost, iterations, calls, cache reads, flags, duration with signed deltas, plus a **prompt drift** diff showing exactly what changed in the system prompt and opening instruction between the runs. `examples/loop-anatomy/` records a Ralph loop and a ReAct loop on one task so you can present the two shapes.
-- **Sessions** - flat, scannable rows and three views: call rows (time, model, one status, latency, cost) that expand into a four-tab inspector (Response, Tools, Prompt, Raw), a **Flow** DAG of agent handoffs, and a **Trace** waterfall with real parent links from the loop engine. Rows say whose they are at a glance: team badge, red for real failures, amber for deliberate refusals, purple for replays, and a run chip linking each session to its loop.
-- **Managed tenants** — [Generate fleet manifests, review setup and export signed monthly usage statements](docs/commercial-platform.md). Each tenant can use its own plan. Billing defaults to off.
-- **Agent governance** — [Grant access to MCP tools, resources, prompts and direct or queued handoffs](docs/agent-governance.md). Preview permissions in **Settings**, issue short-lived credentials and revoke them immediately.
-- **Tenant isolation and failover** — [Deploy an active proxy and standby per tenant](docs/tenant-clusters.md) with a dedicated PostgreSQL database. Generate namespace-scoped Kubernetes resources and retain rate limits, loop guards and stops through a handoff.
-- **Enterprise governance** — [Share budgets and require approval for sensitive model requests](docs/enterprise-governance.md). Review requests in **Settings**, allow one retry or reject it, and download an audit summary.
-- **Intelligent gateway** — [Route requests by size and tool needs](docs/intelligent-gateway.md), split traffic across models at one upstream, configure fallbacks and optionally reuse FAQ answers with local embeddings. Inspect attempts in **Settings**.
-- **Cost optimization** — [Find cheaper models that pass your checks](docs/cost-optimization.md), compare cost per successful task and estimate monthly savings from saved replays.
-- **Answer reviews** — [Measure semantic similarity, compare judges with human reviewers and inspect confidence intervals](docs/answer-reviews.md). Each optional model request needs a separate cost review.
-- **Regression testing** — [Check a release in CI](docs/regression-testing.md) with fresh agent outputs or saved replays. Block newly failing checks, critical failures and missed thresholds.
-- **Evaluation datasets** — Save trace examples, review expected outcomes and compare up to four candidates against one version. [Try the multi-model demo](docs/replay-evaluation.md#compare-two-models-together) and [set acceptance thresholds](docs/replay-evaluation.md#set-acceptance-thresholds).
-- **Compare models** — Open a trace or run to see response differences, tool choices, latency and cost. Check a saved replay against the original or define your own success criteria. [Try the offline support desk demo](docs/replay-evaluation.md).
-- **In your pocket** - `agenticledger share` opens an https tunnel you own (via cloudflared, no account), prints the pairing link, and draws a QR in the terminal: point your phone's camera and the dashboard is in your hand, kill switch, stop all calls, and ceilings included. `--wifi` for a same-network link, `--rotate` to un-pair every device, or press **Pair a device** in the dashboard's ⚿ panel. With dashboard authentication unset, loopback clients can open the dashboard directly and remote clients need the pairing key. The dashboard fits a phone: one pane at a time, a back button, prev/next arrows to flip between runs.
-- **The wall, fleet-wide** - **Stop all calls** is the emergency stop for every agent at once: one button in Loop Lens (with a confirm), a banner on every page while it is on, and it survives a restart until someone lifts it. Allow and deny lists for models and providers (`AGENTICLEDGER_ALLOW_MODELS`, `AGENTICLEDGER_DENY_PROVIDERS`, and friends, globs welcome) turn the wrong model away with the rule named; a team card can carry its own lists and can only narrow the fleet's. Every refusal is on the record: rate limits, loop guards, budgets, ceilings, the kill switch and the stop all land as amber `blocked:` rows with the reason, counted in Reports and `/metrics`. A loop block is lifted from the session in the dashboard, no restart. Routing follows the configured upstream or the automatic routing rules.
-- **The cache audit** — Inspect reported cache activity, estimated discounts and potential savings for a run. Also available at `GET /api/runs/{id}/cache-audit`.
-- **Deep links** — Return directly to a run, trace or call. For example, `#/traces/<id>/calls/<action_id>` opens a trace with that call expanded.
-- **Named instances** - `agenticledger start --name demo --port 8003` runs a second ledger beside your everyday one: own state, own database, its dashboard wears an amber name chip so it can never pass for the real thing. `stop`, `status`, `logs`, `share`, and `run` all take `--name`.
-- **The spend meter** - a run's detail reads its money live: spent so far, burning $/h, "at this pace $Y by 8:00 AM". Give any run a **cost ceiling** and the proxy refuses further calls the moment spend reaches it (amber, costing nothing) until you raise or clear it; the ceiling survives restarts and guards auto-detected loops too. A webhook alert fires at 80%.
-- **Names, pins, projects, icons** - call it "the overnight auth fix" instead of `cc-73a26366`, ★ pin what matters to the top, file work under a project and the Sessions view reads as sections: a heading per project, its sessions beneath, the unfiled pile last. A run filed under a project files its sessions with it. Give a loop or a session an icon and a color from the ✎ editor's picker and it stands out at a glance.
-- **Settings** - the ⚙ shows what the proxy is actually running with: config file in effect, upstream, budgets, replay targets, each row labeled file / env / default, secrets hidden. Every row the config file can set has a **Change** link: pick or type the new value and it is written to the config file, then one **Restart now** applies all of them from the dashboard (the ledger re-executes itself in place). A row set by the environment says so, since the environment always wins.
-- **Replay & what-if** — Replaying a supported call sends a new request and can incur charges. Configure `AGENTICLEDGER_REPLAY_API_KEY` or a provider-specific replay target. For an estimate without new requests, use **Compare models** and estimate cost to reprice recorded token counts for another model.
-- **Reports** - where the money goes: spend per day, model mix with **latency p50/p95/p99**, per-agent totals, a **by-team table** with each team's spend against its card's daily allowance ("who ran dry?" in one glance), and **cache savings** - what your prompt-cache traffic would have cost at full input rates versus what it actually cost. Errors and blocks are counted apart everywhere: **red = something broke, amber = the ledger refused on purpose** - a healthy wall never makes a healthy agent look sick
-- **Search** - full-text search across all sessions by prompt, output, agent name, or user ID
+| I want to… | Start here |
+| --- | --- |
+| Find a slow, costly or flagged run | **Runs** → open the run → select an iteration |
+| Inspect an answer or tool call | **Traces** → choose a conversation → **Calls** |
+| See how another model answers | **Traces** → **Compare models** → [review the cost and inputs](docs/replay-evaluation.md) |
+| Test answers against known facts | **Evaluations** → [verify cases and replay a dataset](docs/evaluation-datasets.md) |
+| Find a cheaper model that passes my checks | **Savings** → [estimate a trial](docs/cost-optimization.md) |
+| Understand recorded costs by model, project or team | **Reports** |
+| Check access, approvals, routing or configuration | **Settings** → [choose a section](docs/dashboard.md#manage-the-ledger) |
+
+Press **⌘K** or **Ctrl+K** to find pages, runs, traces, agents and recorded calls. Try `approvals`, `project:demo model:sonnet timeout` or `run:nightly agent:planner`.
+
+**Start without provider charges.** The [support desk walkthrough](docs/dashboard.md#try-the-support-desk-demo) uses simulated models. On your own ledger, reading saved results and estimating costs sends no new model requests. Starting a live replay sends recorded inputs to the selected provider and can incur charges.
+
+### Detailed guides
+
+- [Dashboard walkthrough, controls and troubleshooting](docs/dashboard.md)
+- [Compare several models](docs/replay-evaluation.md#compare-two-models-together), [set acceptance thresholds](docs/replay-evaluation.md#set-acceptance-thresholds), [review answer quality](docs/answer-reviews.md) and [check releases in CI](docs/regression-testing.md)
+- [Configure model routing and fallbacks](docs/intelligent-gateway.md), [manage agent permissions](docs/agent-governance.md) and [review approvals and budgets](docs/enterprise-governance.md)
+- [Manage tenants and usage statements](docs/commercial-platform.md) and [deploy an active proxy and standby](docs/tenant-clusters.md)
 
 ---
 
@@ -225,7 +221,7 @@ service before sending its credentials. Make one call and check
    pip install "agentic-ledger[bedrock]"
    agenticledger stop && AGENTICLEDGER_HOST=127.0.0.1 agenticledger start
    ```
-2. Check the ⚙ Settings panel: the Bedrock row should read "signing as
+2. In **Settings → Configuration**, the Bedrock row should read "signing as
    the ledger in <your region>".
 3. Point the client at the proxy - Claude Code:
    ```bash
@@ -247,7 +243,7 @@ Many companies front Bedrock with a gateway that does the authentication itself;
    agenticledger stop && AGENTICLEDGER_HOST=127.0.0.1 agenticledger start
    ```
 2. Point Claude Code at the ledger instead: `ANTHROPIC_BEDROCK_BASE_URL=http://localhost:8000`. If that value lives in the IT-managed settings file (`/Library/Application Support/ClaudeCode/managed-settings.json`), it overrides everything else and IT has to change it; if it is in `~/.claude/settings.json`, edit it there.
-3. `/health` and the ⚙ Settings panel read "forwarding as sent to the gateway at ...". Calls appear with the Bedrock mark and the region-prefixed model id.
+3. `/health` and **Settings → Configuration** read "forwarding as sent to the gateway at ...". Calls appear with the Bedrock mark and the region-prefixed model id.
 
 **Azure OpenAI**
 
@@ -359,7 +355,7 @@ For projects with shared Claude settings the runner temporarily updates the
 local base URL. One runner at a time can own that setting. If it crashes,
 the next launch recovers the prior value and keeps unrelated changes.
 
-Iterating on the prompt? Rerun and use **⇆ compare** in the Loop Lens to diff
+Iterating on the prompt? Rerun and use **⇆ compare** in Runs to diff
 the two runs - cost, iterations, calls, and flags side by side - so "did the
 new prompt actually help" gets a number instead of a feeling.
 
@@ -905,7 +901,7 @@ Each agent's calls are tagged with its name and pipeline position. The Flow tab 
 
 Agentic Ledger posts to your webhook URL when a threshold is breached, a loop is flagged, a run hits a wall, or a run ends. Slack incoming webhooks, Discord webhooks and PagerDuty Events v2 are recognised from the URL and get their native shape (override with `AGENTICLEDGER_ALERT_FORMAT`); anything else gets the plain JSON below.
 
-**Reliable by construction.** Every notification is tried three times with backoff (1s, 3s, 9s) off the request path, said once per window (a crossed daily budget once a day, a flagged loop once per ten minutes, a run hitting a wall once an hour), and recorded: the Settings page lists what was sent, whether it landed, after how many tries, and why not, with a **Send a test notification** button so wiring Slack takes one click. `GET /api/notifications` returns the same history. Set `AGENTICLEDGER_PUBLIC_URL` and every notification about a run or session carries a link straight to it.
+**Reliable by construction.** Every notification is tried three times with backoff (1s, 3s, 9s) off the request path, said once per window (a crossed daily budget once a day, a flagged loop once per ten minutes, a run hitting a wall once an hour), and recorded: **Settings → Notifications** lists what was sent, whether it landed, after how many tries, and why not, with a **Send a test notification** button so wiring Slack takes one click. `GET /api/notifications` returns the same history. Set `AGENTICLEDGER_PUBLIC_URL` and every notification about a run or session carries a link straight to it.
 
 **Payload format** (plain JSON; the native shapes carry the same facts):
 ```json

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Dashboard
+- Follow the [support desk walkthrough](docs/dashboard.md#try-the-support-desk-demo)
+  from Runs, inspect a trace and compare models on three verified cases.
+- Open Savings directly and search for pages, settings and administrative tasks.
+- Settings now has eight linkable sections, a configuration search and a
+  compact section chooser on smaller screens. Existing Settings links open Overview.
+
 ### Production readiness
 - [Review upgrade steps](docs/deployment.md#upgrade-checks-for-existing-installations).
   Compose publishes to loopback by default. Explicit configuration and secret

@@ -1,6 +1,7 @@
 # Cost optimization
 
-Open **Evaluations → Cost optimization** or follow the link from **Reports**.
+Open **Savings** in the top navigation. The page is titled **Cost optimization**.
+You can also reach it from **Evaluations** or **Reports**.
 The page uses saved results across your visible projects. Opening or refreshing
 it makes no provider requests and leaves routing unchanged.
 

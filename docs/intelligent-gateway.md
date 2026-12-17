@@ -8,7 +8,7 @@ never activates a route. Review the evidence and choose the traffic share.
 ## Try the simulated support desk
 
 [Start the local demo](replay-evaluation.md#try-the-support-desk-demo). Open
-[Settings → Intelligent gateway](http://127.0.0.1:8097/app#/settings).
+[Settings → Gateway](http://127.0.0.1:8097/app#/settings/gateway).
 Send the following request once. The demo provider rejects the first model
 with HTTP 429. The gateway tries the configured fallback and returns the
 order lookup requested by the second model. No tool runs.

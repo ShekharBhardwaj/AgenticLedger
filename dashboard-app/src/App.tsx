@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { authStatus, AuthStatus, connectionStatus, health, shareInfo, shareQr, signOut, staleLinkKey, whoami, WhoAmI } from "./api";
-import { ListChecks } from "lucide-react";
+import { ListChecks, Search, TrendingDown } from "lucide-react";
+import { savingsUrl } from "./navigation";
+import Guide from "./views/Guide";
 import EvaluationsView from "./views/EvaluationsView";
 import ReportsView from "./views/ReportsView";
 import RunsView from "./views/RunsView";
@@ -10,7 +12,7 @@ import { Icon } from "./LedgerVisuals";
 import { StopBanner } from "./StopControls";
 import CommandPalette from "./CommandPalette";
 
-type Tab = "runs" | "sessions" | "evaluations" | "reports" | "settings";
+type Tab = "runs" | "sessions" | "evaluations" | "reports" | "settings" | "guide";
 
 /** The approved geometric mark, shared with agentic-ledger.dev. */
 function Logo() {
@@ -232,9 +234,9 @@ function AboutMenu({ version }: { version: string | null }) {
             </div>
           )}
           <div className="about-line">
-            The flight recorder for AI agents. Local-first: everything on
-            this page stays on this machine.
+            Inspect agent activity and compare model results.
           </div>
+          <a href="#/guide" role="menuitem" onClick={() => setOpen(false)}>Dashboard guide</a>
           <a href="https://agentic-ledger.dev" target="_blank" rel="noreferrer" role="menuitem">agentic-ledger.dev</a>
           <a href="https://github.com/ShekharBhardwaj/AgenticLedger#readme" target="_blank" rel="noreferrer" role="menuitem">Documentation</a>
           <a href="https://github.com/ShekharBhardwaj/AgenticLedger" target="_blank" rel="noreferrer" role="menuitem">GitHub</a>
@@ -263,6 +265,7 @@ function parseRoute(): Route {
              callId: kind === "calls" && sub ? decodeURIComponent(sub) : undefined };
   }
   if (head === "evaluations") return { tab: "evaluations" };
+  if (head === "guide") return { tab: "guide" };
   if (head === "reports") return { tab: "reports" };
   if (head === "settings") return { tab: "settings" };
   if (head === "runs") return { tab: "runs", runId: id ? decodeURIComponent(id) : undefined };
@@ -282,16 +285,19 @@ function routeHash(r: Route): string {
 export default function App() {
   const initial = parseRoute();
   const [tab, setTabState] = useState<Tab>(initial.tab);
-  const [evaluationRoute, setEvaluationRoute] = useState(window.location.hash);
+  const [route, setRoute] = useState(window.location.hash);
   const [focusSession, setFocusSession] = useState<string | null>(initial.sessionId ?? null);
   const [focusCall, setFocusCall] = useState<string | null>(initial.callId ?? null);
   const [live, setLive] = useState(false);
   const [version, setVersion] = useState<string | null>(null);
+  const savings = tab === "evaluations" && new URLSearchParams(route.split("?")[1]).get("view") === "savings";
+  const [demo, setDemo] = useState<string>();
   const [instance, setInstance] = useState<string | null>(null);
   useEffect(() => connectionStatus(setLive), []);
   useEffect(() => {
     health().then((h) => {
       setVersion(h.version);
+      setDemo(h.demo_dataset);
       setInstance(h.instance ?? null);
       // The tab wears the name too — two dashboards side by side must
       // be tellable apart from the tab bar alone.
@@ -310,7 +316,7 @@ export default function App() {
       else window.history.replaceState(null, "", hash);
     }
     setTabState(r.tab);
-    setEvaluationRoute(window.location.hash);
+    setRoute(window.location.hash);
     setFocusRun(r.tab === "runs" ? r.runId ?? null : null);
     setFocusSession(r.tab === "sessions" ? r.sessionId ?? null : null);
     setFocusCall(r.tab === "sessions" ? r.callId ?? null : null);
@@ -333,7 +339,7 @@ export default function App() {
     const onPop = () => {
       const r = parseRoute();
       setTabState(r.tab);
-      setEvaluationRoute(window.location.hash);
+      setRoute(window.location.hash);
       setFocusRun(r.tab === "runs" ? r.runId ?? null : null);
       setFocusSession(r.tab === "sessions" ? r.sessionId ?? null : null);
       setFocusCall(r.tab === "sessions" ? r.callId ?? null : null);
@@ -372,7 +378,10 @@ export default function App() {
 
   return (
     <>
-      <a href="#main-content" className="skip-link">Skip to content</a>
+      <a href="#main-content" className="skip-link" onClick={event => {
+        event.preventDefault();
+        document.getElementById("main-content")?.focus();
+      }}>Skip to content</a>
       <header className="topbar">
         <button className="brand" title="Home: Runs"
                 onClick={() => openRun("")}>
@@ -394,8 +403,12 @@ export default function App() {
           <button className={`tab ${tab === "sessions" ? "active" : ""}`} aria-current={tab === "sessions" ? "page" : undefined} onClick={() => setTab("sessions")}>
             <Icon name="sessions" />Traces
           </button>
-          <button className={`tab ${tab === "evaluations" ? "active" : ""}`} aria-current={tab === "evaluations" ? "page" : undefined} onClick={() => setTab("evaluations")}>
+          <button className={`tab ${tab === "evaluations" && !savings ? "active" : ""}`} aria-current={tab === "evaluations" && !savings ? "page" : undefined} onClick={() => setTab("evaluations")}>
             <ListChecks size={16} aria-hidden />Evaluations
+          </button>
+          <button className={`tab ${savings ? "active" : ""}`} aria-current={savings ? "page" : undefined}
+                  onClick={() => { location.hash = savingsUrl; }}>
+            <TrendingDown size={16} aria-hidden />Savings
           </button>
           <button className={`tab ${tab === "reports" ? "active" : ""}`} aria-current={tab === "reports" ? "page" : undefined} onClick={() => setTab("reports")}>
             <Icon name="reports" />Reports
@@ -403,18 +416,19 @@ export default function App() {
         </nav>
         <span className="spacer" />
         <button className="palette-open" onClick={() => setPaletteOpen(true)}
-                title="Search runs, traces, agents, and inside every call"
+                title="Search pages, settings, runs, traces, agents and calls"
                 aria-label="Search the ledger">
+          <Search size={15} aria-hidden />
           <span className="palette-open-text">Search</span>
           <kbd>{navigator.platform.includes("Mac") ? "⌘K" : "Ctrl K"}</kbd>
         </button>
         <AboutMenu version={version} />
         <button
-          className={`key-btn ${tab === "settings" ? "set" : ""}`}
-          title="Settings: what the proxy is running with (read-only)" aria-label="Settings"
-          onClick={() => setTab(tab === "settings" ? "runs" : "settings")}
+          className={`key-btn settings-button ${tab === "settings" ? "set" : ""}`}
+          title="Settings and administration" aria-label="Settings" aria-current={tab === "settings" ? "page" : undefined}
+          onClick={() => setTab("settings")}
         >
-          <Icon name="settings" />
+          <Icon name="settings" /><span>Settings</span>
         </button>
         <KeyPanel />
         <span className="connection-label">{live ? "Live updates" : "Reconnecting"}</span>
@@ -425,23 +439,25 @@ export default function App() {
         ><span className="sr-only">{live ? "Live updates connected" : "Reconnecting"}</span></span>
       </header>
       <StopBanner />
-      <main id="main-content">
+      <main id="main-content" tabIndex={-1}>
       {tab === "runs" ? (
-        <RunsView onOpenSession={openSession} focusRun={focusRun}
+        <RunsView demo={demo} onOpenSession={openSession} focusRun={focusRun}
                   onSelectedChange={onRunSelected} />
       ) : tab === "evaluations" ? (
-        <EvaluationsView key={evaluationRoute} route={evaluationRoute} />
+        <EvaluationsView key={route} route={route} />
       ) : tab === "reports" ? (
         <ReportsView />
       ) : tab === "settings" ? (
-        <SettingsView />
+        <SettingsView route={route} />
+      ) : tab === "guide" ? (
+        <Guide demo={demo} />
       ) : (
         <SessionsView focusSession={focusSession} focusCall={focusCall} onOpenRun={openRun}
                       onSelectedChange={onSessionSelected} onCallFocused={onCallFocused} />
       )}
       </main>
       {paletteOpen && <CommandPalette onClose={() => setPaletteOpen(false)}
-                      onGoTab={(t) => setTab(t as Tab)}
+                      onGoTab={(t) => { if (t.startsWith("#")) location.hash = t; else setTab(t as Tab); }}
                       onOpenRun={openRun}
                       onOpenTrace={openSession}
                       onOpenCall={(sid, aid) => navigate({ tab: "sessions", sessionId: sid, callId: aid })} />}

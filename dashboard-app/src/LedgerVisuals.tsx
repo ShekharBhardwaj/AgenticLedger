@@ -99,14 +99,14 @@ export function RunTimeline({ run, flags, onOpenSession }: {
   // below only exists when there are flags worth listing.
   if (flags.length === 0) {
     return <section className="run-timeline quiet" aria-label="Recorded run timeline">
-      <div className="panel-heading"><h3><Icon name="activity" /> Loop Lens</h3><span className="eyebrow">Run history</span></div>
+      <div className="panel-heading"><h3><Icon name="activity" /> Run timeline</h3><span className="eyebrow">Run history</span></div>
       <p className="timeline-quiet">
         {plural(run.call_count, "call")} between {fmtTime(run.started_at)} and {fmtTime(run.last_call_at)}, nothing flagged.
       </p>
     </section>;
   }
   return <section className="run-timeline" aria-label="Recorded run timeline">
-    <div className="panel-heading"><h3><Icon name="activity" /> Loop Lens</h3><span className="eyebrow">Run history</span></div>
+    <div className="panel-heading"><h3><Icon name="activity" /> Run timeline</h3><span className="eyebrow">Run history</span></div>
     <div className="timeline-intro"><h3>{headline}</h3><p>Recorded activity, at a glance.</p></div>
     <ol className="timeline-events">
       <li><span className="timeline-mark"><Icon name="activity" size={14} /></span>

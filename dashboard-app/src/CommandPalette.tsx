@@ -1,3 +1,4 @@
+import { savingsUrl, settingsTopics } from "./navigation";
 import { costLabel } from "./cost";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AgentMatch, Call, get, getPage, plural, Run, Session } from "./api";
@@ -18,11 +19,17 @@ type Item =
   | { kind: "agent"; name: string; traces: number }
   | { kind: "call"; call: Call };
 
-const PAGES: Array<{ label: string; tab: string }> = [
+const PAGES: Array<{ label: string; tab: string; keywords?: string }> = [
   { label: "Runs", tab: "runs" },
   { label: "Traces", tab: "sessions" },
+  { label: "Evaluations", tab: "evaluations", keywords: "datasets replay compare models" },
+  { label: "Savings", tab: savingsUrl, keywords: "cost optimization" },
   { label: "Reports", tab: "reports" },
-  { label: "Settings", tab: "settings" },
+  { label: "Dashboard guide", tab: "guide", keywords: "help getting started" },
+  ...settingsTopics.map(topic => ({
+    label: topic.path ? "Settings · " + topic.name : "Settings",
+    tab: topic.href, keywords: topic.hint,
+  })),
 ];
 
 const FIELDS = ["agent", "model", "run", "project", "trace", "session"] as const;
@@ -136,7 +143,9 @@ export default function CommandPalette({ onClose, onGoTab, onOpenRun, onOpenTrac
     const out: Item[] = [];
     if (!Object.keys(query.fields).length) {
       for (const page of PAGES) {
-        if (!query.text || has(page.label, query.text)) out.push({ kind: "page", ...page });
+        if (query.text ? has(page.label, query.text) || has(page.keywords, query.text) : !page.tab.startsWith("#/settings/")) {
+          out.push({ kind: "page", ...page });
+        }
       }
     }
     for (const run of runs) out.push({ kind: "run", run });

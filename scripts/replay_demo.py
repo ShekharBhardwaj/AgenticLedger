@@ -103,6 +103,9 @@ async def simulate(request):
     return httpx.Response(400, json={"error": "Choose a demo model and one of the support examples."})
 
 
+SUPPORT_DATASET = "6df36a38-f614-4738-a790-6fc7c891a9b9"
+
+
 async def seed(store):
     from agenticledger.proxy.normalize import normalize_request, normalize_response
 
@@ -171,7 +174,7 @@ async def seed(store):
                             source="outcome", note=evidence, verified_at=reviewed,
                             verified_by="Simulated reviewer"))
     await store.save_dataset(dict(
-        dataset_id="6df36a38-f614-4738-a790-6fc7c891a9b9", version=1, project=None,
+        dataset_id=SUPPORT_DATASET, version=1, project=None,
         name="Support desk", tags=["cross-trace", "simulated"], cases=support,
         thresholds={"min_steps": 3, "min_success_pct": 100, "min_savings_pct": 50},
         created_at=reviewed - 1, created_by="Simulated reviewer",
@@ -214,6 +217,7 @@ def demo_app(dsn, url):
             app.state.replay_clients["openai"] = for_replay
             app.state.client = httpx.AsyncClient(base_url=url, transport=httpx.MockTransport(simulate))
             await seed(app.state.store)
+            app.state.demo_dataset = SUPPORT_DATASET
             yield state
 
     app.router.lifespan_context = local_provider

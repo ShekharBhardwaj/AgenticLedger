@@ -24,7 +24,7 @@ refund
 
 1. Expect HTTP 403 with `approval_required`. Copy the value of the
    `x-agenticledger-approval-id` response header.
-2. In [Settings](http://127.0.0.1:8097/app#/settings), find **Enterprise governance**.
+2. Open [Settings → Governance](http://127.0.0.1:8097/app#/settings/governance).
    Click **Refresh governance** if needed. Match the request ID and review
    the rule, team, model choices, tool access and estimated cost. Verify the
    business context with the caller. The queue omits message content.

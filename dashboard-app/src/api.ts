@@ -170,7 +170,7 @@ export function getCall(actionId: string): Promise<Call> {
 /** Version of the running proxy. /health needs no key, so this works even
  *  before one is pasted. */
 export function health(): Promise<{
-  status: string; version: string; instance?: string | null; calls_stopped?: boolean;
+  status: string; version: string; instance?: string | null; demo_dataset?: string; calls_stopped?: boolean;
 }> {
   return fetch("/health").then((r) => r.json());
 }

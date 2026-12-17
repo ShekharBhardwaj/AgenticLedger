@@ -7,6 +7,9 @@ and both outputs for each step. Changed text is highlighted. Tool names,
 order and arguments are compared separately. You can also open the saved
 comparison from a batch replay trace.
 
+New to the dashboard? The [guided walkthrough](dashboard.md#try-the-support-desk-demo)
+covers setup, sample answers and the difference between estimated and recorded costs.
+
 ## Try the support desk demo
 
 From a checkout with the project and its development dependencies installed,

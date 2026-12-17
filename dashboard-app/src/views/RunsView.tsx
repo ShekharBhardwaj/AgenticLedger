@@ -1,4 +1,4 @@
-import { amount, costLabel, recordedCost, sumGroups } from "../cost";
+import { amount, costLabel, recordedCost } from "../cost";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { plural,
   del as apiDel,
@@ -13,7 +13,7 @@ import { LabelEditor, matchesFilter, PinButton, pinnedFirst, ProjectFilter, Time
 import { setLabel } from "../api";
 import ProviderMark from "./ProviderMark";
 import BatchReplay from "./BatchReplay";
-import { StopAllControl } from "../StopControls";
+import RunOverview, { STATUS_LABEL } from "./RunOverview";
 import { useScope } from "../scope";
 import { RaccoonHead } from "../Raccoon";
 import { Breadcrumb, CostChart, Icon, RunTimeline } from "../LedgerVisuals";
@@ -65,15 +65,6 @@ function RunMascot({ status, small }: { status: Run["status"]; small?: boolean }
   );
 }
 
-/** Spec 7.2: visible labels state what was OBSERVED, never more. */
-const STATUS_LABEL: Record<string, string> = {
-  running: "Running",
-  flagged: "Flagged",
-  complete: "Completion declared",
-  ended: "Ended",
-  stopped: "Calls blocked",
-};
-
 function FlagCard({ flag, onOpenSession }: { flag: FlaggedCall; onOpenSession: (s: string) => void }) {
   const names: string[] = JSON.parse(flag.loop_flags);
   const tools = (flag.tool_calls ?? [])
@@ -116,7 +107,8 @@ function FlagCard({ flag, onOpenSession }: { flag: FlaggedCall; onOpenSession: (
   );
 }
 
-export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: {
+export default function RunsView({ onOpenSession, focusRun, onSelectedChange, demo }: {
+  demo?: string;
   onOpenSession: (s: string) => void;
   focusRun?: string | null;
   onSelectedChange?: (id: string | null) => void;
@@ -264,8 +256,8 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
   return (
     <div className={`layout runs ${selected ? "has-detail" : ""}`}>
       <div className="sidebar">
-        <div className="sidebar-heading"><Icon name="activity" /><h2>Loop Lens</h2><span className="sidebar-count" title={older > 0 ? `${runs.length} loaded of ${total}` : undefined}>{total ?? runs.length}</span></div>
-        <p className="sidebar-caption">Every iteration, accounted for.</p>
+        <div className="sidebar-heading"><Icon name="activity" /><h2>Run history</h2><span className="sidebar-count" title={older > 0 ? `${runs.length} loaded of ${total}` : undefined}>{total ?? runs.length}</span></div>
+        <p className="sidebar-caption">Open a run to inspect its calls and iterations.</p>
         {error && <div className="empty">{error}</div>}
         {runs.length === 0 && !error && (
           scope ? (
@@ -419,154 +411,16 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
             <button className="link-btn" onClick={refresh}>Retry</button>
           </div>
         ) : !detail && ordered.length > 0 ? (
+          <>
+            <RunOverview runs={ordered} projectFilter={projectFilter} onSelect={setSelected} demo={demo} />
+            {older > 0 && <button className="link-btn mobile-load" onClick={loadOlder} disabled={loading}>
+              Load older ({older} more)
+            </button>}
+          </>
+        ) : !detail && projectFilter ? (
           <div className="landing">
-            {(() => {
-              // The overview is scoped to exactly what the sidebar shows:
-              // the project filter must move the numbers with the list.
-              const scoped = ordered;
-              const projLabel = !projectFilter ? "all projects"
-                : projectFilter === "__starred__" ? "starred"
-                : projectFilter.startsWith("run:") ? `run "${projectFilter.slice(4)}"`
-                : `project "${projectFilter}"`;
-              // "Needs attention" is LIVE concerns only: flagged runs.
-              // A deliberate operator block, often days old, is not a
-              // to-do; it gets its own informational section with its date.
-              const attention = scoped.filter((r) => r.status === "flagged");
-              const blocked = scoped.filter((r) => r.status === "stopped");
-              const active = scoped.filter((r) => r.status === "running");
-              const recent = scoped.filter((r) =>
-                !attention.includes(r) && !blocked.includes(r) && !active.includes(r)).slice(0, 25);
-              const spend = sumGroups(scoped);
-              const calls = spend.call_count;
-              const attentionRow = (r: Run, what: string) => (
-                <div key={r.run_id} className="landing-row" role="button" tabIndex={0}
-                     onClick={() => setSelected(r.run_id)}
-                     onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setSelected(r.run_id); } }}>
-                  <span className={`badge ${r.status}`}>{STATUS_LABEL[r.status] ?? r.status}</span>
-                  <span className="landing-what">{what}</span>
-                  <span className="card-name landing-run"><LabelMark icon={r.icon} color={r.color} size={14} />{r.label ?? r.run_id}</span>
-                  <span className="dim landing-when">{fmtAgo(r.last_call_at)}</span>
-                  <span className="landing-inspect">Inspect →</span>
-                </div>
-              );
-              return (
-                <>
-                  <Breadcrumb area="Workspace" name="Loop Lens" />
-                  <div className="landing-head">
-                    <h2 className="page-title">Run overview</h2>
-                    <div className="landing-scope-top">
-                      Latest {plural(scoped.length, "loaded run")} · {projLabel}
-                    </div>
-                    <StopAllControl />
-                  </div>
-                  <div className="landing-summary">
-                    <div className="ls-metric">
-                      <div className="ls-value mono">{fmtUsd(amount(spend))}</div>
-                      <div className="ls-label">recorded spend{spend.unpriced_calls
-                        ? ` · ${plural(spend.unpriced_calls, "unpriced call")}` : ""}</div>
-                    </div>
-                    <div className="ls-metric">
-                      <div className="ls-value mono">{fmtNum(calls)}</div>
-                      <div className="ls-label">recorded calls</div>
-                    </div>
-                    <div className="ls-metric">
-                      <div className="ls-value mono" style={{ color: attention.length ? "var(--amber)" : undefined }}>
-                        {attention.length}
-                      </div>
-                      <div className="ls-label">recorded concerns</div>
-                    </div>
-                  </div>
-
-                  <div className="section-title">Recorded concerns</div>
-                  {attention.length === 0
-                    ? <div className="landing-quiet">No recorded concerns in this scope.</div>
-                    : attention.map((r) => attentionRow(r, plural(r.flagged_calls, "flagged call")))}
-
-                  {(() => {
-                    // Where the money went, from the runs already loaded:
-                    // no extra request, and each bar opens its run.
-                    const top = [...runs].filter((r) => matchesFilter(r, projectFilter) && (amount(r) ?? 0) > 0)
-                      .sort((a, b) => (amount(b) ?? 0) - (amount(a) ?? 0)).slice(0, 8);
-                    return top.length >= 2 ? (
-                      <CostChart title="Where the money went · loaded runs" unit="Run"
-                                 points={top.map((r) => ({
-                                   id: r.run_id, label: r.label || r.run_id, cost: amount(r), unpriced: r.unpriced_calls,
-                                   detail: plural(r.call_count, "call"),
-                                   tone: r.flagged_calls ? "flagged" : undefined,
-                                   onOpen: () => setSelected(r.run_id),
-                                 }))} />
-                    ) : null;
-                  })()}
-
-                  {blocked.length > 0 && (
-                    <>
-                      <div className="section-title">Blocked runs
-                        <span className="section-note"> · deliberate; no action required</span>
-                      </div>
-                      <table className="landing-table">
-                        <tbody>
-                          {blocked.map((r) => (
-                            <tr key={r.run_id} className="landing-trow" onClick={() => setSelected(r.run_id)}>
-                              <td className="lt-name"><LabelMark icon={r.icon} color={r.color} size={14} />{r.label ?? r.run_id}</td>
-                              <td><span className="badge stopped">Calls blocked</span></td>
-                              <td className="num mono">{costLabel(r)}</td>
-                              <td className="num mono">{fmtNum(r.call_count)}</td>
-                              <td className="lt-when dim">blocked, last activity {fmtAgo(r.last_call_at)}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </>
-                  )}
-
-                  {active.length > 0 && (
-                    <>
-                      <div className="section-title">Active now</div>
-                      <table className="landing-table">
-                        <tbody>
-                          {active.map((r) => (
-                            <tr key={r.run_id} className="landing-trow" onClick={() => setSelected(r.run_id)}>
-                              <td className="lt-name"><LabelMark icon={r.icon} color={r.color} size={14} />{r.label ?? r.run_id}</td>
-                              <td><span className={`badge ${r.status}`}>{STATUS_LABEL[r.status] ?? r.status}</span></td>
-                              <td className="num mono">{costLabel(r)}</td>
-                              <td className="num mono">{fmtNum(r.call_count)}</td>
-                              <td className="lt-when dim">{fmtAgo(r.last_call_at)}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </>
-                  )}
-
-                  {recent.length > 0 && (
-                    <>
-                      <div className="section-title">Recent runs</div>
-                      <table className="landing-table">
-                        <thead>
-                          <tr><th>run</th><th>observed state</th><th className="num">recorded spend</th>
-                              <th className="num">calls</th><th>last activity</th></tr>
-                        </thead>
-                        <tbody>
-                          {recent.map((r) => (
-                            <tr key={r.run_id} className="landing-trow" onClick={() => setSelected(r.run_id)}>
-                              <td className="lt-name"><LabelMark icon={r.icon} color={r.color} size={14} />{r.label ?? r.run_id}</td>
-                              <td><span className={`badge ${r.status}`}>{STATUS_LABEL[r.status] ?? r.status}</span></td>
-                              <td className="num mono">{costLabel(r)}</td>
-                              <td className="num mono">{fmtNum(r.call_count)}</td>
-                              <td className="lt-when dim">{fmtAgo(r.last_call_at)}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </>
-                  )}
-
-                  <div className="landing-scope">
-                    For spend by day, model, and project, open <b>Reports</b>.
-                  </div>
-                </>
-              );
-            })()}
+            <h2 className="page-title">No loaded runs match this filter</h2>
+            <button className="link-btn" onClick={() => setProjectFilter("")}>Show all projects</button>
           </div>
         ) : !detail && scope ? (
           <div className="landing landing-first">
@@ -578,18 +432,14 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange }: 
           </div>
         ) : !detail ? (
           <div className="landing landing-first">
-            <div className="section-title">Waiting for the first call</div>
-            <div className="landing-quiet">
-              Point an agent at this ledger and its calls appear here as they happen:
-            </div>
-            <pre>export ANTHROPIC_BASE_URL=http://localhost:8000{"\n"}# or OPENAI_BASE_URL=http://localhost:8000/v1</pre>
-            <div className="landing-quiet">
-              Or wire a framework in one command: <code>agenticledger connect claude-code</code>
-            </div>
+            <h2 className="page-title">No runs yet</h2>
+            <p>Start with <a href="#/traces">Traces</a> to see individual conversations. A run groups related conversations under one ID.</p>
+            <p>Send <code>x-agenticledger-run-id</code> with your requests or wrap your command with <code>agenticledger run --</code>.</p>
+            <a href="#/guide">How to record your first conversation →</a>
           </div>
         ) : (
           <>
-            <Breadcrumb area="Loop Lens" project={detail.project} name={detail.label ?? detail.run_id}
+            <Breadcrumb area="Run history" project={detail.project} name={detail.label ?? detail.run_id}
                         icon={detail.icon} color={detail.color} />
             <div className="eyebrow detail-eyebrow">{detail.framework || "Agent run"} · Run overview</div>
             <h2 className="page-title run-title">

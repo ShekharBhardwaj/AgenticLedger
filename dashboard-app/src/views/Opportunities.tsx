@@ -107,16 +107,29 @@ export default function Opportunities() {
   const [trials, setTrials] = useState(false);
   useEffect(() => {
     const controller = new AbortController();
-    get<{ datasets: Opportunity[] }>("/api/replay/opportunities", controller.signal)
-      .then(data => { if (!controller.signal.aborted) setRows(data.datasets); })
-      .catch(e => { if (!controller.signal.aborted) setError(e.message); });
-    return () => controller.abort();
+    // A user can switch to Savings as soon as dispatch starts. Catch short jobs
+    // without continuously rescanning the ledger or adding unbounded audit rows.
+    let timer: number | undefined;
+    async function read(attempt: number) {
+      try {
+        const data = await get<{ datasets: Opportunity[] }>("/api/replay/opportunities", controller.signal);
+        if (controller.signal.aborted) return;
+        setRows(data.datasets);
+        if (attempt < 3 && data.datasets.some(row => row.status === "running")) {
+          timer = window.setTimeout(() => void read(attempt + 1), 3000 * 2 ** attempt);
+        }
+      } catch (e) {
+        if (!controller.signal.aborted) setError(e instanceof Error ? e.message : "Could not load savings.");
+      }
+    }
+    void read(0);
+    return () => { controller.abort(); window.clearTimeout(timer); };
   }, [reload]);
 
   const visible = rows?.filter(row => (!trials || row.status === "trial") &&
     [row.name, row.project || "Unfiled", ...row.source_models, ...row.candidates.map(label)]
       .join(" ").toLowerCase().includes(query.trim().toLowerCase()));
-  return <main className="main datasets"><div className="dataset-inner">
+  return <div className="main datasets"><div className="dataset-inner">
     <a href="#/evaluations">← All datasets</a>
     <div className="compare-title">
       <h2>Cost optimization</h2>
@@ -145,7 +158,9 @@ export default function Opportunities() {
             onChange={e => setTrials(e.target.checked)} />Trial candidates only</label>
         </div>
         {visible?.map(row => <OpportunityCard key={row.dataset_id} row={row} />)}
-        {!visible?.length && <p>No matching datasets.</p>}
+        {!visible?.length && <p>No matching datasets. <button className="link-btn" onClick={() => {
+          setQuery(""); setTrials(false);
+        }}>Clear filters</button></p>}
       </>}
-  </div></main>;
+  </div></div>;
 }

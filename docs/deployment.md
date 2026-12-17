@@ -8,6 +8,11 @@ hardening](#runtime-hardening).
 See the [production readiness review](production-readiness.md) for deployment
 checks and expected behavior during outages.
 
+After startup, open **Settings → Overview → Setup checklist** with fleet
+admin access. Use **Settings → Configuration** to confirm the active proxy
+settings and their sources. The [dashboard guide](dashboard.md#manage-the-ledger)
+links to each administration section.
+
 ## Upgrade checks for existing installations
 
 - Confirm the explicit `AGENTICLEDGER_CONFIG` path and every configured

@@ -123,7 +123,6 @@ export default function AgentsPanel() {
     return () => controller.abort();
   }, []);
   return <section className="governance agent-permissions" aria-label="Agent permissions">
-    <div className="section-title">Agent permissions</div>
     {error && <p role="alert">{error}</p>}
     {registry && (registry.agents.length ? <Permissions registry={registry} /> :
       <p className="muted">Agent execution is off. Configure agents, MCP tools and handoffs in the ledger configuration file.</p>)}

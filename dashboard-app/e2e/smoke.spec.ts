@@ -59,7 +59,7 @@ test("dashboard pairing ignores an unverified key on an open local dashboard", a
   expect(await page.evaluate(() => localStorage.getItem("agenticledger.key"))).toBeNull();
 });
 
-test("Loop Lens lists runs and opens one with its iterations", async ({ page }) => {
+test("Runs lists runs and opens one with its iterations", async ({ page }) => {
   await page.goto("/app");
   const tiles = page.locator(".sidebar .card");
   await expect(tiles.filter({ hasText: "Smoke loop" })).toBeVisible();
@@ -728,7 +728,7 @@ test("the audit trail lists actions, filters, and verifies its chain", async ({ 
   // Viewing a session is an audited read, so the trail has a row to show.
   await page.goto("/app#/traces/smoke-loop-s1");
   await expect(page.locator(".session-header-title")).toContainText("smoke-loop-s1");
-  await page.goto("/app#/settings");
+  await page.goto("/app#/settings/audit");
   const trail = page.getByRole("region", { name: "Audit trail" });
   await expect(trail.locator("table.rtable tbody tr").first()).toBeVisible();
   await expect(trail).toContainText("view_session");
@@ -742,7 +742,7 @@ test("the audit trail lists actions, filters, and verifies its chain", async ({ 
   await expect(trail).toContainText("No audit rows match");
 });
 
-test("stop all calls engages from Loop Lens, banners every page, and lifts", async ({ page, request }) => {
+test("stop all calls engages from Runs, banners every page, and lifts", async ({ page, request }) => {
   await page.goto("/app#/runs");
   try {
     await page.getByRole("button", { name: "Stop all calls", exact: true }).click();
@@ -762,7 +762,7 @@ test("stop all calls engages from Loop Lens, banners every page, and lifts", asy
 });
 
 test("the notifications panel says plainly that no webhook is configured", async ({ page }) => {
-  await page.goto("/app#/settings");
+  await page.goto("/app#/settings/notifications");
   const panel = page.getByRole("region", { name: "Notifications" });
   await expect(panel).toContainText("No webhook configured");
   await expect(panel.getByRole("button", { name: "Send a test notification", exact: true })).toBeDisabled();
@@ -790,12 +790,15 @@ test("a call link reopens the session with that call expanded, and the lists kno
 });
 
 test("a setting changed in the dashboard lands in the config file and asks for a restart", async ({ page, request }) => {
-  await page.goto("/app#/settings");
+  await page.goto("/app#/settings/config");
   try {
     await page.getByRole("button", { name: "Change circuit breaker", exact: true }).click();
     await page.getByLabel("New value for circuit breaker").selectOption("block");
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page.locator(".restart-banner")).toContainText("Restart the ledger to apply");
+    await page.getByRole("link", { name: "Overview", exact: true }).click();
+    await expect(page.locator(".restart-banner")).toBeVisible();
+    await page.getByRole("link", { name: "Configuration", exact: true }).click();
     await expect(page.locator(".setting-pending")).toContainText("block on restart");
     const cfg = await (await request.get("/api/config")).json();
     expect(cfg.values["loops.action"]).toBe("block");
@@ -1222,7 +1225,7 @@ test("gateway shows the traffic split and a simulated fallback in Settings", asy
   const response = await request.post(host + "/v1/chat/completions", { data });
   expect(response.headers()["x-agenticledger-model"]).toBe("demo-original");
   expect(response.headers()["x-agenticledger-attempts"]).toBe("2");
-  await page.goto(host + "/app#/settings");
+  await page.goto(host + "/app#/settings/gateway");
   const panel = page.getByRole("region", { name: "Intelligent gateway" });
   await expect(panel).toContainText("support-auto");
   await expect(panel).toContainText("75% target");
@@ -1246,7 +1249,7 @@ test("governance approves a refund retry once and exports the audit report", asy
   const key = "x-agenticledger-approval-id";
   const id = blocked.headers()[key];
   expect(id).toBeTruthy();
-  await page.goto(host + "/app#/settings");
+  await page.goto(host + "/app#/settings/governance");
   const panel = page.getByRole("region", { name: "Enterprise governance" });
   await expect(panel).toContainText("Shared budgets");
   const review = panel.getByRole("article").filter({ hasText: id });
@@ -1279,7 +1282,7 @@ test("governance approves a refund retry once and exports the audit report", asy
 test("agent permissions preview distinguishes tool access from handoffs without execution", async ({ page }) => {
   const execution: string[] = [];
   page.on("request", req => { if (new URL(req.url()).pathname.startsWith("/agents/")) execution.push(req.url()); });
-  await page.goto("http://127.0.0.1:8100/app#/settings");
+  await page.goto("http://127.0.0.1:8100/app#/settings/agents");
   const panel = page.getByRole("region", { name: "Agent permissions" });
   await expect(panel).toContainText("Preview only");
   const check = panel.getByRole("button", { name: "Check permission" });
@@ -1321,7 +1324,7 @@ test("agent permissions keep issued credentials out of storage and support revoc
     revoked = route.request().method() === "DELETE";
     return route.fulfill({ json: { revoked } });
   });
-  await page.goto("/app#/settings");
+  await page.goto("/app#/settings/agents");
   const panel = page.getByRole("region", { name: "Agent permissions" });
   await panel.getByText("Manage credentials for support").click();
   await panel.getByRole("button", { name: "Issue 24-hour credential" }).click();
@@ -1364,4 +1367,94 @@ test("read-only stop banner shows status without offering fleet controls", async
   await expect(page.getByRole("alert")).toContainText("All calls are stopped");
   await expect(page.getByRole("button", { name: "allow calls again", exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Stop all calls", exact: true })).toHaveCount(0);
+});
+
+test("search opens settings by task and configuration filters recover without losing the section", async ({ page }) => {
+  await page.goto("/app#/runs");
+  await page.getByRole("button", { name: "Search the ledger" }).click();
+  const search = page.getByRole("textbox", { name: "Search the ledger" });
+  await search.fill("approvals");
+  await expect(page.getByRole("dialog", { name: "Search the ledger" }).getByRole("option").first()).toContainText("Governance");
+  await search.press("Enter");
+  await expect(page).toHaveURL(/#\/settings\/governance$/);
+  await page.getByRole("link", { name: "Configuration", exact: true }).click();
+  const filter = page.getByRole("searchbox", { name: "Find a setting" });
+  await filter.fill("LOOPS.ACTION");
+  await expect(page.locator(".setting-name")).toHaveText(["circuit breaker"]);
+  await filter.fill("no such setting");
+  await expect(page.getByText("No matching settings")).toBeVisible();
+  await page.getByRole("button", { name: "Clear search" }).click();
+  await expect(page.locator(".setting-name").nth(1)).toBeVisible();
+  await page.reload();
+  await expect(filter).toBeVisible();
+  await page.getByRole("link", { name: "Skip to content" }).focus();
+  await page.keyboard.press("Enter");
+  await expect(page.locator("#main-content")).toBeFocused();
+  await expect(page).toHaveURL(/#\/settings\/config$/);
+  await page.goBack();
+  await expect(page.getByRole("link", { name: "Governance", exact: true })).toHaveAttribute("aria-current", "page");
+});
+
+test("the dashboard guide separates a real ledger from the simulated support walkthrough", async ({ page }) => {
+  const writes: string[] = [];
+  page.on("request", req => {
+    if (req.method() !== "GET" && !req.url().endsWith("/api/ws/ticket")) writes.push(req.url());
+  });
+  await page.goto("/app#/runs");
+  await page.getByRole("link", { name: "Dashboard guide", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Record your first conversation" })).toBeVisible();
+  await expect(page.getByRole("link", { name: /Inspect a trace/ })).toHaveAttribute("href", "#/traces");
+  await page.goto("http://127.0.0.1:8100/app#/runs");
+  await page.getByRole("link", { name: "Walkthrough" }).click();
+  await page.getByRole("link", { name: /Inspect a return/ }).click();
+  await expect(page).toHaveURL(/#\/traces\/returns-4821$/);
+  await expect(page.getByRole("button", { name: /Compare models/ })).toBeVisible();
+  await page.goBack();
+  await page.getByRole("link", { name: /Compare models/ }).click();
+  await expect(page.getByRole("region", { name: "Dataset replay" })).toBeVisible();
+  await page.getByRole("button", { name: "Savings", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Cost optimization" })).toBeVisible();
+  await expect(page.locator(".tabs [aria-current]")).toHaveText(["Savings"]);
+  await page.getByRole("button", { name: "Evaluations", exact: true }).click();
+  await expect(page.locator(".tabs [aria-current]")).toHaveText(["Evaluations"]);
+  await expect(page.getByText("How do I test a model?")).toBeVisible();
+  expect(writes).toEqual([]);
+});
+
+test("small screens can open a run by keyboard and switch settings without horizontal scrolling", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 720 });
+  await page.goto("/app#/runs");
+  const run = page.locator("button.activity-row").filter({ hasText: "Smoke loop" }).first();
+  await run.focus();
+  await run.press("Enter");
+  await expect(page.locator(".run-title")).toContainText("Smoke loop");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const picker = page.getByRole("combobox", { name: "Settings section" });
+  await picker.selectOption({ label: "Configuration" });
+  await expect(page.getByRole("searchbox", { name: "Find a setting" })).toBeVisible();
+  expect(await page.locator(".settings-content").evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  await picker.selectOption({ label: "Notifications" });
+  await expect(page.getByRole("region", { name: "Notifications" })).toBeVisible();
+  await expect(page.locator(".config-table")).toHaveCount(0);
+});
+
+test("Savings refreshes a pending comparison and keeps the user's filter", async ({ page }) => {
+  let reads = 0;
+  await page.route("**/api/replay/opportunities", route => {
+    const pending = ++reads === 1;
+    return route.fulfill({ json: { datasets: [{
+      name: "Refund checks", dataset_id: "sample", version: 1, original_count: 3,
+      status: pending ? "running" : "review", reason: pending ? "Comparison pending" : "Comparison finished",
+      candidates: [], best_job_ids: [], source_models: [],
+    }] } });
+  });
+  await page.goto("/app#/evaluations?view=savings");
+  await expect(page.getByText("Comparison pending")).toBeVisible();
+  await page.getByLabel("Find savings").fill("Refund");
+  await expect(page.getByText("Comparison finished")).toBeVisible({ timeout: 7000 });
+  await expect(page.getByLabel("Find savings")).toHaveValue("Refund");
+  await page.getByLabel("Trial candidates only").check();
+  await page.getByRole("button", { name: "Clear filters" }).click();
+  await expect(page.getByText("Comparison finished")).toBeVisible();
+  expect(reads).toBe(2);
 });

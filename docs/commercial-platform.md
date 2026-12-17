@@ -50,7 +50,7 @@ kubectl -n ledger-north get pods,svc,networkpolicy
 
 5. Verify exactly one ready gateway per tenant. Apply the access tests
    below before opening traffic. Sign in with an unscoped administrator
-   and open **Settings → Deployment and usage**. Expand **Setup checklist**
+   and open **Settings → Overview → Deployment and usage**. Expand **Setup checklist**
    to check authentication, audit signing and shared budgets. Send a
    model request through that tenant and refresh to check capture.
    The checklist detects stored successes, so retention can clear that

@@ -236,6 +236,8 @@ export default function ReplayEvaluation({ job }: { job: BatchJob }) {
             <div>Original preview<pre>{step.original_content || tools.join(", ") || "No text"}</pre></div>
             <div>Replay preview<pre>{step.replay_content || step.score?.replay_tools.join(", ") || "No text"}</pre></div>
           </div>
+          <p className="muted">Choose only what matters for this step. Use a phrase for prose or JSON fields for structured replies.
+            Leave unused fields empty. Choose <b>No tools</b> only when a tool call should fail the step.</p>
           <label>Required text · a phrase to look for
             <input value={draft.text} placeholder="e.g. return approved" onChange={(e) => change({ text: e.target.value })} />
           </label>

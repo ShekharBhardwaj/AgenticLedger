@@ -7,8 +7,8 @@ before it lists tools, forwards an MCP call or delivers a handoff.
 ## Try the example without executing anything
 
 Start `python scripts/replay_demo.py --port 8097` and open
-[Settings](http://127.0.0.1:8097/app#/settings). In **Agent permissions**,
-choose each combination and click **Check permission**.
+[Settings → Agent permissions](http://127.0.0.1:8097/app#/settings/agents).
+Choose each combination and click **Check permission**.
 
 | Agent | Action | Target | Expected |
 | --- | --- | --- | --- |
@@ -178,7 +178,7 @@ traffic at ingress and monitor storage and recipient availability.
 
 ## Audit and failure handling
 
-Use **Settings → Enterprise governance → Audit report** for aggregate
+Use **Settings → Governance → Audit report** for aggregate
 counts, and the audit trail for individual actors, actions and targets.
 The gateway omits message bodies, arguments, results and credentials from
 its audit events. An audit write is required before credential issuance

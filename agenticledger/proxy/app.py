@@ -1297,6 +1297,8 @@ def create_app(
             bedrock = "off — no AWS credentials in the service's environment"
         return JSONResponse({"status": "ok", "version": _version, "bedrock": bedrock,
                              **({"role": "active"} if leader else {}),
+                             **({"demo_dataset": app.state.demo_dataset}
+                                if getattr(app.state, "demo_dataset", None) else {}),
                              "instance": os.environ.get("AGENTICLEDGER_INSTANCE") or None,
                              "calls_stopped": bool(getattr(app.state, "calls_stopped", None))})
 
