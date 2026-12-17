@@ -47,6 +47,7 @@ import html as _htmllib
 import io
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -85,6 +86,7 @@ from .auth import (
     hash_token,
     load_or_create_pairing_key,
     role_satisfies,
+    secret_env,
     valid_role,
 )
 from .bedrock_auth import BedrockSigner
@@ -224,6 +226,7 @@ class _CaptureJob:
     # #124: the admission reservation this call holds; released once its
     # real cost is recorded, or on drop. None when no wall applied.
     reservation: Optional[Reservation] = None
+    completed: bool = False
 
 
 def _extract_token(carrier) -> Optional[str]:
@@ -239,6 +242,7 @@ def _extract_token(carrier) -> Optional[str]:
 # headers; the one place a browser cannot set a header, the websocket
 # handshake, uses a short-lived single-use ticket minted over a header.
 _QUERY_KEY_PARAMS = ("api_key", "token")
+_READY_TIMEOUT = 2.0
 _WS_TICKET_TTL = 60.0
 _WS_TICKET_MAX = 1000
 _URL_KEY_REFUSED = (
@@ -249,22 +253,6 @@ _URL_KEY_REFUSED = (
 
 def _key_in_url(carrier) -> bool:
     return any(carrier.query_params.get(p) for p in _QUERY_KEY_PARAMS)
-
-
-def _secret_env(name: str) -> Optional[str]:
-    """NAME from the environment, or the stripped contents of the file named
-    by NAME_FILE — the Docker/Kubernetes secrets pattern, so keys never have
-    to be typed on a command line and land in shell history."""
-    val = os.environ.get(name)
-    if val:
-        return val
-    path = os.environ.get(f"{name}_FILE")
-    if path:
-        try:
-            return Path(path).read_text(encoding="utf-8").strip() or None
-        except OSError:
-            logger.warning("Could not read %s_FILE at %s", name, path)
-    return None
 
 
 def _token_is_valid(row: dict) -> bool:
@@ -408,6 +396,7 @@ def create_app(
     agent_config: Optional[dict | str] = None,
     billing_config: Optional[dict | str] = None,
     leader=None,
+    relay_max_bytes: int = 32 * 1024 * 1024,
 ) -> FastAPI:
 
     broadcaster = _Broadcaster()
@@ -415,10 +404,16 @@ def create_app(
     # #124: in-flight reservations, so concurrent calls see each other at
     # every wall. Per process today; shared rows in the platform cycle.
     _reservations = ReservationLedger()
-    _budget_unpriced = (budget_unpriced or "allow").strip().lower()
+    if budget_action not in ("block", "both", "warn"):
+        raise ValueError("Budget action must be block, both or warn.")
+    if not 400 <= budget_status <= 599:
+        raise ValueError("Budget refusal status must be an HTTP error.")
+    for cap in (budget_daily, budget_agent, budget_session, budget_user):
+        if cap is not None and (type(cap) not in (int, float) or not 0 <= cap < math.inf):
+            raise ValueError("Budgets must be finite nonnegative numbers.")
+    _budget_unpriced = budget_unpriced.strip().lower()
     if _budget_unpriced not in ("allow", "refuse"):
-        logger.warning("Unknown AGENTICLEDGER_BUDGET_UNPRICED %r, using 'allow'", budget_unpriced)
-        _budget_unpriced = "allow"
+        raise ValueError("Budget unpriced policy must be allow or refuse.")
     _fleet_policy = policy or Policy()
     # Loop/run inference over the capture stream + optional in-path guard.
     _loop_action = loop_action if loop_action in ("warn", "block", "off") else "warn"
@@ -440,6 +435,8 @@ def create_app(
     # When async_capture is on, post-call persistence runs on a background worker so
     # it never adds latency to the agent's call — at the cost of read-after-write
     # (a just-captured call may not be queryable for a brief moment). Default off.
+    if async_capture and capture_queue_max <= 0:
+        raise ValueError("Async capture requires a bounded queue.")
     _async_capture = async_capture
     _capture_queue: asyncio.Queue = asyncio.Queue(maxsize=capture_queue_max)
     # Data governance: capture level + optional redaction, applied to the stored copy
@@ -452,6 +449,12 @@ def create_app(
     _erasure_lock = asyncio.Lock()
     # Retention: when set, a background worker periodically deletes calls older than
     # this many days. None = keep forever.
+    if retention_days is not None and not 0 <= retention_days < math.inf:
+        raise ValueError("Retention must be a finite nonnegative number of days.")
+    if not 0 < retention_interval_seconds < math.inf:
+        raise ValueError("Retention interval must be finite and positive.")
+    if type(relay_max_bytes) is not int or relay_max_bytes <= 0:
+        raise ValueError("Relay byte limit must be positive.")
     _retention_days = retention_days
     _retention_interval = retention_interval_seconds
     governance = Governance(governance_config, audit_enabled, budget_action)
@@ -473,16 +476,19 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        if leader:
-            app.state.store = await Store.connect(dsn, leader=leader)
-            await _loop_tracker.recover(app.state.store)
-        else:
-            app.state.store = await Store.connect(dsn)
+        store = await Store.connect(dsn, leader=leader) if leader else await Store.connect(dsn)
+        app.state.store = store
         try:
-            await platform.start(app.state.store)
-        except BaseException:
-            await app.state.store.close()
-            raise
+            async with _running(app):
+                yield
+        finally:
+            await store.close()
+
+    @asynccontextmanager
+    async def _running(app: FastAPI) -> AsyncIterator[None]:
+        if leader:
+            await _loop_tracker.recover(app.state.store)
+        await platform.start(app.state.store)
         _notifier.store = app.state.store
         app.state.notifier = _notifier
         # Runs already summarized (before this boot) are not announced again.
@@ -508,6 +514,7 @@ def create_app(
         app.state.run_spend = {}
         app.state.replay_jobs = {}
         app.state.replay_tasks = set()
+        app.state.capture_tasks = set()
         app.state.dataset_reviews = bulk_replay.Reviews()
         app.state.dataset_slots = asyncio.Semaphore(4)
         app.state.stop_generation = 0
@@ -596,17 +603,24 @@ def create_app(
         watcher_task: Optional[asyncio.Task] = None
         if _notifier.enabled:
             watcher_task = asyncio.create_task(_run_watcher(app))
-        yield
+        try:
+            yield
+        finally:
+            await _shutdown(app, worker, watcher_task, digest_task, retention_task, sig_tasks)
+
+    async def _shutdown(app, worker, watcher_task, digest_task, retention_task, sig_tasks):
+        # Finish disconnected and still-settling streams before draining the
+        # queue. Only this app's tasks belong to this store and event loop.
+        if app.state.capture_tasks:
+            await asyncio.wait(app.state.capture_tasks.copy(), timeout=10)
+            pending = tuple(app.state.capture_tasks)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
         if watcher_task is not None:
             watcher_task.cancel()
             with suppress(asyncio.CancelledError):
                 await watcher_task
-        # In-flight notifications finish before the store they record to closes.
-        await _notifier.flush()
-        if sig_tasks:
-            with suppress(Exception):
-                await asyncio.wait_for(
-                    asyncio.gather(*sig_tasks, return_exceptions=True), timeout=5.0)
         if digest_task is not None:
             digest_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -622,14 +636,27 @@ def create_app(
             worker.cancel()
             with suppress(asyncio.CancelledError):
                 await worker
+            while not _capture_queue.empty():
+                job = _capture_queue.get_nowait()
+                if isinstance(job, asyncio.Event):
+                    job.set()
+                else:
+                    _record_capture_drop(app, job.action_id)
+                    release_reservation(job.reservation)
+                _capture_queue.task_done()
+        if sig_tasks:
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(
+                    asyncio.gather(*sig_tasks, return_exceptions=True), timeout=5.0)
         pending_replays = list(app.state.replay_tasks)
         for task in pending_replays:
             task.cancel()
         if pending_replays:
             await asyncio.gather(*pending_replays, return_exceptions=True)
+        # No remaining producer can start another notification.
+        await _notifier.flush()
         gateway.clear()
         await governance.close()
-        await app.state.store.close()
         await app.state.client.aclose()
         if app.state.client_anthropic is not None:
             await app.state.client_anthropic.aclose()
@@ -644,13 +671,14 @@ def create_app(
     # Count calls whose capture failed (served to the agent but not recorded), so
     # silent data loss is observable instead of invisible. Surfaced via /readyz.
     app.state.capture_dropped = 0
+    app.state.capture_truncated = 0
     app.state.capture_persisted = 0
     app.state.refusals = {}
     app.state.calls_stopped = None
     app.state.ws_tickets = {}
     app.state.audit_dropped = 0
 
-    async def _run_spent(app_obj, run_id: str) -> float:
+    async def _run_spent(app_obj, run_id: str) -> Optional[float]:
         state = app_obj.state
         while run_id in state.run_ceilings:
             meter = state.run_spend.setdefault(run_id, _RunMeter())
@@ -658,9 +686,8 @@ def create_app(
                 try:
                     total = await state.store.get_run_recent_cost(run_id, 0.0)
                 except Exception:
-                    # Keep the proxy available, but retry on the next request.
                     logger.warning("Could not load run spend", exc_info=True)
-                    return 0.0
+                    return None
                 if state.run_spend.get(run_id) is not meter:
                     continue  # a save or a ceiling edit invalidated this snapshot
                 if meter.total is None:
@@ -701,7 +728,7 @@ def create_app(
         )
         if leader and loop_fields:
             loop_fields["checkpoint"] = _loop_tracker.checkpoint(job.meta.get("session_id"))
-        if (platform.plan and job.status_code == 200 and not job.error_detail
+        if (platform.plan and job.status_code == 200 and job.completed
                 and job.resp.stop_reason != "count_tokens"):
             loop_fields["billing"] = platform.meter(1)
         tool_executions = loop_fields.pop("tool_executions", [])
@@ -735,7 +762,7 @@ def create_app(
                 app.state.run_spend.pop(_tick_run, None)
                 spent = await _run_spent(app, _tick_run)
             ceiling = app.state.run_ceilings.get(_tick_run)
-            if (ceiling and spent >= 0.8 * ceiling and _tick_run not in app.state.ceiling_alerted
+            if (ceiling and spent is not None and spent >= 0.8 * ceiling and _tick_run not in app.state.ceiling_alerted
                     and _notifier.enabled):
                 app.state.ceiling_alerted.add(_tick_run)
                 with suppress(Exception):
@@ -822,6 +849,9 @@ def create_app(
                 continue
             try:
                 await _persist(job)
+            except asyncio.CancelledError:
+                _record_capture_drop(app, job.action_id)
+                raise
             except Exception:
                 _record_capture_drop(app, job.action_id)
             finally:
@@ -834,6 +864,8 @@ def create_app(
     async def _flush_prior_captures() -> None:
         # Wait only for captures already accepted when deletion starts.
         # Joining the entire queue could starve while agents keep writing.
+        if app.state.capture_tasks:
+            await asyncio.shield(asyncio.gather(*app.state.capture_tasks.copy()))
         if _async_capture:
             barrier = asyncio.Event()
             await _capture_queue.put(barrier)
@@ -989,16 +1021,21 @@ def create_app(
         else:
             try:
                 await _persist(job)
+            except asyncio.CancelledError:
+                _record_capture_drop(app, job.action_id)
+                raise
             except Exception:
                 _record_capture_drop(app, job.action_id)
             finally:
                 release_reservation(job.reservation)
 
-    _api_key = _secret_env("AGENTICLEDGER_API_KEY")
+    _api_key = secret_env("AGENTICLEDGER_API_KEY")
     # Optional proxy-ingest key. When set, the proxy refuses to forward a request
     # unless it carries a matching x-agenticledger-ingest-key — closing the open relay.
     # When unset the proxy forwards anything (zero-config dev UX); __main__ warns loudly.
-    _ingest_key = _secret_env("AGENTICLEDGER_INGEST_KEY")
+    _ingest_key = secret_env("AGENTICLEDGER_INGEST_KEY")
+    if _api_key and _api_key == _ingest_key:
+        raise ValueError("Use distinct dashboard and ingest keys.")
     if leader and (not _api_key or not _ingest_key or len({_api_key, _ingest_key, _audit_hmac_key}) != 3):
         raise ValueError("Missing or duplicate tenant credentials during promotion.")
     # Read/management endpoints enforce auth only when a master key is configured.
@@ -1025,13 +1062,20 @@ def create_app(
         Path.home() / ".agenticledger" / "pairing.key")
 
     def _effective_client_host(carrier) -> Optional[str]:
-        """The caller's real address: the forwarded client when a proxy in
-        front says so, else the socket peer. One definition, used everywhere
-        localness is judged — two judges disagreeing was a real bug."""
+        """Forwarding metadata may narrow local trust, never grant it."""
         client = getattr(carrier, "client", None)
-        return (carrier.headers.get("cf-connecting-ip")
-                or carrier.headers.get("x-forwarded-for", "").split(",")[0].strip()
-                or (client.host if client else None))
+        peer = client.host if client else None
+        if not client_is_local(peer):
+            return peer
+        for field in ("cf-connecting-ip", "x-forwarded-for"):
+            for value in carrier.headers.getlist(field):
+                for hop in value.split(","):
+                    address = hop.strip()
+                    if not address or address == "testclient":
+                        return "unknown"
+                    if not client_is_local(address):
+                        return address
+        return peer
 
     def _open_access_allowed(carrier) -> bool:
         """May this credential-less carrier use the open (no-key) dashboard?
@@ -1168,6 +1212,12 @@ def create_app(
                                        "dashboard's own origin.")
         return principal
 
+    async def _require_fleet(request: Request, role: str) -> Principal:
+        principal = await _require(request, role)
+        if principal.projects is not None:
+            raise HTTPException(403, "This operation requires fleet access.")
+        return principal
+
     async def _audit(
         principal: Optional[Principal], request: Request,
         action: str, target: Optional[str] = None, details: Optional[str] = None,
@@ -1258,7 +1308,7 @@ def create_app(
         db_ok = False
         if store is not None:
             try:
-                await store.ping()
+                await asyncio.wait_for(store.ping(), timeout=_READY_TIMEOUT)
                 db_ok = True
             except Exception:
                 logger.warning("Readiness check: store ping failed", exc_info=True)
@@ -1266,6 +1316,7 @@ def create_app(
             "status": "ok" if db_ok else "unavailable",
             "store": "ok" if db_ok else "error",
             "capture_dropped": getattr(app.state, "capture_dropped", 0),
+            "capture_truncated": app.state.capture_truncated,
         }
         return JSONResponse(body, status_code=200 if db_ok else 503)
 
@@ -1282,6 +1333,9 @@ def create_app(
             "# HELP agenticledger_captures_dropped_total Calls served but not recorded (error or queue overflow).",
             "# TYPE agenticledger_captures_dropped_total counter",
             f"agenticledger_captures_dropped_total {dropped}",
+            "# HELP agenticledger_capture_truncated_total Streams exceeding the relay capture limit.",
+            "# TYPE agenticledger_capture_truncated_total counter",
+            f"agenticledger_capture_truncated_total {app.state.capture_truncated}",
             "# HELP agenticledger_capture_queue_depth Capture jobs awaiting persistence (async mode).",
             "# TYPE agenticledger_capture_queue_depth gauge",
             f"agenticledger_capture_queue_depth {depth}",
@@ -1511,7 +1565,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
     async def api_people(request: Request) -> JSONResponse:
         """Everyone the identity provider has signed in, with the role their
         groups grant and how many sign-ins are alive (admin)."""
-        await _require(request, ROLE_ADMIN)
+        await _require_fleet(request, ROLE_ADMIN)
         rows = await request.app.state.store.list_people()
         return JSONResponse([{**signin_row(r), "active_signins": r.get("active_signins", 0)}
                              for r in rows])
@@ -1520,7 +1574,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
     async def api_person_signout(person_id: str, request: Request) -> JSONResponse:
         """Sign one person out everywhere, now (admin). Their next visit
         goes back through the identity provider."""
-        principal = await _require(request, ROLE_ADMIN)
+        principal = await _require_fleet(request, ROLE_ADMIN)
         person = await request.app.state.store.get_person(person_id)
         if person is None:
             raise HTTPException(status_code=404, detail="person not found")
@@ -1892,11 +1946,12 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
     @app.get("/api/stop")
     async def api_stop_state(request: Request) -> JSONResponse:
         """Is stop all calls engaged, by whom, since when."""
-        await _require(request, ROLE_VIEWER)
+        principal = await _require(request, ROLE_VIEWER)
         stop = request.app.state.calls_stopped
         return JSONResponse({
             "calls_stopped": bool(stop),
-            "by": (stop or {}).get("by"),
+            "can_control": principal.projects is None and role_satisfies(principal.role, ROLE_EDITOR),
+            "by": (stop or {}).get("by") if principal.projects is None else None,
             "since": _iso(stop["since"]) if stop and stop.get("since") else None,
         })
 
@@ -1906,7 +1961,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         refused at the wall until lifted, recorded, with the reason and
         the lift named in the answer. Persisted, so a restart cannot lift
         it quietly. Idempotent: the first operator's name and time stay."""
-        principal = await _require(request, ROLE_EDITOR)
+        principal = await _require_fleet(request, ROLE_EDITOR)
         await _audit(principal, request, "stop_all", None,
                      "stop all calls engaged: every call refused at the wall")
         if not request.app.state.calls_stopped:
@@ -1922,7 +1977,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
     @app.delete("/api/stop")
     async def api_resume_all(request: Request) -> JSONResponse:
         """Lift stop all calls. Idempotent."""
-        principal = await _require(request, ROLE_EDITOR)
+        principal = await _require_fleet(request, ROLE_EDITOR)
         await _audit(principal, request, "resume_all", None, "stop all calls lifted")
         await request.app.state.store.delete_label("fleet", "stop")
         request.app.state.calls_stopped = None
@@ -1983,6 +2038,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
     async def api_run_resume(run_id: str, request: Request) -> JSONResponse:
         """Lift the kill switch. Idempotent."""
         principal = await _require(request, ROLE_EDITOR)
+        if principal.projects is not None:
+            await _run_in_scope(request, principal, run_id)
         await _audit(principal, request, "run_resume", run_id,
                      "operator kill switch lifted")
         await request.app.state.store.delete_label("stopped", run_id)
@@ -1996,7 +2053,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         as "(unattributed)"; this fills them in. Gaps only: attribution
         set at capture time is never overwritten, and the pass is
         idempotent (a second run finds nothing left to name)."""
-        principal = await _require(request, ROLE_EDITOR)
+        principal = await _require_fleet(request, ROLE_EDITOR)
         store = request.app.state.store
         examined = updated = 0
         by_framework: dict[str, int] = {}
@@ -2054,7 +2111,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             raise HTTPException(status_code=400, detail="pinned must be true/false")
         budget = payload.get("budget_usd")
         if budget is not None:
-            if not isinstance(budget, (int, float)) or budget < 0 or budget > 1_000_000:
+            if type(budget) not in (int, float) or not 0 <= budget <= 1_000_000:
                 raise HTTPException(status_code=400,
                                     detail="budget_usd must be a number between 0 and 1000000 (0 clears it)")
             if scope != "run":
@@ -2250,7 +2307,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
     async def api_config(request: Request) -> JSONResponse:
         """The config file in effect and what it holds (secrets masked),
         plus whether changes are waiting on a restart."""
-        await _require(request, ROLE_ADMIN)
+        await _require_fleet(request, ROLE_ADMIN)
         from ..config import _KEY_MAP, loaded_path
         target = _config_target()
         values: dict[str, str] = {}
@@ -2278,7 +2335,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         """Set one key in the config file (null clears it). Takes effect on
         the next restart; the answer says so, and says when an environment
         variable will keep winning."""
-        principal = await _require(request, ROLE_ADMIN)
+        principal = await _require_fleet(request, ROLE_ADMIN)
         if leader:
             raise HTTPException(409, "Update tenant configuration through the deployment.")
         from ..config import _split_key, applied_from_file, set_value
@@ -2322,7 +2379,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         """Price the calls that were recorded before their model had a
         price: a new pack entry, an override, or a refreshed pack. Only
         calls with no cost are touched; what is already priced stays."""
-        principal = await _require(request, ROLE_ADMIN)
+        principal = await _require_fleet(request, ROLE_ADMIN)
         from .pricing import compute_cost
         count = await request.app.state.store.reprice_unpriced(compute_cost)
         if count:
@@ -2336,7 +2393,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         """Restart this ledger in place so the config file is read again.
         The process re-executes itself after the answer is sent; the pid
         and the environment stay, the dashboard polls /health and reloads."""
-        principal = await _require(request, ROLE_ADMIN)
+        principal = await _require_fleet(request, ROLE_ADMIN)
         if leader:
             raise HTTPException(409, "Restart tenant replicas through the deployment.")
         await _audit(principal, request, "restart", None, "restart requested from the dashboard")
@@ -2375,7 +2432,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         secrets masked — answers "why isn't my budget working?" by looking.
         Each row says where its value came from: the config file, an
         environment variable, or the built-in default."""
-        await _require(request, ROLE_ADMIN)
+        await _require_fleet(request, ROLE_ADMIN)
         from ..config import applied_from_file, find_config, load_attempted, loaded_path
 
         def src(env_name: Optional[str]) -> str:
@@ -3644,7 +3701,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
     async def api_notifications_test(request: Request) -> JSONResponse:
         """Send a test notification now and report how it went, so wiring
         Slack takes one click instead of a night of waiting."""
-        principal = await _require(request, ROLE_EDITOR)
+        principal = await _require_fleet(request, ROLE_EDITOR)
         await _audit(principal, request, "notify_test", None, "test notification sent")
         if not _notifier.enabled:
             return JSONResponse({"sent": False,
@@ -3663,7 +3720,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         """Pairing info for another device. Links carry the key (in the
         URL fragment, which never reaches a server), so this sits behind
         the admin gate (open-local counts)."""
-        await _require(request, ROLE_ADMIN)
+        await _require_fleet(request, ROLE_ADMIN)
         from agenticledger import service as _svc
         key = None if _auth_enabled else _pairing_key
         port = request.url.port or 8000
@@ -3693,7 +3750,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
     async def api_share_qr(request: Request, which: str = "wifi") -> Response:
         """The pairing link as a QR code, drawn by the server (it already
         owns the qrcode library) so the SPA ships no QR code of its own."""
-        await _require(request, ROLE_ADMIN)
+        await _require_fleet(request, ROLE_ADMIN)
         info = json.loads((await api_share(request)).body)
         target = info.get("tunnel_url") if which == "tunnel" else info.get("wifi_url")
         if not target:
@@ -3771,10 +3828,12 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                 raise HTTPException(status_code=400,
                                     detail="budget_daily applies to ingest tokens (team cards)")
             try:
+                if isinstance(budget_daily, bool):
+                    raise ValueError
                 budget_daily = float(budget_daily)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 raise HTTPException(status_code=400, detail="budget_daily must be a number") from None
-            if budget_daily <= 0:
+            if not 0 < budget_daily < math.inf:
                 raise HTTPException(status_code=400, detail="budget_daily must be positive")
         card_lists: dict[str, Optional[str]] = {}
         for field in LIST_FIELDS:
@@ -3886,14 +3945,16 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
 
     # ── MCP ──────────────────────────────────────────────────────────────────
 
-    platform = Platform(billing_config, _secret_env("AGENTICLEDGER_BILLING_KEY"), {
+    platform = Platform(billing_config, secret_env("AGENTICLEDGER_BILLING_KEY"), {
         "dashboard": _auth_enabled, "ingest": bool(_ingest_key), "audit": _audit_enabled,
         "keyed_audit": bool(_audit_hmac_key), "shared_budgets": governance.shared,
     })
-    if platform.plan and platform.key in (_api_key, _ingest_key, _audit_hmac_key, os.getenv("AGENTICLEDGER_HANDOFF_KEY")):
+    if platform.plan and platform.key in (_api_key, _ingest_key, _audit_hmac_key):
         raise ValueError("Use a dedicated billing signing key.")
     platform.install(app, _require, _audit)
     agents = AgentGateway(agent_config, _auth_enabled, audit_enabled)
+    if agents.inbox and agents.inbox.key.decode() in (_api_key, _ingest_key, _audit_hmac_key, platform.key):
+        raise ValueError("Use a dedicated handoff encryption key.")
     agents.install(app, _require, _audit, leader)
     app.state.agents = agents
 
@@ -4109,6 +4170,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
 
     @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
     async def proxy(request: Request, path: str) -> Response:
+        if request.scope.get("ledger.dashboard_only"):
+            return Response(status_code=404)
         # Until the stream or capture worker takes ownership, every early
         # return, cancellation or exception must give back the admission hold.
         with ExitStack() as admission:
@@ -4169,7 +4232,16 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             if len(seg) == 4 and seg[3]:
                 path_run_id, path_iteration, path = seg[1], seg[2], seg[3]
 
-        body_bytes = await request.body()
+        # Enforce the actual byte count, including chunked uploads.
+        payload = bytearray()
+        async for chunk in request.stream():
+            if len(payload) + len(chunk) > relay_max_bytes:
+                return JSONResponse({"error": {"type": "request_too_large",
+                                                "message": "Relay request exceeds the configured byte limit."}},
+                                    status_code=413)
+            payload.extend(chunk)
+        body_bytes = bytes(payload)
+        del payload
 
         # Parse the request body exactly once — streaming detection, budget
         # capture, and normalization all need it, and coding-agent bodies can
@@ -4279,12 +4351,13 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             _judged = None
             with suppress(Exception):
                 _judged = normalize_request(body_json, path)
-            if _judged is not None:
-                list_error = check_policies(
-                    _judged.model_id, _judged.provider, _fleet_policy, card_policy)
-                if list_error:
-                    return await _file_refusal(
-                        refusal_type(list_error), list_error, status=403)
+            if _judged is None:
+                return await _file_refusal("policy_denied", "Could not check model policy.", status=400)
+            list_error = check_policies(
+                _judged.model_id, _judged.provider, _fleet_policy, card_policy)
+            if list_error:
+                return await _file_refusal(
+                    refusal_type(list_error), list_error, status=403)
 
         # ── Rate limit check ─────────────────────────────────────────────────
         # Local checks fail open. A tenant must retain its limit through a handoff.
@@ -4365,7 +4438,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             else:
                 with suppress(Exception):
                     _estimate = estimate_call_cost(normalize_request(body_json, path))
-            if (_estimate is None or unpriced) and _any_budget and _budget_unpriced == "refuse":
+            if (_estimate is None or unpriced) and _budget_unpriced == "refuse":
                 _model = str(unpriced or body_json.get("model") or "?").replace("\n", " ")[:120]
                 unpriced_error = (
                     f"model '{_model}' has no price in the packs, so it cannot be "
@@ -4388,10 +4461,15 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             elif not governance.shared and _stopped_run in request.app.state.run_ceilings:
                 # The bill, before the bill: the run's own ceiling refuses
                 # the call while it would still cost nothing.
+                if unpriced_error:
+                    return await _file_refusal("budget_exceeded", unpriced_error, run_id=_stopped_run)
                 _spent = await _run_spent(request.app, _stopped_run)
                 _ceiling = request.app.state.run_ceilings.get(_stopped_run)
                 # Recorded spend plus what other in-flight calls hold; the
                 # compare and the take are one synchronous step (#124).
+                if _ceiling and _spent is None:
+                    return await _file_refusal("budget_unavailable", "Run spend unavailable.",
+                                               status=503, run_id=_stopped_run)
                 _run_key = ("run", _stopped_run)
                 if _ceiling and _spent + _reservations.held(_run_key) >= _ceiling:
                     reason = (f"run '{_stopped_run}' reached its cost ceiling "
@@ -4446,8 +4524,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                 "the ledger.")
 
         # ── Budget check ─────────────────────────────────────────────────────
-        # Fail open: if the store is unavailable the agent must not be blocked.
-        # Budget enforcement resumes automatically once the store recovers.
+        # A blocking budget requires a verified spend read before dispatch.
         _budget_warning: Optional[str] = None  # set in warn mode; carried into actual save
         if is_llm_path and not is_count_tokens and _any_budget and not governance.shared:
             if unpriced_error:
@@ -4464,8 +4541,10 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                         reservation=reservation,
                     )
                 except Exception:
-                    logger.warning("Budget check failed, allowing the call through", exc_info=True)
-                    budget_error, budget_retry_after = None, None
+                    logger.warning("Budget check failed", exc_info=True)
+                    if budget_action != "warn":
+                        return await _file_refusal("budget_unavailable", "Budget check unavailable.", status=503)
+                    budget_error, budget_retry_after = "Budget check unavailable.", None
             if budget_error:
                 should_block = budget_action in ("block", "both")
                 should_warn  = budget_action in ("warn",  "both")
@@ -4571,7 +4650,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         if is_streaming:
             response = await _streaming_proxy(
                 request, path, body_bytes, body_json, forward_headers, action_id,
-                meta, _capture, _budget_warning, reservation, route, stopped,
+                meta, _capture, _budget_warning, reservation, route, stopped, relay_max_bytes,
             )
             if route:
                 response.headers.update(route.headers())
@@ -4641,7 +4720,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                 await _capture(_CaptureJob(
                     action_id, canonical_req, canonical_resp,
                     status_code, error_detail, meta, _budget_warning,
-                    reservation=reservation,
+                    reservation=reservation, completed=True,
                 ))
                 admission.pop_all()
             except Exception:
@@ -4720,6 +4799,7 @@ async def _streaming_proxy(
     reservation: Optional[Reservation] = None,
     route=None,
     stopped=None,
+    relay_max_bytes=32 * 1024 * 1024,
 ) -> Response:
     client: httpx.AsyncClient = _upstream_client(request.app, path)
     query = dict(request.query_params)
@@ -4749,8 +4829,13 @@ async def _streaming_proxy(
     except Exception:
         canonical_req = None
 
-    def _build_job(raw: bytes, completed: bool) -> _CaptureJob:
+    def _build_job(raw: Optional[bytearray], completed: bool) -> _CaptureJob:
         latency_ms = (time.monotonic() - start) * 1000
+        if raw is None:
+            return _CaptureJob(
+                action_id, canonical_req, _empty_response(latency_ms), upstream.status_code,
+                "partial: stream exceeded the relay capture limit", meta, budget_warning, reservation)
+        raw = bytes(raw)
         if upstream.status_code == 200:
             canonical_resp = reconstruct_from_sse(raw, latency_ms, canonical_req.model_id, path=path)
             parts: list[str] = []
@@ -4764,7 +4849,7 @@ async def _streaming_proxy(
             return _CaptureJob(
                 action_id, canonical_req, canonical_resp, 200,
                 "; ".join(parts) or None, meta, budget_warning,
-                reservation=reservation,
+                reservation=reservation, completed=completed and not stream_err,
             )
         # Same promise on the streaming path: name the status and the
         # endpoint even when the error body is empty.
@@ -4783,12 +4868,18 @@ async def _streaming_proxy(
         )
 
     async def generator() -> AsyncIterator[bytes]:
-        chunks: list[bytes] = []
+        buffer = bytearray() if canonical_req is not None else None
         captured = False
         try:
             async for chunk in upstream.aiter_bytes():
-                if canonical_req is not None:
-                    chunks.append(chunk)
+                if buffer is not None:
+                    if len(buffer) + len(chunk) > relay_max_bytes:
+                        # Keep streaming to the client. Never reconstruct a
+                        # truncated response as a successful billable result.
+                        buffer = None
+                        request.app.state.capture_truncated += 1
+                    else:
+                        buffer.extend(chunk)
                 yield chunk
 
             # Normal completion: capture inline, so the record exists by the
@@ -4797,7 +4888,8 @@ async def _streaming_proxy(
             if canonical_req is not None:
                 captured = True
                 try:
-                    await capture(_build_job(b"".join(chunks), completed=True))
+                    job = _build_job(buffer, completed=True)
+                    await asyncio.shield(_spawn_capture(request.app, capture, job, action_id))
                 except Exception:
                     _record_capture_drop(request.app, action_id)
                     release_reservation(reservation)
@@ -4813,7 +4905,7 @@ async def _streaming_proxy(
                 try:
                     _spawn_capture(
                         request.app, capture,
-                        _build_job(b"".join(chunks), completed=False), action_id,
+                        _build_job(buffer, completed=False), action_id,
                     )
                 except Exception:
                     _record_capture_drop(request.app, action_id)
@@ -5183,10 +5275,7 @@ def _response_headers(
     return headers
 
 
-_BG_CAPTURE_TASKS: set[asyncio.Task] = set()
-
-
-def _spawn_capture(app: FastAPI, capture, job: _CaptureJob, action_id: Optional[str]) -> None:
+def _spawn_capture(app: FastAPI, capture, job: _CaptureJob, action_id: Optional[str]) -> asyncio.Task:
     """Schedule a capture without awaiting it. The task set holds strong
     references until each task completes, so the event loop can't GC them."""
     async def _run() -> None:
@@ -5197,6 +5286,7 @@ def _spawn_capture(app: FastAPI, capture, job: _CaptureJob, action_id: Optional[
             release_reservation(job.reservation)
 
     task = asyncio.get_running_loop().create_task(_run())
-    _BG_CAPTURE_TASKS.add(task)
-    task.add_done_callback(_BG_CAPTURE_TASKS.discard)
+    app.state.capture_tasks.add(task)
+    task.add_done_callback(app.state.capture_tasks.discard)
+    return task
 

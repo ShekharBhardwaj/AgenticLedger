@@ -170,6 +170,11 @@ class AgentGateway:
         async def me(request: Request):
             return JSONResponse(self.policy((await identify(request)).name), headers=_PRIVATE)
 
+        async def check_dispatch(request, actor, generation):
+            current = await identify(request)
+            if current != actor or app.state.calls_stopped or generation != app.state.stop_generation:
+                raise HTTPException(403, "Agent dispatch stopped.")
+
         async def dispatch(request, actor, kind, target, destination, operation):
             generation = app.state.stop_generation
             if app.state.calls_stopped:
@@ -178,11 +183,9 @@ class AgentGateway:
             await audit(actor, request, "agent_" + kind, target, actor.token_id, required=True)
 
             async def guard(outbound):
-                current = await identify(request)
                 if leader:
                     await leader.before_dispatch(outbound)
-                if (current != actor or app.state.calls_stopped or generation != app.state.stop_generation):
-                    raise HTTPException(403, "Agent dispatch stopped.")
+                await check_dispatch(request, actor, generation)
 
             delivery = Delivery(destination, guard, self.transport)
 
@@ -206,6 +209,7 @@ class AgentGateway:
 
         @app.post("/agents/handoff/{recipient}")
         async def handoff(request: Request, recipient: str):
+            generation = app.state.stop_generation
             actor = await identify(request)
             if not self.permits(actor.name, "handoff", recipient):
                 await audit(actor, request, "agent_handoff_denied", recipient if _ID.fullmatch(recipient) else None,
@@ -220,6 +224,7 @@ class AgentGateway:
                 if app.state.calls_stopped:
                     raise HTTPException(403, "Operator stop is active.")
                 await audit(actor, request, "agent_enqueue", recipient, actor.token_id, required=True)
+                await check_dispatch(request, actor, generation)
                 receipt = await self.inbox.enqueue(app.state.store, envelope, request.headers.get("idempotency-key"))
                 return JSONResponse(receipt, status_code=202, headers=_PRIVATE)
             await dispatch(request, actor, "handoff", recipient, self.inboxes[recipient],
@@ -228,11 +233,13 @@ class AgentGateway:
 
         @app.post("/agents/inbox/claim")
         async def claim(request: Request):
+            generation = app.state.stop_generation
             actor = await identify(request)
             if actor.name not in self.queued or app.state.calls_stopped:
                 raise HTTPException(403, "Inbox unavailable.")
             senders = sorted(name for name, peers in self.handoffs.items() if actor.name in peers)
             await audit(actor, request, "agent_claim", actor.name, actor.token_id, required=True)
+            await check_dispatch(request, actor, generation)
             delivery = await self.inbox.claim(app.state.store, actor.name, senders)
             return JSONResponse({"delivery": delivery}, headers=_PRIVATE)
 
@@ -241,8 +248,10 @@ class AgentGateway:
             actor = await identify(request)
             if actor.name not in self.queued or not re.fullmatch("[0-9a-f]{64}", ref):
                 raise HTTPException(403, "Inbox unavailable.")
+            lease = (await _body(request)).get("lease")
             await audit(actor, request, "agent_ack", ref, actor.token_id, required=True)
-            await self.inbox.ack(app.state.store, actor.name, ref, (await _body(request)).get("lease"))
+            await identify(request)
+            await self.inbox.ack(app.state.store, actor.name, ref, lease)
             return {"acknowledged": True}
 
         @app.get("/agents/mcp/{server}")

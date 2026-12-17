@@ -519,5 +519,18 @@ def test_tls_listener_serves_the_dashboard_beside_plain_http(tmp_path, monkeypat
         secure = httpx.get(f"https://127.0.0.1:{ports[1]}/health", timeout=5, verify=False)
         assert secure.status_code == 200
         assert secure.json()["status"] == "ok"
+        with httpx.Client(base_url=f"https://127.0.0.1:{ports[1]}", timeout=5, verify=False) as browser:
+            assert browser.get("/api/stop").is_success
+            assert browser.post("/v1/logs", json={}).status_code == 404
+            assert browser.get("/api/unknown").status_code == 404
+            assert browser.post("/api/stop").is_success
+            assert httpx.get(f"http://127.0.0.1:{ports[0]}/health", timeout=5).json()["calls_stopped"]
     finally:
         assert service.stop() == 0
+
+
+def test_missing_explicit_config_never_falls_back(tmp_path, monkeypatch):
+    (tmp_path / "agenticledger.toml").write_text("[budgets]\ndaily = 100")
+    monkeypatch.setenv("AGENTICLEDGER_CONFIG", str(tmp_path / "absent.toml"))
+    with pytest.raises(SystemExit, match="does not exist"):
+        apply_config()

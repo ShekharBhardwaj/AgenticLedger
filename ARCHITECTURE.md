@@ -1,9 +1,11 @@
 # Architecture
 
-One process, one job: sit between an agent and its model provider,
-record everything, and refuse what crosses a line. Everything else
-(dashboard, API, MCP, replay, reports) is a reader of what the recorder
-wrote.
+A standalone process or an active tenant replica owns live dispatch.
+The model relay, replay workers and agent gateway use separate credentials
+and policies. The dashboard can read traces, change policy and initiate
+replays. The ledger stores operational state, audit evidence and optional
+usage counters. See the [production readiness review](docs/production-readiness.md)
+for recovery boundaries and deployment checks.
 
 ## The shape of a call
 
@@ -17,7 +19,7 @@ flowchart LR
         W[the walls<br/>budgets · team cards · kill switch<br/>rate limits · loop circuit breaker] --> F
         F[forward<br/>wire-format aware routing:<br/>Anthropic-shaped → Anthropic,<br/>OpenAI-shaped → OpenAI,<br/>explicit upstream wins] --> N
         N[normalize.py<br/>both wire formats →<br/>one canonical record] --> C
-        C[capture<br/>fail-open: a store outage<br/>never blocks the agent]
+        C[capture<br/>record results and count write failures]
     end
 
     P -->|provider response or opted-in cache hit| A
@@ -25,10 +27,9 @@ flowchart LR
     C --> S[(store.py<br/>SQLite or Postgres,<br/>one contract, two dialects)]
 ```
 
-A refused call (budget wall, stopped run) short-circuits at the walls:
-it is captured with a `blocked:` reason and answered with 429 or 402,
-and the provider never sees it. That is the difference between this and
-a dashboard: enforcement happens in the request path.
+Admission checks run before provider dispatch. A blocking budget returns
+503 if the ledger cannot establish current spend. Capture failures after
+dispatch increment a counter and preserve the provider response.
 
 ## The readers
 
@@ -47,7 +48,9 @@ flowchart LR
 
 | Module | Owns | Change it when |
 |---|---|---|
-| `proxy/agents.py`, `proxy/agent_transport.py` | Agent-only bearer credentials, server and tool grants, MCP sessions and directed HTTPS handoffs | [Agent governance](docs/agent-governance.md) |
+| `proxy/listeners.py` | Local HTTP and HTTPS lifecycle, URL query filtering and dashboard route limits | [Local TLS](docs/deployment.md#tls-terminate-in-front-of-the-proxy) |
+| `proxy/managed.py`, `proxy/platform_admin.py` | Tenant manifests, account binding, usage counters and statement signatures | [Commercial platform](docs/commercial-platform.md) |
+| `proxy/agents.py`, `proxy/agent_transport.py`, `proxy/inbox.py` | Agent credentials, MCP grants, HTTPS handoffs and encrypted queued delivery | [Agent governance](docs/agent-governance.md) |
 | `proxy/cluster.py`, `proxy/kubernetes.py` | Tenant database checks, PostgreSQL leadership, active-only ASGI dispatch and Kubernetes manifest generation | [Tenant isolation and failover](docs/tenant-clusters.md) |
 | `proxy/governance.py`, `proxy/governance_store.py` | Policy matching, shared budget reservations, atomic approvals and audit writes | [Enterprise governance](docs/enterprise-governance.md) |
 | `proxy/gateway.py`, `proxy/gateway_cache.py` | Optional same-upstream model pools, ordered fallback and worker-local semantic reuse | [Gateway rules and lifecycle](docs/intelligent-gateway.md) |
@@ -70,9 +73,9 @@ flowchart LR
 
 ## Design rules the code holds itself to
 
-- **Fail-open capture.** The proxy exists to observe; if its own storage
-  fails, the agent's call still goes through. Enforcement is the only
-  thing allowed to say no, and it says so honestly (`blocked:`).
+- **Separate admission from capture.** Required approvals, blocking budgets
+  and leadership checks can refuse dispatch. Once the provider responds,
+  a storage outage must remain visible without rewriting the answer.
 - **One store contract.** SQLite and Postgres return byte-identical
   shapes; CI runs the entire suite against real Postgres so they cannot
   drift. Ids are opaque TEXT everywhere (a lesson learned twice).

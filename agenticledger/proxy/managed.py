@@ -2,9 +2,9 @@
 import argparse
 import hmac
 import json
-import os
 from pathlib import Path
 
+from .auth import secret_env
 from .kubernetes import manifest
 from .platform_admin import signature, validate
 
@@ -72,7 +72,7 @@ def main():
     try:
         if args.fleet:
             print(json.dumps(fleet(json.loads(args.fleet.read_text())), indent=2))
-        elif verify(json.loads(args.verify_statement.read_text()), os.getenv("AGENTICLEDGER_BILLING_KEY", "")):
+        elif verify(json.loads(args.verify_statement.read_text()), secret_env("AGENTICLEDGER_BILLING_KEY") or ""):
             print("Statement signature verified.")
         else:
             parser.error("Invalid statement signature or missing AGENTICLEDGER_BILLING_KEY.")

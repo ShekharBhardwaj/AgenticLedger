@@ -66,14 +66,24 @@ class Platform:
     async def start(self, store):
         if not self.plan:
             return
-        accounts = await store._dataset_read("SELECT DISTINCT account FROM billing_months", [])
-        if any(row["account"] != self.plan[0] for row in accounts):
-            raise ValueError("This ledger belongs to a different billing account.")
+        # Serialize the first binding even when two workers boot an empty
+        # database together. The account applies across all calendar months.
+        query = "SELECT 1 FROM billing_months WHERE account<>? LIMIT 1"
+        account = self.plan[0]
+        message = "This ledger belongs to a different billing account."
         if hasattr(store, "_pool"):
             from .dataset_store import _sql
-            await store._pool.execute(_sql(METER), *self.meter(0))
+            async with store._pool.acquire() as conn, conn.transaction():
+                await conn.execute("LOCK TABLE billing_months IN SHARE ROW EXCLUSIVE MODE")
+                if await conn.fetchval(_sql(query), account):
+                    raise ValueError(message)
+                await conn.execute(_sql(METER), *self.meter(0))
         else:
-            await store._atomic(lambda conn: conn.execute(METER, self.meter(0)))
+            def bind(conn):
+                if conn.execute(query, (account,)).fetchone():
+                    raise ValueError(message)
+                conn.execute(METER, self.meter(0))
+            await store._atomic(bind)
 
     def install(self, app, require, audit):
         async def admin(request):
@@ -84,7 +94,7 @@ class Platform:
 
         async def months():
             rows = await app.state.store._dataset_read("SELECT * FROM billing_months ORDER BY month DESC", [])
-            if not rows or rows[0]["month"] != month_now():
+            if not any(row["month"] == month_now() for row in rows):
                 await self.start(app.state.store)
                 rows = await app.state.store._dataset_read("SELECT * FROM billing_months ORDER BY month DESC", [])
             return rows
@@ -101,7 +111,11 @@ class Platform:
             if self.plan:
                 rows = await months()
                 data["months"] = [row["month"] for row in rows]
-                data["current"] = statement(rows[0], self.key)["document"]
+                current = month_now()
+                row = next((r for r in rows if r["month"] == current), None)
+                if row is None:
+                    raise HTTPException(503, "Billing month changed. Refresh the statement.")
+                data["current"] = statement(row, self.key)["document"]
             return JSONResponse(data, headers=_PRIVATE)
 
         @app.get("/api/platform/statements/{month}")

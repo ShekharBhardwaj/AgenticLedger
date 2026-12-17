@@ -5,6 +5,7 @@ receives the real upstream response.
 """
 
 import httpx2 as httpx
+import pytest
 
 from agenticledger.proxy.redact import (
     BUILTIN_CATEGORIES,
@@ -81,7 +82,8 @@ def test_redactor_catches_real_key_shapes():
 def test_normalize_capture_level():
     assert normalize_capture_level("metadata") == "metadata"
     assert normalize_capture_level("FULL") == "full"
-    assert normalize_capture_level("nonsense") == "full"
+    with pytest.raises(ValueError):
+        normalize_capture_level("nonsense")
     assert normalize_capture_level(None) == "full"
 
 

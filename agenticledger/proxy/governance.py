@@ -97,9 +97,12 @@ class Governance:
         self.tasks = set()
 
     async def close(self):
-        for task in self.tasks:
-            task.cancel()
-        await asyncio.gather(*self.tasks, return_exceptions=True)
+        # Let completed requests release their database leases on clean shutdown.
+        if self.tasks:
+            _, pending = await asyncio.wait(self.tasks.copy(), timeout=2)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
 
     async def reserve(self, store, limits, action, reservation, unpriced):
         try:

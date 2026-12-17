@@ -1355,3 +1355,13 @@ test("deployment checklist and signed statement download", async ({ page }) => {
   await panel.getByText("Download signed statement").click();
   expect((await download).suggestedFilename()).toBe("usage-2026-03.json");
 });
+
+test("read-only stop banner shows status without offering fleet controls", async ({ page }) => {
+  await page.route("**/api/stop", route => route.fulfill({ json: {
+    calls_stopped: true, by: null, since: null, can_control: false,
+  } }));
+  await page.goto("/app#/runs");
+  await expect(page.getByRole("alert")).toContainText("All calls are stopped");
+  await expect(page.getByRole("button", { name: "allow calls again", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Stop all calls", exact: true })).toHaveCount(0);
+});

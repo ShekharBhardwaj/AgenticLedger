@@ -236,4 +236,6 @@ if __name__ == "__main__":
         os.chdir(home)
         url = f"http://127.0.0.1:{args.port}"
         print(f"Open {url}/app#/traces/returns-4821")
+        from agenticledger.proxy.listeners import install_log_filters
+        install_log_filters()
         uvicorn.run(demo_app(f"sqlite:///{home}/demo.db", url), host="127.0.0.1", port=args.port)

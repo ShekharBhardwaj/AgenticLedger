@@ -5,6 +5,32 @@ Choose one installation and keep its database location and configuration
 consistent across restarts. Before sharing a proxy, review [runtime
 hardening](#runtime-hardening).
 
+See the [production readiness review](production-readiness.md) for deployment
+checks and expected behavior during outages.
+
+## Upgrade checks for existing installations
+
+- Confirm the explicit `AGENTICLEDGER_CONFIG` path and every configured
+  secret file exist and are readable. Missing paths stop startup. Supply
+  different dashboard and ingest keys. Test startup with the service account.
+- Check capture levels, redaction categories and custom regexes. Invalid
+  settings stop startup. Negative retention is refused. Zero days means
+  purge immediately, so leave retention unset to keep history.
+- Review project assignments. People management, configuration, gateway
+  settings, repricing and pairing require fleet administrators. Fleet stops,
+  redetection and test notifications require an unscoped editor or admin.
+  Project editors can still stop and resume their own visible runs.
+- Set `AGENTICLEDGER_RELAY_MAX_BYTES` or `[proxy] relay_max_bytes` if the
+  default 33,554,432 bytes (32 MiB) is too small. The relay rejects larger
+  request bodies with HTTP 413. Streaming replies continue to the client
+  when the capture exceeds this limit. The stored record is partial and
+  unpriced, and usage billing excludes it. Alert on increases in
+  `agenticledger_capture_truncated_total` and capture drops. Configure
+  separate body, response, concurrency and timeout limits at ingress and
+  upstream. This limit covers the relay request and retained stream buffer.
+- The readiness store probe times out after two seconds. Check capacity
+  and pool saturation if it returns 503. Use `/health` for liveness.
+
 ## Installation and storage
 
 | Launch method | Default SQLite database |
@@ -40,8 +66,10 @@ The Docker image includes both.
 
 Run these commands from the repository root. Compose builds the image as
 [described below](#building-the-image-yourself) and publishes port 8000 on
-all host interfaces. For a local-only install, change the port mapping to
-`127.0.0.1:8000:8000` or use the [Docker run example](../README.md#other-install-options).
+`127.0.0.1` by default. **Before upgrading a shared installation**, set
+`AGENTICLEDGER_PUBLISH_ADDRESS` to the intended private host interface in
+the Compose environment. Leave it unset for a local install. Configure
+authentication and restrict access before accepting remote clients.
 
 Docker networking can make the host appear remote. Set a private
 `AGENTICLEDGER_API_KEY` before launching Compose and retain it when
@@ -214,6 +242,11 @@ or production exposure, terminate TLS at a reverse proxy or your ingress,
 like any other internal service. Keep the proxy bound to a private
 interface and let only the terminator reach it.
 
+Both local listeners share the same store, capture queue and background
+workers. The optional LAN listener serves dashboard paths, authenticated
+management APIs and health checks. It refuses model relay, telemetry ingest
+and agent execution. The primary HTTP port still serves the full application.
+
 For LAN convenience there is also an optional built-in, dashboard-only
 HTTPS listener. Set `AGENTICLEDGER_TLS=1` (also accepts `true` or `auto`)
 to serve the dashboard over HTTPS on `AGENTICLEDGER_TLS_PORT` (default
@@ -265,7 +298,7 @@ Every deployment that leaves localhost should set:
 | `AGENTICLEDGER_ALLOW_MODELS` / `AGENTICLEDGER_DENY_MODELS` / `AGENTICLEDGER_ALLOW_PROVIDERS` / `AGENTICLEDGER_DENY_PROVIDERS` | Which models and providers the fleet may call at all (globs, deny wins). A call outside the lists is refused with the rule named before any quota is spent; team cards can narrow the lists per team. |
 
 Two controls are live state rather than settings. **Stop all calls**
-(`POST /api/stop`, editor role) refuses every LLM call at the wall until
+(`POST /api/stop`, unscoped editor or administrator) refuses every LLM call at the wall until
 lifted with `DELETE /api/stop`; it is persisted in the store, so a rolling
 restart cannot lift it quietly, and `agenticledger status` and `/health`
 (`calls_stopped`) report it. Every refusal, whatever the wall, is recorded

@@ -116,7 +116,11 @@ outstanding estimates and the incoming estimate together. Session and run
 caps cover retained history. Global, team, agent and user daily caps reset
 at UTC midnight. A missing price or insufficient room blocks admission at
 the configured budget status (normally 429). Unavailable shared admission
-returns 503. Local budgets retain their existing behavior.
+returns 503. Local blocking budgets and run ceilings also return 503 when
+the spend read fails. Warning-only local budgets allow dispatch and record
+a warning. A run ceiling alone honors `AGENTICLEDGER_BUDGET_UNPRICED=refuse`.
+Local budgets can admit the request that crosses the cap. Shared budgets
+include the incoming estimate before dispatch.
 
 Workers renew holds every five minutes. A committed capture supersedes
 the hold. An abandoned hold expires after 15 minutes without renewal.

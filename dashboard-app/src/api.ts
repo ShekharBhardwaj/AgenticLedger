@@ -176,7 +176,7 @@ export function health(): Promise<{
 }
 
 /** Stop all calls: the fleet-wide emergency stop (POST engages, DELETE lifts). */
-export interface StopState { calls_stopped: boolean; by: string | null; since: string | null }
+export interface StopState { can_control?: boolean; calls_stopped: boolean; by: string | null; since: string | null }
 export function stopState(): Promise<StopState> {
   return get<StopState>("/api/stop");
 }

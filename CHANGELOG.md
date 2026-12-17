@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Production readiness
+- [Review upgrade steps](docs/deployment.md#upgrade-checks-for-existing-installations).
+  Compose publishes to loopback by default. Explicit configuration and secret
+  files must be readable. Invalid privacy settings and budgets stop startup.
+- Enforce project boundaries on fleet controls, require verified spend for
+  blocking budgets and exclude URL queries from Uvicorn request logs.
+- Share one application lifecycle across local listeners, drain stream writes
+  and limit relay request and stream capture size to 32 MiB by default.
+- Serialize billing account selection, count completed requests carrying
+  warnings and recheck queued delivery permissions after audit writes.
+
 ### Commercial platform
 - [Render tenant fleets and review deployment setup](docs/commercial-platform.md).
   Optional monthly request metering and signed exports survive trace retention.

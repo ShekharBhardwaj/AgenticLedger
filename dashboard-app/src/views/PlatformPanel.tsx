@@ -30,7 +30,7 @@ export default function PlatformPanel() {
     const controller = new AbortController();
     get<Overview>("/api/platform", controller.signal).then(report => {
       setData(report);
-      setMonth(report.months[0] ?? "");
+      setMonth(report.current?.month ?? "");
     }).catch(e => { if (!controller.signal.aborted) setError(e.message); });
     return () => controller.abort();
   }, []);

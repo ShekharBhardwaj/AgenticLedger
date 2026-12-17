@@ -46,6 +46,10 @@ async def test_loopback_stays_open_remote_needs_the_key(guarded_app):
         remote = AsyncClient(transport=ASGITransport(app=app, client=("203.0.113.9", 9)),
                              base_url="http://t")
         assert (await local.get("/api/sessions")).status_code == 200
+        # Forwarding metadata must never promote a remote peer to local.
+        for field in ("cf-connecting-ip", "x-forwarded-for"):
+            response = await remote.get("/api/sessions", headers={field: "127.0.0.1"})
+            assert response.status_code == 401
         denied = await remote.get("/api/sessions")
         assert denied.status_code == 401
         assert "agenticledger share" in denied.json()["detail"]
@@ -92,6 +96,8 @@ async def test_tunnel_visitors_are_remote_even_from_loopback(guarded_app):
         tunneled = AsyncClient(transport=ASGITransport(app=app, client=("127.0.0.1", 9)),
                                base_url="http://t")
         hdr = {"x-forwarded-for": "203.0.113.9"}
+        mixed = {"x-forwarded-for": "127.0.0.1, 203.0.113.9", "cf-connecting-ip": "::1"}
+        assert (await tunneled.get("/api/sessions", headers=mixed)).status_code == 401
         assert (await tunneled.get("/api/sessions", headers=hdr)).status_code == 401
         keyed = {**hdr, "x-agenticledger-api-key": key}
         assert (await tunneled.get("/api/sessions", headers=keyed)).status_code == 200

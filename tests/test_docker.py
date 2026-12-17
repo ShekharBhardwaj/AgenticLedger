@@ -25,6 +25,7 @@ def test_container_defaults_allow_auto_routing_and_keep_existing_sqlite_data():
                    for line in dockerfile.splitlines() if line.startswith("ENV "))
     compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text())
     service = compose["services"]["agenticledger"]
+    assert service["ports"] == ["${AGENTICLEDGER_PUBLISH_ADDRESS:-127.0.0.1}:8000:8000"]
     assert "AGENTICLEDGER_UPSTREAM_URL" in service["environment"]
     assert "AGENTICLEDGER_INGEST_KEY" in service["environment"]
     assert "${AGENTICLEDGER_DATA_DIR:-./data}:/data" in service["volumes"]

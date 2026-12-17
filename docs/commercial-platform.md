@@ -96,15 +96,17 @@ Standalone deployments can set a top-level `[billing]` TOML table or
 `account` slug. The fleet renderer uses the tenant ID for this slug.
 Protect both dashboard and ingest, enable auditing and supply a separate
 `AGENTICLEDGER_BILLING_KEY` or `AGENTICLEDGER_BILLING_KEY_FILE`.
-Keep all replicas on the same plan and key. Each database belongs to one
-billing account. Disabling billing stops counting and hides the exports.
+Keep all replicas on the same plan and key. The first account binding is serialized across workers. Each database
+belongs to one billing account. In tenant mode that account must equal
+the tenant ID. Disabling billing stops counting and hides the exports.
 
 The first startup, administration read or successful capture in a UTC
 month snapshots the plan for that month. A month with no such activity
 has no statement. A plan change takes effect at the next snapshot. The
 counter increments in the capture transaction for HTTP 200 model requests
-without recorded errors, excluding token counts. It uses persistence
-time. Failed or dropped captures, imports, MCP operations and handoffs
+that complete, excluding token counts, interrupted streams and stream
+errors. A budget warning on a successful response still counts. It uses
+persistence time. Failed or dropped captures, imports, MCP operations and handoffs
 do not increment it. Monitor capture drops and reconcile with ingress
 logs before invoicing. Trace deletion leaves aggregate totals intact.
 

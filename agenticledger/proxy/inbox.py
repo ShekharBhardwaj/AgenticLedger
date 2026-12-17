@@ -2,7 +2,6 @@
 import hashlib
 import hmac
 import json
-import os
 import re
 import time
 import uuid
@@ -10,6 +9,7 @@ import uuid
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import HTTPException
 
+from .auth import secret_env
 from .dataset_store import _sql
 
 SCHEMA = (
@@ -39,7 +39,7 @@ async def write(store, statement, args):
 
 class Inbox:
     def __init__(self):
-        self.key = os.environ.get("AGENTICLEDGER_HANDOFF_KEY", "").encode()
+        self.key = (secret_env("AGENTICLEDGER_HANDOFF_KEY") or "").encode()
         if not self.key:
             raise ValueError("Queued handoffs require AGENTICLEDGER_HANDOFF_KEY.")
         self.cipher = Fernet(self.key)
@@ -63,9 +63,12 @@ class Inbox:
             return None
         now, lease = time.time(), str(uuid.uuid4())
         placeholders = ",".join("?" for _ in senders)
+        # Competing PostgreSQL workers should claim different available
+        # messages. SQLite serializes this operation in its write savepoint.
+        lock = " FOR UPDATE SKIP LOCKED" if hasattr(store, "_pool") else ""
         row = await write(store, f"""UPDATE agent_inbox SET lease=?,deadline=? WHERE id=(
             SELECT id FROM agent_inbox WHERE recipient=? AND sender IN ({placeholders})
-            AND ciphertext IS NOT NULL AND deadline<=? ORDER BY created,id LIMIT 1)
+            AND ciphertext IS NOT NULL AND deadline<=? ORDER BY created,id LIMIT 1{lock})
             AND deadline<=? AND ciphertext IS NOT NULL RETURNING id,ciphertext""",
                           [lease, now + 60, recipient, *senders, now, now])
         if not row:

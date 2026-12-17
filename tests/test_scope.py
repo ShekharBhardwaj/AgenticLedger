@@ -185,12 +185,14 @@ def test_mutations_outside_the_scope_are_refused(world):
     same = {"sec-fetch-site": "same-origin"}
     assert client.delete("/api/projects/beta?purge=true", headers=same).status_code == 404
     assert client.post("/api/runs/run-beta/stop", headers=same).status_code == 404
+    assert client.delete("/api/runs/run-beta/stop", headers=same).status_code == 404
     assert client.post("/api/runs/run-none/end", headers=same).status_code == 404
     assert client.delete("/api/sessions/s-beta", headers=same).status_code == 404
     assert client.put("/api/labels/session/s-beta", json={"name": "x"},
                       headers=same).status_code == 404
     # Inside the scope, work; but filing under a project outside it is refused.
     assert client.post("/api/runs/run-alpha/stop", headers=same).status_code == 200
+    assert client.delete("/api/runs/run-alpha/stop", headers=same).is_success
     assert client.put("/api/labels/session/s-alpha", json={"name": "mine"},
                       headers=same).status_code == 200
     moved = client.put("/api/labels/session/s-alpha", json={"project": "beta"}, headers=same)
@@ -218,6 +220,13 @@ def test_scoped_admin_cannot_erase_a_user_across_projects(world):
     for path in ("/api/governance", "/api/governance/report", "/api/audit", "/api/audit/verify"):
         assert client.get(path).status_code == 403
     assert client.post("/api/governance/approvals/example", headers=same, json={}).status_code == 403
+    assert not client.get("/api/stop").json()["can_control"]
+    for path in ("people", "share", "share/qr.svg", "settings", "config"):
+        assert client.get("/api/" + path).status_code == 403
+    for path in ("stop", "redetect", "people/example/signout", "notifications/test", "pricing/reprice"):
+        assert client.post("/api/" + path, headers=same).status_code == 403
+    assert client.delete("/api/stop", headers=same).status_code == 403
+    assert client.put("/api/config", headers=same, json={}).status_code == 403
     assert client.get("/api/platform").status_code == 403
     assert client.get("/api/agents").status_code == 403
     assert client.post("/api/agents/support/credentials", headers=same, json={}).status_code == 403

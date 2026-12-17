@@ -27,9 +27,11 @@ Roles are hierarchical:
 """
 
 import hashlib
+import os
 import secrets
 from contextlib import suppress
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 ROLE_VIEWER = "viewer"
@@ -42,6 +44,27 @@ ROLE_INGEST = "ingest"
 _ROLE_LEVELS = {ROLE_INGEST: 0, ROLE_VIEWER: 1, ROLE_EDITOR: 2, ROLE_ADMIN: 3}
 
 TOKEN_PREFIX = "agl_"
+
+
+def secret_env(name: str) -> Optional[str]:
+    """NAME from the environment, or the stripped contents of the file named
+    by NAME_FILE — the Docker/Kubernetes secrets pattern, so keys never have
+    to be typed on a command line and land in shell history."""
+    val = os.environ.get(name)
+    if val:
+        if not val.strip():
+            raise ValueError(f"{name} is blank.")
+        return val
+    path = os.environ.get(f"{name}_FILE")
+    if path:
+        try:
+            value = Path(path).read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeError):
+            raise ValueError(f"Could not read {name}_FILE.") from None
+        if not value:
+            raise ValueError(f"{name}_FILE is empty.")
+        return value
+    return None
 
 
 def valid_role(role: str) -> bool:
@@ -101,7 +124,6 @@ def load_or_create_pairing_key(path) -> str:
     (a pairing link that changes every restart is a pairing link nobody
     trusts), stored raw and chmod 0600 like an SSH key — the pairing link
     needs the real value, so a hash-only store cannot serve here."""
-    from pathlib import Path
     p = Path(path)
     # The file was born as remote.key; adopt an existing one under the new
     # name so the rename does not silently un-pair every device.

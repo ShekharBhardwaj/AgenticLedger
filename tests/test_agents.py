@@ -392,3 +392,37 @@ def test_queued_delivery_leases_and_dedup(proxy, settings, monkeypatch):
     assert c.post(claim, headers=billing).json()["delivery"] is None
     assert c.portal.call(db._dataset_read, "SELECT ciphertext FROM agent_inbox", []) == [{"ciphertext": None}]
     assert "private receipt" not in c.get("/api/audit", headers=ADMIN).text
+
+
+def test_queue_rechecks_stop_and_identity_after_audit(proxy, settings, monkeypatch, tmp_path):
+    from cryptography.fernet import Fernet
+
+    key = tmp_path / "queue.key"
+    key.write_bytes(Fernet.generate_key())
+    monkeypatch.delenv("AGENTICLEDGER_HANDOFF_KEY", raising=False)
+    monkeypatch.setenv("AGENTICLEDGER_HANDOFF_KEY_FILE", str(key))
+    config = json.loads(json.dumps(CONFIG))
+    config["identities"]["billing"]["inbox"] = {"mode": "queue"}
+    c = proxy(agent_config=config)
+    sender, receiver = grant(c), grant(c, "billing")
+    headers = {**bearer(sender), "Idempotency-Key": "test"}
+    store = c.app.state.store
+    audit = store.add_audit
+
+    async def interrupt(entry):
+        result = await audit(entry)
+        if entry["action"] == "agent_enqueue":
+            c.app.state.stop_generation += 1
+        elif entry["action"] == "agent_claim":
+            await store.revoke_token(receiver["token_id"], time.time())
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "add_audit", interrupt)
+        assert c.post(PEER, headers=headers, json={"message": "before stop"}).status_code == 403
+    assert c.post(PEER, headers=headers, json={"message": "after stop"}).status_code == 202
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "add_audit", interrupt)
+        assert c.post("/agents/inbox/claim", headers=bearer(receiver)).status_code == 403
+    retry = c.post("/agents/inbox/claim", headers=bearer(grant(c, "billing")))
+    assert retry.json()["delivery"]["message"] == "after stop"

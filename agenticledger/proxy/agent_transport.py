@@ -1,13 +1,14 @@
 """Outbound MCP sessions and direct HTTPS agent handoffs."""
 import asyncio
 import json
-import os
 import re
 from contextlib import suppress
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 import httpx2 as httpx
+
+from .auth import secret_env
 
 VERSION = "2025-06-18"
 MAX_RESPONSE = 2 * 1024 * 1024
@@ -38,7 +39,7 @@ class Destination:
             name = raw.get("key_env")
             if not isinstance(name, str) or not re.fullmatch(r"AGENTICLEDGER_AGENT_SECRET_[A-Z0-9_]+", name):
                 raise ValueError("Use a dedicated AGENTICLEDGER_AGENT_SECRET_ variable for this endpoint.")
-            key = os.environ.get(name)
+            key = secret_env(name)
             if not key or not key.isascii() or not key.isprintable() or key.strip() != key:
                 raise ValueError("Missing or invalid agent endpoint credential.")
         return cls(url, key)

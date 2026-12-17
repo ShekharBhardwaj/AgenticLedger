@@ -29,7 +29,7 @@ export function StopBanner() {
         <b>{describe(stop)}</b> Every agent call is refused at the wall and
         recorded; nothing is spent. Replays are refused too.
       </span>
-      <button className="link-btn" disabled={busy}
+      {stop.can_control !== false && <button className="link-btn" disabled={busy}
               title="Lifts the stop: every agent's calls flow again. Per-run blocks and budgets still apply."
               onClick={() => {
                 setBusy(true); setNote(null);
@@ -40,7 +40,7 @@ export function StopBanner() {
                   .finally(() => setBusy(false));
               }}>
         {busy ? "lifting…" : "allow calls again"}
-      </button>
+      </button>}
       {note && <span className="stop-note">{note}</span>}
     </div>
   );
@@ -52,7 +52,7 @@ export function StopAllControl() {
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   // Engaged: the banner above is the state and holds the lift.
-  if (stop === null || stop.calls_stopped) return null;
+  if (stop === null || stop.calls_stopped || stop.can_control === false) return null;
   return (
     <span className="stop-control">
       {confirm ? (

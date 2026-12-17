@@ -27,15 +27,20 @@ def database_name(tenant):
 
 
 def serve(tenant=None, **options):
-    from .app import _secret_env, create_app
+    from .app import create_app
+    from .auth import secret_env
     from .governance import Governance
 
     if tenant is None:
         return create_app(**options)
-    keys = [_secret_env("AGENTICLEDGER_API_KEY"), _secret_env("AGENTICLEDGER_INGEST_KEY"),
+    keys = [secret_env("AGENTICLEDGER_API_KEY"), secret_env("AGENTICLEDGER_INGEST_KEY"),
             options.get("audit_hmac_key")]
     if any(not key or not key.strip() for key in keys) or len(set(keys)) != 3:
         raise ValueError("Tenant mode requires distinct API, ingest and audit HMAC keys.")
+    if options.get("billing_config") is not None:
+        from .platform_admin import validate
+        if validate(options["billing_config"])[0] != tenant:
+            raise ValueError("The billing account must match the tenant.")
     if options.get("async_capture"):
         raise ValueError("Tenant mode requires synchronous capture.")
     config = options.get("governance_config")
@@ -133,14 +138,7 @@ class TenantCluster:
                 return
             leader = Leadership(conn, self.database)
             app = self.factory(leader)
-            try:
-                await stack.enter_async_context(app.router.lifespan_context(app))
-            except BaseException:
-                # A failed startup has no lifespan exit to close its pool.
-                store = getattr(app.state, "store", None)
-                if store:
-                    await store.close()
-                raise
+            await stack.enter_async_context(app.router.lifespan_context(app))
             if not await leader.valid():
                 return
             self._stack = stack.pop_all()

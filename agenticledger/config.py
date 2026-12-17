@@ -57,6 +57,7 @@ _KEY_MAP: dict[str, dict[str, str]] = {
         "upstream_url": "AGENTICLEDGER_UPSTREAM_URL",
         "bedrock_gateway_url": "AGENTICLEDGER_BEDROCK_GATEWAY_URL",
         "telemetry_calls": "AGENTICLEDGER_TELEMETRY_CALLS",
+        "relay_max_bytes": "AGENTICLEDGER_RELAY_MAX_BYTES",
         "db": "AGENTICLEDGER_DSN",
         "completion_promise": "AGENTICLEDGER_COMPLETION_PROMISE",
     },
@@ -280,8 +281,11 @@ def find_config(explicit: Optional[str] = None) -> Optional[Path]:
     Absolute because two shells in different directories can resolve the
     cwd candidate to two different files; a bare "agenticledger.toml" in
     output let an operator edit one file while the proxy read another."""
+    requested = explicit or os.environ.get("AGENTICLEDGER_CONFIG")
+    if requested and not Path(requested).expanduser().is_file():
+        raise SystemExit(f"Configured ledger file does not exist: {requested}")
     candidates = [
-        explicit or os.environ.get("AGENTICLEDGER_CONFIG"),
+        requested,
         "agenticledger.toml",
         Path.home() / ".agenticledger" / "config.toml",
     ]

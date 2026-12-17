@@ -232,3 +232,52 @@ async def test_rate_failure_refuses_dispatch_and_standby_denies_websockets(optio
 
         await b({"type": "websocket", "path": "/ws"}, None, send)
         assert messages == [{"type": "websocket.close", "code": 1013}]
+
+
+def test_billing_account_bound_to_tenant(options):
+    from .test_platform import PLAN
+    with pytest.raises(ValueError, match="billing account"):
+        serve("test", billing_config=PLAN, **options)
+
+
+@PG
+@pytest.mark.asyncio
+async def test_failover_preserves_meter_inbox_and_idempotency(options, monkeypatch):
+    from cryptography.fernet import Fernet
+
+    from .test_agents import PEER, bearer
+    from .test_platform import KEY, PLAN, verify
+
+    await _drop_all_pg_tables()
+    tenant = urlsplit(options["dsn"]).path.removeprefix("/agenticledger_").replace("_", "-")
+    monkeypatch.setenv("AGENTICLEDGER_HANDOFF_KEY", Fernet.generate_key().decode())
+    monkeypatch.setenv("AGENTICLEDGER_BILLING_KEY", KEY)
+    options.update(billing_config=dict(PLAN, account=tenant),
+                   agent_config={"identities": {"support": {"handoffs": ["billing"]},
+                                                "billing": {"inbox": {"mode": "queue"}}}})
+    async with AsyncExitStack() as fleet:
+        async with _node(options) as (a, primary):
+            b, secondary = await fleet.enter_async_context(_node(options))
+            await _ready(a, primary)
+            assert (await primary.post(CHAT, headers=INGEST, json=BODY)).is_success
+            sender, receiver = [bearer((await primary.post(f"/api/agents/{name}/credentials", headers=ADMIN,
+                                                           json={"hours": 1})).json())
+                                for name in ("support", "billing")]
+            sender["Idempotency-Key"] = "refund-17"
+            body = {"message": "Please review order 17"}
+            receipt = (await primary.post(PEER, headers=sender, json=body)).json()
+            assert receipt["queued"]
+        await _ready(b, secondary)
+        assert (await secondary.post(PEER, headers=sender, json=body)).json() == receipt
+        claim = "/agents/inbox/claim"
+        delivery = (await secondary.post(claim, headers=receiver)).json()["delivery"]
+        assert delivery["message"] == body["message"] and delivery["id"] == receipt["id"]
+        assert (await secondary.post("/agents/inbox/" + delivery["id"] + "/ack", headers=receiver,
+                                     json={"lease": delivery["lease"]})).is_success
+        assert (await secondary.post(claim, headers=receiver)).json()["delivery"] is None
+        assert (await secondary.post(CHAT, headers=INGEST, json=BODY)).is_success
+        current = (await secondary.get("/api/platform", headers=ADMIN)).json()["current"]
+        assert current["account"] == tenant and current["requests"] == 2
+        signed = (await secondary.get("/api/platform/statements/" + current["month"], headers=ADMIN)).json()
+        assert verify(signed, KEY) and signed["document"] == current
+        assert (await secondary.get("/api/audit/verify", headers=ADMIN)).json()["ok"]

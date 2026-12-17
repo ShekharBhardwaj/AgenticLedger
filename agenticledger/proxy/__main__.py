@@ -62,6 +62,7 @@ Reads config from environment variables:
     AGENTICLEDGER_ASYNC_CAPTURE         Persist captures on a background worker so they never add
                                       latency to the call; eventually consistent (default: off)
     AGENTICLEDGER_CAPTURE_QUEUE_MAX     Max queued captures before shedding load (default: 10000)
+    AGENTICLEDGER_RELAY_MAX_BYTES       Max request and stream capture size (default: 33554432)
 
   Data governance (applies to the stored copy only; the agent's response is untouched):
     AGENTICLEDGER_CAPTURE_LEVEL         full (default) | metadata (drop prompts/responses, keep metrics)
@@ -157,8 +158,9 @@ import uvicorn
 
 from ..config import apply_config
 from .alerts import AlertConfig
-from .app import _secret_env
+from .auth import secret_env
 from .cluster import serve
+from .listeners import install_log_filters, serve_both
 from .notify import NotifyConfig
 from .oidc import OIDCConfig, parse_role_map, parse_scope_map
 from .otel import init_otel
@@ -181,6 +183,7 @@ class _QuietFilter(logging.Filter):
         return not any(p in msg for p in self._NOISY)
 
 
+install_log_filters()
 logging.getLogger("uvicorn.access").addFilter(_QuietFilter())
 
 
@@ -255,7 +258,7 @@ app = serve(
     oidc_config=OIDCConfig(
         issuer=os.environ.get("AGENTICLEDGER_OIDC_ISSUER") or None,
         client_id=os.environ.get("AGENTICLEDGER_OIDC_CLIENT_ID") or None,
-        client_secret=_secret_env("AGENTICLEDGER_OIDC_CLIENT_SECRET"),
+        client_secret=secret_env("AGENTICLEDGER_OIDC_CLIENT_SECRET"),
         scopes=os.environ.get("AGENTICLEDGER_OIDC_SCOPES") or "openid profile email",
         groups_claim=os.environ.get("AGENTICLEDGER_OIDC_GROUPS_CLAIM") or "groups",
         role_map=parse_role_map(os.environ.get("AGENTICLEDGER_OIDC_ROLE_MAP")),
@@ -268,11 +271,12 @@ app = serve(
     notify_config=NotifyConfig(
         webhook_url=os.environ.get("AGENTICLEDGER_ALERT_WEBHOOK_URL"),
         format=os.environ.get("AGENTICLEDGER_ALERT_FORMAT", "auto"),
-        pagerduty_key=_secret_env("AGENTICLEDGER_ALERT_PAGERDUTY_KEY"),
+        pagerduty_key=secret_env("AGENTICLEDGER_ALERT_PAGERDUTY_KEY"),
         public_url=os.environ.get("AGENTICLEDGER_PUBLIC_URL") or None,
     ),
     async_capture=os.environ.get("AGENTICLEDGER_ASYNC_CAPTURE", "").lower() in ("1", "true", "yes", "on"),
     capture_queue_max=int(os.environ.get("AGENTICLEDGER_CAPTURE_QUEUE_MAX", "10000")),
+    relay_max_bytes=int(os.environ.get("AGENTICLEDGER_RELAY_MAX_BYTES", "33554432")),
     capture_level=os.environ.get("AGENTICLEDGER_CAPTURE_LEVEL", "full"),
     redactor=build_redactor(
         os.environ.get("AGENTICLEDGER_REDACT", ""),
@@ -281,7 +285,7 @@ app = serve(
     retention_days=_float_env("AGENTICLEDGER_RETENTION_DAYS"),
     audit_enabled=os.environ.get("AGENTICLEDGER_AUDIT_LOG", "1").lower() not in ("0", "false", "no", "off"),
     audit_strict=os.environ.get("AGENTICLEDGER_AUDIT_STRICT", "").lower() in ("1", "true", "yes", "on"),
-    audit_hmac_key=_secret_env("AGENTICLEDGER_AUDIT_HMAC_KEY"),
+    audit_hmac_key=secret_env("AGENTICLEDGER_AUDIT_HMAC_KEY"),
     audit_stdout=os.environ.get("AGENTICLEDGER_AUDIT_STDOUT", "").lower() in ("1", "true", "yes", "on"),
     loop_action=os.environ.get("AGENTICLEDGER_LOOP_ACTION", "warn"),
     loop_max_steps=int(os.environ["AGENTICLEDGER_LOOP_MAX_STEPS"]) if os.environ.get("AGENTICLEDGER_LOOP_MAX_STEPS") else None,
@@ -289,17 +293,17 @@ app = serve(
     loop_run_gap_seconds=float(os.environ.get("AGENTICLEDGER_LOOP_RUN_GAP_SECONDS", "900")),
     completion_promise=os.environ.get("AGENTICLEDGER_COMPLETION_PROMISE") or None,
     digest_hour=int(os.environ["AGENTICLEDGER_DIGEST_HOUR"]) if os.environ.get("AGENTICLEDGER_DIGEST_HOUR") else None,
-    replay_api_key=_secret_env("AGENTICLEDGER_REPLAY_API_KEY"),
+    replay_api_key=secret_env("AGENTICLEDGER_REPLAY_API_KEY"),
     replay_targets={
         prov: {
             "url": os.environ.get(f"AGENTICLEDGER_REPLAY_{prov.upper()}_URL", default_url),
-            "key": _secret_env(f"AGENTICLEDGER_REPLAY_{prov.upper()}_KEY"),
+            "key": secret_env(f"AGENTICLEDGER_REPLAY_{prov.upper()}_KEY"),
         }
         for prov, default_url in (
             ("openai", "https://api.openai.com"),
             ("anthropic", "https://api.anthropic.com"),
         )
-        if _secret_env(f"AGENTICLEDGER_REPLAY_{prov.upper()}_KEY")
+        if secret_env(f"AGENTICLEDGER_REPLAY_{prov.upper()}_KEY")
     } or None,
 )
 
@@ -313,7 +317,7 @@ except Exception:
 print(
     f"Agentic Ledger v{_version} - proxying "
     + ("by call format (anthropic → api.anthropic.com, openai → api.openai.com)"
-       if upstream_auto else upstream_url) + " - "
+       if upstream_auto else "configured upstream") + " - "
     f"dashboard: http://{'localhost' if host == '0.0.0.0' else host}:{port}"
     + (f" - config: {_config_path}" if _config_path else ""),
     file=sys.stderr,
@@ -321,13 +325,13 @@ print(
 )
 
 _logger = logging.getLogger("agenticledger")
-if not _secret_env("AGENTICLEDGER_INGEST_KEY"):
+if not secret_env("AGENTICLEDGER_INGEST_KEY"):
     _logger.warning(
         "AGENTICLEDGER_INGEST_KEY is not set: the proxy will forward requests from "
         "ANYONE who can reach it (open relay). Set it to require x-agenticledger-ingest-key "
         "before exposing the proxy beyond localhost."
     )
-if not _secret_env("AGENTICLEDGER_API_KEY"):
+if not secret_env("AGENTICLEDGER_API_KEY"):
     _logger.info(
         "AGENTICLEDGER_API_KEY is not set: the dashboard is open on this machine; "
         "visitors from other machines must present the auto-generated pairing key "
@@ -349,14 +353,6 @@ if os.environ.get("AGENTICLEDGER_TLS", "").lower() in ("1", "true", "auto"):
     print(f"  https (dashboard, self-signed): https://localhost:{tls_port}/app",
           file=sys.stderr, flush=True)
 
-    async def _serve_both() -> None:
-        plain = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="info"))
-        secure = uvicorn.Server(uvicorn.Config(
-            app, host=host, port=tls_port, log_level="info",
-            ssl_certfile=str(cert), ssl_keyfile=str(key)))
-        # One app, two doors: agents through http, the phone through https.
-        await asyncio.gather(plain.serve(), secure.serve())
-
-    asyncio.run(_serve_both())
+    asyncio.run(serve_both(app, host, port, tls_port, cert, key))
 else:
     uvicorn.run(app, host=host, port=port)

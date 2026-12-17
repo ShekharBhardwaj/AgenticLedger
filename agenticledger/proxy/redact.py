@@ -67,7 +67,7 @@ class Redactor:
         if not isinstance(text, str):
             return text
         for label, pattern in self._patterns:
-            text = pattern.sub(f"[REDACTED:{label}]", text)
+            text = pattern.sub(lambda _, tag=label: f"[REDACTED:{tag}]", text)
         return text
 
     def scrub(self, value):
@@ -89,24 +89,29 @@ def build_redactor(redact_spec: str = "", patterns_spec: str = "") -> Optional[R
     """
     spec = (redact_spec or "").strip()
     categories: list[str] = []
-    if spec:
+    if spec.lower() not in ("", "off", "no", "false", "0"):
         if spec.lower() in ("1", "all", "true", "on", "yes"):
             categories = list(BUILTIN_CATEGORIES)
         else:
             categories = [c.strip() for c in spec.split(",") if c.strip()]
+
+        if not categories or set(categories) - set(BUILTIN_CATEGORIES):
+            raise ValueError("Unknown AGENTICLEDGER_REDACT category.")
 
     custom: list[tuple[str, re.Pattern]] = []
     pspec = (patterns_spec or "").strip()
     if pspec:
         try:
             data = json.loads(pspec)
+            if not isinstance(data, (dict, list)):
+                raise ValueError
             items = data.items() if isinstance(data, dict) else [
                 (f"custom_{i}", p) for i, p in enumerate(data)
             ]
             for label, pattern in items:
                 custom.append((label, re.compile(pattern)))
-        except Exception as exc:
-            logger.warning("AGENTICLEDGER_REDACT_PATTERNS ignored (invalid): %s", exc)
+        except (TypeError, ValueError, re.error, OverflowError, RecursionError):
+            raise ValueError("Invalid AGENTICLEDGER_REDACT_PATTERNS.") from None
 
     if not categories and not custom:
         return None
@@ -116,8 +121,7 @@ def build_redactor(redact_spec: str = "", patterns_spec: str = "") -> Optional[R
 def normalize_capture_level(level: Optional[str]) -> str:
     level = (level or CAPTURE_FULL).strip().lower()
     if level not in CAPTURE_LEVELS:
-        logger.warning("Unknown AGENTICLEDGER_CAPTURE_LEVEL %r — using 'full'", level)
-        return CAPTURE_FULL
+        raise ValueError("AGENTICLEDGER_CAPTURE_LEVEL must be full or metadata.")
     return level
 
 
