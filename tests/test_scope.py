@@ -218,6 +218,11 @@ def test_scoped_admin_cannot_erase_a_user_across_projects(world):
     for path in ("/api/governance", "/api/governance/report", "/api/audit", "/api/audit/verify"):
         assert client.get(path).status_code == 403
     assert client.post("/api/governance/approvals/example", headers=same, json={}).status_code == 403
+    assert client.get("/api/agents").status_code == 403
+    assert client.post("/api/agents/support/credentials", headers=same, json={}).status_code == 403
+    assert client.post("/api/tokens", headers=same, json={"role": "admin", "name": "root"}).status_code == 403
+    assert client.get("/api/tokens").status_code == 403
+    assert client.delete("/api/tokens/id", headers=same).status_code == 403
     assert client.delete("/api/projects/alpha?purge=true", headers=same).json()["sessions_deleted"] == 2
     client.cookies.clear()
     sign_in(client, idp_client, "alice")

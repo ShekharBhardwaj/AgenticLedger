@@ -12,4 +12,6 @@
 }
 .governance input { width: 100%; display: block; max-width: 580px; margin: 5px 0 12px; }
 .governance table { table-layout: fixed; }
+.agent-permissions label, .agent-permissions select { max-width: 100%; min-width: 0; }
+.agent-permissions code { white-space: normal; overflow-wrap: anywhere; }
 .governance [role=alert] { color: var(--red); }

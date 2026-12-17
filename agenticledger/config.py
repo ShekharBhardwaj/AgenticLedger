@@ -244,6 +244,13 @@ TEMPLATE = '''\
 # openai_url = "http://localhost:1234"
 # openai_key = "lm-studio"
 
+# Optional agent gateway. See docs/agent-governance.md.
+# [agents.servers.orders]
+# url = "https://orders.example.org/mcp"
+# key_env = "AGENTICLEDGER_AGENT_SECRET_ORDERS"
+# [agents.identities.support]
+# tools = ["orders/lookup"]
+
 # Optional shared budgets and approval rules. See docs/enterprise-governance.md.
 # [governance]
 # shared_budgets = true
@@ -294,7 +301,7 @@ def _file_values(path: Optional[Path]) -> dict[str, str]:
     except Exception as exc:
         raise SystemExit(f"Could not read {path}: {exc}") from None
     for section, keys in data.items():
-        if section in ("gateway", "governance"):
+        if section in ("gateway", "governance", "agents"):
             # Keep ordered rules and integer weights intact across restarts.
             values["AGENTICLEDGER_" + section.upper()] = json.dumps(keys)
             continue

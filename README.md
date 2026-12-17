@@ -141,6 +141,7 @@ Open the [dashboard](http://127.0.0.1:8000/app). It updates over WebSocket as ca
 - **Website-matched design** - the dashboard shares the charcoal surfaces, ice-blue accents, geometric raccoon mark, and typography of agentic-ledger.dev. Session Overview adds recorded cost, calls, token totals, and a per-call cost chart. Loop Lens pairs iteration costs with a "While you were away" timeline. Unknown call prices remain explicit; all charts use captured ledger data. Calls, Flow, Trace, replay, budget controls, and light/dark appearance remain available.
 - **Loop Lens** - every loop run with its observed status (Running / Flagged / Completion declared / Ended / Calls blocked), one open metric strip (recorded spend, the run ceiling with an honest accounting track, model calls), Overview / Activity / Cache views, a recorded-event timeline that jumps straight to the evidence, a **Block calls** action that refuses a running loop's further calls at the wall (and Allow calls again to lift it; the agent being blocked cannot), per-iteration breakdowns, and plain-English explanations of every flag. Pick any two runs with **⇆** to diff them side by side: an **anatomy replay** first (the recorded calls played one at a time, the context pile filling to what the model read, the move going out to its tool, the result rejoining the conversation or dropped when the next call starts fresh, both runs from the same start on one scale), then cost, iterations, calls, cache reads, flags, duration with signed deltas, plus a **prompt drift** diff showing exactly what changed in the system prompt and opening instruction between the runs. `examples/loop-anatomy/` records a Ralph loop and a ReAct loop on one task so you can present the two shapes.
 - **Sessions** - flat, scannable rows and three views: call rows (time, model, one status, latency, cost) that expand into a four-tab inspector (Response, Tools, Prompt, Raw), a **Flow** DAG of agent handoffs, and a **Trace** waterfall with real parent links from the loop engine. Rows say whose they are at a glance: team badge, red for real failures, amber for deliberate refusals, purple for replays, and a run chip linking each session to its loop.
+- **Agent governance** — [Give agents access to specific MCP tools and handoff recipients](docs/agent-governance.md). Preview permissions in **Settings**, issue short-lived credentials and revoke them immediately.
 - **Tenant isolation and failover** — [Deploy an active proxy and standby per tenant](docs/tenant-clusters.md) with a dedicated PostgreSQL database. Generate namespace-scoped Kubernetes resources and retain rate limits, loop guards and stops through a handoff.
 - **Enterprise governance** — [Share budgets and require approval for sensitive model requests](docs/enterprise-governance.md). Review requests in **Settings**, allow one retry or reject it, and download an audit summary.
 - **Intelligent gateway** — [Route requests by size and tool needs](docs/intelligent-gateway.md), split traffic across models at one upstream, configure fallbacks and optionally reuse FAQ answers with local embeddings. Inspect attempts in **Settings**.
@@ -503,6 +504,12 @@ Beside the model calls, a session can carry the agent's own record: `agenticledg
 | `GET` | `/explain/{action_id}` | Single call by action ID |
 | `GET` | `/export/{session_id}` | JSON compliance export with SHA-256 integrity hash |
 | `GET` | `/export/{session_id}/report` | Printable HTML audit report |
+| `GET` | `/api/agents` | Fleet administrator view of agent permissions and active credential IDs |
+| `POST` | `/api/agents/{id}/preview` | Check a tool or handoff permission without dispatching |
+| `POST` | `/api/agents/{id}/credentials` | Issue an expiring agent credential as a fleet administrator |
+| `GET` | `/agents/me` | Authenticated agent identity and grants |
+| `POST` | `/agents/mcp/{server}` | Discover or invoke authorized MCP tools |
+| `POST` | `/agents/handoff/{recipient}` | Deliver a message to an authorized agent inbox |
 | `POST` | `/mcp` | MCP tool server - `list_sessions`, `explain`, `get_session`, `search`, `list_runs`, `get_run_status` |
 | `POST` | `/v1/traces` | OTLP/HTTP JSON ingest - GenAI spans from OTel-native tools become ledger calls (`/v1/logs` also ingests Claude Code tool events into tool timings; `/v1/metrics` acked) |
 
@@ -524,6 +531,8 @@ open http://localhost:8000/export/run-1/report
 ---
 
 ## MCP server
+
+For agents that need to **execute external tools**, configure the [agent gateway](docs/agent-governance.md) and use a dedicated agent token at `/agents/mcp/{server}`. Tool execution is opt-in.
 
 Agentic Ledger exposes its captured data as an MCP (Model Context Protocol) tool server at `POST /mcp`. Point Claude Desktop, Cursor, or any MCP-compatible client at it to query traces directly from your AI assistant.
 
@@ -597,6 +606,7 @@ env-always-wins rule.
 | `AGENTICLEDGER_TELEMETRY_CALLS` | No | _(off)_ | Record Claude Code's own `api_request` telemetry (sent to `/v1/logs`) as calls: model, tokens, cache, cost, latency, no prompt. For machines where a managed setting keeps the proxy out of the request path; see the [Claude Code guide](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/integrations/claude-code.md). Leave off when the proxy is in the path. |
 | `AGENTICLEDGER_BEDROCK_GATEWAY_URL` | No | _(none)_ | Your company's Bedrock gateway. Bedrock-shaped calls are forwarded there exactly as the agent sent them, headers included; the ledger signs nothing and needs no AWS credentials. |
 | `AGENTICLEDGER_TENANT` | No | Unset | [Tenant cluster](docs/tenant-clusters.md) slug. Requires dedicated PostgreSQL storage and separate API, ingest and audit HMAC keys. |
+| `AGENTICLEDGER_AGENTS` | No | Off | [Agent identities, tool servers and handoff permissions](docs/agent-governance.md) as JSON. Overrides the agents table in TOML. |
 | `AGENTICLEDGER_GOVERNANCE` | No | Off | [Shared budgets and approval rules](docs/enterprise-governance.md) as JSON. Overrides the governance table in TOML. |
 | `AGENTICLEDGER_GATEWAY` | No | Off | [Routing and cache rules](docs/intelligent-gateway.md) as JSON. Overrides the gateway table in TOML. |
 | `AGENTICLEDGER_UPSTREAM_URL` | No | Automatic | Omit for direct OpenAI and Anthropic routing. Set an explicit provider or gateway root to pin requests to that server. Azure OpenAI requires a resource URL. Bedrock uses separate settings. |

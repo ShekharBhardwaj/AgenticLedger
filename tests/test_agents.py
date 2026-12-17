@@ -1,0 +1,306 @@
+"""The execution gateway enforces identity independently from dashboard and proxy credentials."""
+import json
+import ssl
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import httpx2 as httpx
+import pytest
+
+from agenticledger.config import _file_values
+from agenticledger.proxy.agent_transport import VERSION
+from agenticledger.proxy.agents import AgentGateway
+from agenticledger.tls import ensure_cert
+
+ADMIN = {"x-agenticledger-api-key": "master-key"}
+CONFIG = {
+    "servers": {"shop": {"url": "https://shop.invalid/mcp", "key_env": "AGENTICLEDGER_AGENT_SECRET_SHOP"}},
+    "identities": {
+        "support": {"tools": ["shop/lookup"], "handoffs": ["billing"]},
+        "billing": {"tools": ["shop/refund"], "inbox": {
+            "url": "https://billing.invalid/inbox", "key_env": "AGENTICLEDGER_AGENT_SECRET_BILLING"}},
+    },
+}
+BASE = "/api/agents"
+MCP = "/agents/mcp/shop"
+PEER = "/agents/handoff/billing"
+
+
+def rpc(method="tools/call", **params):
+    return {"jsonrpc": "2.0", "id": "req", "method": method, "params": params}
+
+
+def grant(client, name="support"):
+    result = client.post(f"{BASE}/{name}/credentials", headers=ADMIN, json={"hours": 1})
+    assert result.status_code == 201 and result.headers["cache-control"] == "no-store"
+    return result.json()
+
+
+def bearer(card):
+    return {"authorization": "Bearer " + card["token"]}
+
+
+def upstream(request):
+    data = json.loads(request.content)
+    if request.url.host == "billing.invalid":
+        return httpx.Response(202, text="internal status")
+    method = data["method"]
+    headers = {}
+    if method == "initialize":
+        headers["mcp-session-id"] = "only-for-this-session"
+        result = {"protocolVersion": VERSION, "capabilities": {"tools": {}}}
+    elif method == "notifications/initialized":
+        return httpx.Response(202)
+    elif method == "tools/list":
+        schema = {"type": "object"}
+        if "cursor" in data["params"]:
+            result = {"tools": [{"name": "lookup", "inputSchema": schema}]}
+        else:
+            result = {"tools": [{"name": "refund", "inputSchema": schema}], "nextCursor": "private-cursor"}
+    else:
+        assert method == "tools/call"
+        result = {"content": [{"type": "text", "text": "order 7332"}]}
+    return httpx.Response(200, headers=headers, json={"jsonrpc": "2.0", "id": data["id"], "result": result})
+
+
+@pytest.fixture
+def settings(monkeypatch):
+    monkeypatch.setenv("AGENTICLEDGER_API_KEY", "master-key")
+    monkeypatch.setenv("AGENTICLEDGER_AGENT_SECRET_SHOP", "only-shop")
+    monkeypatch.setenv("AGENTICLEDGER_AGENT_SECRET_BILLING", "only-billing")
+
+
+@pytest.fixture
+def gateway(proxy, settings):
+    client = proxy(agent_config=CONFIG)
+    sent = []
+
+    def record(request):
+        if request.method == "DELETE":
+            assert request.headers["mcp-session-id"] == "only-for-this-session"
+            return httpx.Response(204)
+        sent.append(request)
+        return upstream(request)
+
+    client.app.state.agents.transport = httpx.MockTransport(record)
+    return client, sent
+
+
+def test_toml_and_validation(settings, tmp_path):
+    path = tmp_path / "ledger.toml"
+    path.write_text('[agents.servers.shop]\nurl="https://shop.invalid/mcp"\n'
+                    '[agents.identities.desk]\ntools=["shop/read"]')
+    gateway = AgentGateway(_file_values(path)["AGENTICLEDGER_AGENTS"], True, True)
+    assert gateway.permits("desk", "tool", "shop/read")
+    for bad in (dict(CONFIG, preview_only=1), dict(CONFIG, extra=[]),
+                dict(CONFIG, identities={"bad agent": {}}),
+                dict(CONFIG, identities={"a": {"tools": ["shop/*"]}}),
+                dict(CONFIG, identities={"a": {"tools": ["missing/get"]}}),
+                dict(CONFIG, identities={"a": {"handoffs": ["b"]}, "b": {}}),
+                dict(CONFIG, servers={"shop": {"url": "http://shop.invalid"}}),
+                dict(CONFIG, servers={"shop": {"url": "https://user:pw@shop.invalid"}}),
+                dict(CONFIG, servers={"shop": {"url": "https://shop.invalid?secret=x"}}),
+                dict(CONFIG, servers={"shop": {"url": "https://shop.invalid", "key_env": "AGENTICLEDGER_API_KEY"}})):
+        with pytest.raises(ValueError):
+            AgentGateway(bad, True, True)
+    with pytest.raises(ValueError):
+        AgentGateway(CONFIG, False, True)
+    with pytest.raises(ValueError):
+        AgentGateway(CONFIG, True, False)
+
+
+def test_discovery_and_execution_are_separate_from_read_access(gateway):
+    c, sent = gateway
+    card = grant(c)
+    h = bearer(card)
+    assert c.get("/agents/me", headers=h).json()["id"] == "support"
+    assert c.get(BASE, headers=h).status_code in (401, 403)
+    assert c.post("/mcp", headers=h, json=rpc("tools/list")).status_code in (401, 403)
+    assert c.post("/v1/chat/completions", headers=h, json={}).status_code == 403
+    assert c.post(MCP, headers=ADMIN, json=rpc("tools/list")).status_code == 401
+    assert c.post(MCP, headers=h, json=rpc("initialize")).json()["result"]["protocolVersion"] == VERSION
+    assert c.post(MCP, headers=h, json={"jsonrpc": "2.0", "method": "notifications/initialized"}).status_code == 202
+    assert c.post(MCP, headers=h, json=rpc("ping")).json()["result"] == {}
+    assert c.get(MCP).status_code == 405
+    assert c.post(MCP, headers=h, json=rpc("resources/list")).json()["error"]["code"] == -32601
+    assert c.post("/agents/mcp/other", headers=h, json=rpc("tools/list")).status_code == 403
+    for name in ("refund", "Lookup", "lookup/../refund", ""):
+        assert "error" in c.post(MCP, headers=h, json=rpc(name=name)).json()
+    assert not sent and not c.upstream.requests
+    listed = c.post(MCP, headers=h, json=rpc("tools/list"))
+    assert [t["name"] for t in listed.json()["result"]["tools"]] == ["lookup"]
+    assert "private-cursor" not in listed.text and "refund" not in listed.text
+    reply = c.post(MCP, headers={**h, "cookie": "auth=secret", "x-agenticledger-agent-name": "billing",
+                                 "mcp-session-id": "forged"},
+                   json=rpc(name="lookup", arguments={"order": "sensitive-input"}, _meta={"role": "admin"}))
+    assert reply.json()["id"] == "req" and "7332" in reply.text
+    for request in sent:
+        assert request.headers["authorization"] == "Bearer only-shop"
+        assert "cookie" not in request.headers and "x-agenticledger-agent-name" not in request.headers
+        assert "forged" not in str(request.headers)
+    assert sent[-1].headers["mcp-session-id"] == "only-for-this-session"
+    assert "mcp-session-id" not in sent[-3].headers
+    assert json.loads(sent[-1].content)["params"] == {"name": "lookup", "arguments": {"order": "sensitive-input"}}
+    log = c.get("/api/audit", headers=ADMIN)
+    assert "agent_tool_denied" in log.text and "agent_delivered" in log.text
+    assert any(e["actor"] == "support" and e["target"] == "shop/lookup" for e in log.json())
+    for secret in ("sensitive-input", "only-shop", "7332", card["token"]):
+        assert secret not in log.text + c.get(BASE, headers=ADMIN).text + c.get("/api/tokens", headers=ADMIN).text
+    assert c.get("/api/audit/verify", headers=ADMIN).json()["ok"]
+
+
+def test_handoff_sender_and_destination_are_server_controlled(gateway):
+    c, sent = gateway
+    support, billing = bearer(grant(c)), bearer(grant(c, "billing"))
+    body = {"message": "review receipt"}
+    assert c.post(PEER, headers=billing, json=body).status_code == 403
+    assert c.post("/agents/handoff/support", headers=billing, json=body).status_code == 403
+    assert c.post(PEER, headers=support, json={**body, "from": "billing"}).status_code == 400
+    assert c.post(PEER, headers=support, json={**body, "url": "https://other.invalid"}).status_code == 400
+    assert not sent
+    reply = c.post(PEER, headers={**support, "x-agenticledger-agent-name": "other"}, json=body)
+    assert reply.status_code == 202 and "internal status" not in reply.text
+    request, = sent
+    assert str(request.url) == "https://billing.invalid/inbox"
+    assert request.headers["authorization"] == "Bearer only-billing"
+    assert json.loads(request.content) == {"id": reply.json()["id"], "from": "support", "to": "billing", **body}
+    assert "review receipt" not in c.get("/api/audit", headers=ADMIN).text
+
+
+def test_revocation_expiry_and_bad_inputs(gateway, monkeypatch):
+    c, sent = gateway
+    card = grant(c)
+    h = bearer(card)
+    assert c.post(BASE + "/support/credentials", headers=ADMIN, json={"hours": -1}).status_code == 400
+    assert c.post(MCP, headers={**h, "origin": "https://evil.invalid"}, json=rpc()).status_code == 403
+    assert c.post(MCP + "?agent=billing", headers=h, json=rpc()).status_code == 403
+    assert c.post(MCP, headers=h, json=[rpc()]).status_code == 400
+    assert c.post(MCP, headers=h, content=b"x" * 270000).status_code == 413
+    assert c.post(MCP, headers=h, json=rpc(name="lookup", arguments=[])).json()["error"]["code"] == -32602
+    assert c.delete("/api/tokens/" + card["token_id"], headers=ADMIN).is_success
+    assert c.post(MCP, headers=h, json=rpc(name="lookup")).status_code == 403
+    next_card = grant(c)
+    monkeypatch.setattr(time, "time", lambda: next_card["expires_at"] + 1)
+    assert c.post(PEER, headers=bearer(next_card), json={"message": "stop"}).status_code == 403
+    assert not sent
+
+
+def test_operator_stop_and_stop_during_initialization(gateway):
+    c, sent = gateway
+    h = bearer(grant(c))
+    assert c.post("/api/stop", headers=ADMIN).is_success
+    assert c.post(MCP, headers=h, json=rpc(name="lookup")).status_code == 403
+    assert c.post(PEER, headers=h, json={"message": "stop"}).status_code == 403
+    assert not sent
+    assert c.delete("/api/stop", headers=ADMIN).is_success
+
+    def interrupt(request):
+        sent.append(request)
+        c.app.state.stop_generation += 1
+        return upstream(request)
+
+    c.app.state.agents.transport = httpx.MockTransport(interrupt)
+    assert c.post(MCP, headers=h, json=rpc(name="lookup")).status_code == 403
+    assert len(sent) == 1
+
+
+def test_revoked_during_initialization(gateway):
+    c, sent = gateway
+    card = grant(c)
+
+    async def revoke(request):
+        sent.append(request)
+        await c.app.state.store.revoke_token(card["token_id"], time.time())
+        return upstream(request)
+
+    c.app.state.agents.transport = httpx.MockTransport(revoke)
+    assert c.post(MCP, headers=bearer(card), json=rpc(name="lookup")).status_code == 403
+    assert len(sent) == 1
+
+
+def test_unavailable_audit_prevents_execution(gateway, monkeypatch):
+    c, sent = gateway
+    h = bearer(grant(c))
+
+    async def fail(*args):
+        raise RuntimeError
+
+    monkeypatch.setattr(c.app.state.store, "add_audit", fail)
+    assert c.post(MCP, headers=h, json=rpc(name="lookup")).status_code == 503
+    assert c.post(PEER, headers=h, json={"message": "stop"}).status_code == 503
+    assert not sent
+
+
+@pytest.mark.parametrize("code", [302, 401, 503, 200])
+def test_upstream_failures_never_retried_or_reflected(gateway, code):
+    c, sent = gateway
+
+    def fail(request):
+        sent.append(request)
+        return httpx.Response(code, text="secret", headers={"Location": "https://other.invalid"})
+
+    c.app.state.agents.transport = httpx.MockTransport(fail)
+    reply = c.post(MCP, headers=bearer(grant(c)), json=rpc(name="lookup"))
+    assert reply.status_code == 502 and "secret" not in reply.text
+    assert len(sent) == 1
+
+
+def test_preview_uses_same_policy_and_never_dispatches(proxy, settings):
+    c = proxy(agent_config=dict(CONFIG, preview_only=True))
+    for kind, target, expected in (("tool", "shop/refund", False), ("tool", "shop/lookup", True),
+                                   ("handoff", "billing", True)):
+        result = c.post(BASE + "/support/preview", headers=ADMIN, json=dict(kind=kind, target=target))
+        assert result.json()["allowed"] is expected
+    assert not c.get(BASE, headers=ADMIN).json()["enabled"]
+    assert c.post(BASE + "/support/credentials", headers=ADMIN, json={}).status_code == 404
+    assert c.post(MCP, json=rpc()).status_code == 404
+    assert not c.upstream.requests
+
+
+def test_real_https_gateway_and_handoff_with_streamed_result(proxy, settings, tmp_path):
+    cert, key = ensure_cert(tmp_path, None)
+    calls = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-length"])))
+            calls.append((self.path, self.headers["Authorization"], body))
+            if self.path == "/inbox" or body["method"] == "notifications/initialized":
+                self.send_response(202)
+                self.end_headers()
+                return
+            result = ({"protocolVersion": VERSION} if body["method"] == "initialize"
+                      else {"content": [{"type": "text", "text": "Delivery on Friday"}]})
+            event = json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": result})
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b':connected\r\ndata: {"method":"notifications/progress"}\r\n\r\n')
+            self.wfile.write(f"event: message\r\ndata: {event}\r\n\r\n".encode())
+
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(cert, key)
+    trust = ssl.create_default_context(cafile=str(cert))
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"https://127.0.0.1:{server.server_port}"
+            config = json.loads(json.dumps(CONFIG))
+            config["servers"]["shop"]["url"] = url + "/mcp"
+            config["identities"]["billing"]["inbox"]["url"] = url + "/inbox"
+            c = proxy(agent_config=config)
+            h = bearer(grant(c))
+            c.app.state.agents.transport = httpx.AsyncHTTPTransport(verify=trust)
+            result = c.post(MCP, headers=h, json=rpc(name="lookup"))
+            assert result.json()["result"]["content"][0]["text"] == "Delivery on Friday"
+            c.app.state.agents.transport = httpx.AsyncHTTPTransport(verify=trust)
+            assert c.post(PEER, headers=h, json={"message": "review"}).status_code == 202
+            assert len(calls) == 4
+            assert calls[2][:2] == ("/mcp", "Bearer only-shop")
+            assert calls[3][:2] == ("/inbox", "Bearer only-billing")
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)

@@ -70,6 +70,8 @@ from fastapi.responses import (
 )
 
 from . import bulk_replay, comparisons, optimization, providers, regression, reviews
+from .agents import PREFIX as AGENT_PREFIX
+from .agents import AgentGateway
 from .alerts import AlertConfig, check_and_fire
 from .attribution import AttributionResolver
 from .auth import (
@@ -196,6 +198,7 @@ _AL_HEADERS = {
     "x-agenticledger-cache",
     APPROVAL_HEADER,
     "x-agenticledger-api-key",
+    "x-agenticledger-token",
 }
 
 
@@ -401,6 +404,7 @@ def create_app(
     oidc_config: Optional[OIDCConfig] = None,   # sign in with an identity provider (0.16)
     gateway_config: Optional[dict | str] = None,
     governance_config: Optional[dict | str] = None,
+    agent_config: Optional[dict | str] = None,
     leader=None,
 ) -> FastAPI:
 
@@ -1157,7 +1161,7 @@ def create_app(
     async def _audit(
         principal: Optional[Principal], request: Request,
         action: str, target: Optional[str] = None, details: Optional[str] = None,
-        actor_source: Optional[str] = None, *, change=None,
+        actor_source: Optional[str] = None, *, change=None, required=False,
     ) -> None:
         """Record a sensitive access or mutation as a chained audit row.
 
@@ -1169,8 +1173,8 @@ def create_app(
         forwarded (stdout JSON lines, OTLP logs) as the external anchor.
         """
         if not _audit_enabled:
-            if change:
-                raise HTTPException(503, "Approvals require audit logging.")
+            if change or required:
+                raise HTTPException(503, "This action requires audit logging.")
             return
         entry = {
             "id": str(uuid.uuid4()),
@@ -1194,10 +1198,11 @@ def create_app(
             app.state.audit_dropped += 1
             logger.warning("Audit write failed for %s %s",
                            _one_line(action), _one_line(target), exc_info=True)
-            if _audit_strict or change:
+            if _audit_strict or change or required:
                 raise HTTPException(
                     status_code=503,
                     detail=("The approval could not be audited. No change was made." if change else
+                            "The audit log is unavailable. This action was refused." if required else
                             "The audit log is unavailable and AGENTICLEDGER_AUDIT_STRICT "
                             "is on, so this action was refused.")) from None
             return
@@ -3729,11 +3734,17 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             "projects": sorted(principal.projects) if principal.projects is not None else None,
         })
 
+    async def _token_admin(request):
+        principal = await _require(request, ROLE_ADMIN)
+        if principal.projects is not None:
+            raise HTTPException(403, "Credential management requires fleet access.")
+        return principal
+
     # ── API token management (admin only) ─────────────────────────────────────
 
     @app.post("/api/tokens")
     async def create_api_token(request: Request) -> JSONResponse:
-        principal = await _require(request, ROLE_ADMIN)
+        principal = await _token_admin(request)
         try:
             body = await request.json()
         except Exception:
@@ -3790,12 +3801,12 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
 
     @app.get("/api/tokens")
     async def list_api_tokens(request: Request) -> JSONResponse:
-        await _require(request, ROLE_ADMIN)
+        await _token_admin(request)
         return JSONResponse(await request.app.state.store.list_tokens())
 
     @app.delete("/api/tokens/{token_id}")
     async def revoke_api_token(token_id: str, request: Request) -> JSONResponse:
-        principal = await _require(request, ROLE_ADMIN)
+        principal = await _token_admin(request)
         await _audit(principal, request, "revoke_token", token_id)
         revoked = await request.app.state.store.revoke_token(token_id, time.time())
         if not revoked:
@@ -3864,6 +3875,10 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         return HTMLResponse(render_html_report(export))
 
     # ── MCP ──────────────────────────────────────────────────────────────────
+
+    agents = AgentGateway(agent_config, _auth_enabled, audit_enabled)
+    agents.install(app, _require, _audit, leader)
+    app.state.agents = agents
 
     @app.post("/mcp")
     async def mcp(request: Request) -> JSONResponse:
@@ -4083,6 +4098,10 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             return await _forward(request, path, admission)
 
     async def _forward(request: Request, path: str, admission: ExitStack) -> Response:
+        # A misdirected agent bearer must never travel to a model provider.
+        if any(part.startswith(AGENT_PREFIX)
+               for value in request.headers.getlist("authorization") for part in value.split()):
+            raise HTTPException(403, "Agent credentials are only valid at agent endpoints.")
         # Proxy-ingest auth: the shared env key or a team card (an
         # ingest-role token) opens the door. A team card additionally
         # attributes every call to its team and can carry its own daily

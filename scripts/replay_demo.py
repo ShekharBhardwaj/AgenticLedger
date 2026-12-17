@@ -189,6 +189,12 @@ def demo_app(dsn, url):
     ]
     app = create_app(upstream_url=url, dsn=dsn, replay_targets={"openai": target},
                      gateway_config={"routes": routes}, budget_daily=5,
+                     agent_config={"preview_only": True, "servers": {"orders": {"url": "https://orders.invalid/mcp"}},
+                                   "identities": {
+                                       "support": {"tools": ["orders/lookup"], "handoffs": ["billing"]},
+                                       "billing": {"tools": ["orders/lookup", "orders/refund"],
+                                                   "inbox": {"url": "https://billing.invalid/inbox"}},
+                                   }},
                      governance_config={"shared_budgets": True, "approval_minutes": 60, "rules": [
                          dict(name="Review refund escalations", effect="approve",
                               model="demo-original", agent_name="refund-review"),

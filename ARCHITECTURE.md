@@ -47,6 +47,7 @@ flowchart LR
 
 | Module | Owns | Change it when |
 |---|---|---|
+| `proxy/agents.py`, `proxy/agent_transport.py` | Agent-only bearer credentials, server and tool grants, MCP sessions and directed HTTPS handoffs | [Agent governance](docs/agent-governance.md) |
 | `proxy/cluster.py`, `proxy/kubernetes.py` | Tenant database checks, PostgreSQL leadership, active-only ASGI dispatch and Kubernetes manifest generation | [Tenant isolation and failover](docs/tenant-clusters.md) |
 | `proxy/governance.py`, `proxy/governance_store.py` | Policy matching, shared budget reservations, atomic approvals and audit writes | [Enterprise governance](docs/enterprise-governance.md) |
 | `proxy/gateway.py`, `proxy/gateway_cache.py` | Optional same-upstream model pools, ordered fallback and worker-local semantic reuse | [Gateway rules and lifecycle](docs/intelligent-gateway.md) |

@@ -1275,3 +1275,57 @@ test("governance approves a refund retry once and exports the audit report", asy
   await page.setViewportSize({ width: 360, height: 800 });
   expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
 });
+
+test("agent permissions preview distinguishes tool access from handoffs without execution", async ({ page }) => {
+  const execution: string[] = [];
+  page.on("request", req => { if (new URL(req.url()).pathname.startsWith("/agents/")) execution.push(req.url()); });
+  await page.goto("http://127.0.0.1:8100/app#/settings");
+  const panel = page.getByRole("region", { name: "Agent permissions" });
+  await expect(panel).toContainText("Preview only");
+  const check = panel.getByRole("button", { name: "Check permission" });
+  await panel.getByRole("combobox", { name: "Agent", exact: true }).selectOption("support");
+  await panel.getByRole("combobox", { name: "Tool", exact: true }).selectOption("orders/refund");
+  await check.click();
+  await expect(panel.getByRole("status")).toContainText("Denied");
+  await panel.getByRole("combobox", { name: "Action" }).selectOption("handoff");
+  await expect(panel.getByRole("status")).toHaveCount(0);
+  await check.click();
+  await expect(panel.getByRole("status")).toContainText("Allowed · support has permission for billing");
+  await panel.getByRole("combobox", { name: "Agent", exact: true }).selectOption("billing");
+  await panel.getByRole("combobox", { name: "Action" }).selectOption("tool");
+  await panel.getByRole("combobox", { name: "Tool", exact: true }).selectOption("orders/refund");
+  await check.click();
+  await expect(panel.getByRole("status")).toContainText("Allowed");
+  await expect(panel.getByText("Issue 24-hour credential")).toHaveCount(0);
+  expect(execution).toEqual([]);
+  await page.setViewportSize({ width: 360, height: 800 });
+  expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+});
+
+test("agent permissions keep issued credentials out of storage and support revocation", async ({ page }) => {
+  const token = "agla_fake_agent_credential";
+  let revoked = false;
+  await page.route("**/api/agents", route => route.fulfill({ json: {
+    enabled: true, preview_only: false, credentials: [],
+    agents: [{ id: "support", tools: ["orders/lookup"], handoffs: [], receives: false }],
+  } }));
+  await page.route("**/api/agents/support/credentials", route => route.fulfill({ status: 201, json: {
+    token, token_id: "demo-id", agent: "support", expires_at: Date.now() / 1000 + 86400,
+  } }));
+  await page.route("**/api/tokens/demo-id", route => {
+    revoked = route.request().method() === "DELETE";
+    return route.fulfill({ json: { revoked } });
+  });
+  await page.goto("/app#/settings");
+  const panel = page.getByRole("region", { name: "Agent permissions" });
+  await panel.getByText("Manage credentials for support").click();
+  await panel.getByRole("button", { name: "Issue 24-hour credential" }).click();
+  await expect(panel.getByRole("textbox")).toHaveValue(token);
+  expect(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]))).not.toContain(token);
+  await panel.getByRole("button", { name: "Hide token" }).click();
+  await expect(panel.getByRole("textbox")).toHaveCount(0);
+  page.once("dialog", dialog => dialog.accept());
+  await panel.getByRole("button", { name: "Revoke" }).click();
+  await expect(panel.getByText("demo-id")).toHaveCount(0);
+  expect(revoked).toBe(true);
+});

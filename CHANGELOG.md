@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Agent governance
+- [Grant individual agents access to MCP tools and handoff destinations](docs/agent-governance.md).
+  Fleet administrators can check permissions without dispatching, issue expiring
+  credentials and revoke them in Settings. Execution defaults to off.
+- Token management now requires a fleet administrator without a project scope.
+  The existing ledger MCP endpoint retains its read permissions.
+
 ### Tenant isolation and high availability
 - [Run an active proxy and standby per tenant](docs/tenant-clusters.md).
   PostgreSQL coordinates leadership and preserves rate windows and loop
