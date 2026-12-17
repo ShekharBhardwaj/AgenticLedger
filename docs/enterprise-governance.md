@@ -122,8 +122,9 @@ Workers renew holds every five minutes. A committed capture supersedes
 the hold. An abandoned hold expires after 15 minutes without renewal.
 Estimates can differ from provider charges, and missing or purged captures
 cannot contribute to recorded spend. Monitor capture drops and reconcile
-against provider invoices. Rate limits, loop detection, live stop state
-and gateway cache remain local to each worker. Follow the
+against provider invoices. Use [tenant mode](tenant-clusters.md) for a
+standby that recovers rate limits, loop checkpoints and stop markers.
+Independent standalone workers keep their own live state. See the
 [deployment guidance](deployment.md) for scaling.
 
 ## Administrator API

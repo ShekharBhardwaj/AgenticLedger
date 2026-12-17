@@ -114,7 +114,7 @@ async def test_a_0_8_2_postgres_db_migrates_ids_and_precision(tmp_path):
 
     conn = await asyncpg.connect(PG_DSN)
     await conn.execute(
-        "DROP TABLE IF EXISTS eval_reviews, eval_cases, eval_versions, replay_steps, llm_calls, api_tokens, audit_log,"
+        "DROP TABLE IF EXISTS loop_checkpoints, eval_reviews, eval_cases, eval_versions, replay_steps, llm_calls, api_tokens, audit_log,"
         " tool_executions, run_markers, labels")
     await conn.execute(PG_0_8_2_DDL)
     # Exercise the separate upgrade from the first version of evaluation datasets.

@@ -12,13 +12,12 @@ All limits are optional — only configured ones are enforced.
 When a limit is exceeded the proxy returns HTTP 429 with a JSON error body.
 The agent receives it like any other upstream error — no special handling needed.
 
-Uses a sliding 60-second window kept in memory. Limits are enforced PER PROCESS:
-each worker/replica tracks its own counts, so behind N workers the effective limit
-is up to N times the configured value. A single shared limit across replicas would
-require a shared backend (e.g. Redis); that is intentionally out of scope here.
+The default sliding 60-second window lives in memory per process.
+Tenant deployments use PostgreSQL so failover preserves the window.
 Idle keys are evicted as they age out, so memory stays bounded.
 """
 
+import hashlib
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -48,6 +47,41 @@ class RateLimiter:
         self._windows: dict[str, deque] = {}
         self._max_keys = max_keys
 
+    def _checks(self, session_id, agent_name, user_id):
+        checks = []
+        if self._config.global_rpm:
+            checks.append(("global",  "__global__",           self._config.global_rpm))
+        if self._config.session_rpm and session_id:
+            checks.append(("session", f"session:{session_id}", self._config.session_rpm))
+        if self._config.agent_rpm and agent_name:
+            checks.append(("agent",   f"agent:{agent_name}",   self._config.agent_rpm))
+        if self._config.user_rpm and user_id:
+            checks.append(("user",    f"user:{user_id}",       self._config.user_rpm))
+
+        return checks
+
+    async def check_shared(self, pool, session_id, agent_name, user_id):
+        checks = self._checks(session_id, agent_name, user_id)
+        if not checks:
+            return None
+        buckets = [hashlib.sha256(key.encode()).hexdigest() for _, key, _ in checks]
+        async with pool.acquire() as conn, conn.transaction():
+            # Check and debit all applicable dimensions together, using database time.
+            for bucket in sorted(buckets):
+                await conn.execute("SELECT pg_advisory_xact_lock(9765,hashtext($1))", bucket)
+            now = await conn.fetchval("SELECT clock_timestamp()")
+            await conn.execute("DELETE FROM rate_events WHERE at_time <= $1::timestamptz - interval '60 seconds'", now)
+            rows = await conn.fetch(
+                "SELECT bucket, count(*) AS n FROM rate_events WHERE bucket=ANY($1::text[]) GROUP BY bucket",
+                buckets)
+            counts = {row["bucket"]: row["n"] for row in rows}
+            for bucket, (label, _, limit) in zip(buckets, checks, strict=True):
+                if counts.get(bucket, 0) >= limit:
+                    return f"Rate limit exceeded: {limit} requests/min per {label}. Retry after 60 seconds."
+            await conn.execute(
+                "INSERT INTO rate_events(bucket,at_time) SELECT unnest($1::text[]),$2", buckets, now)
+        return None
+
     def check(
         self,
         session_id: Optional[str],
@@ -63,15 +97,7 @@ class RateLimiter:
 
         now = time.monotonic()
 
-        checks = []
-        if self._config.global_rpm:
-            checks.append(("global",  "__global__",           self._config.global_rpm))
-        if self._config.session_rpm and session_id:
-            checks.append(("session", f"session:{session_id}", self._config.session_rpm))
-        if self._config.agent_rpm and agent_name:
-            checks.append(("agent",   f"agent:{agent_name}",   self._config.agent_rpm))
-        if self._config.user_rpm and user_id:
-            checks.append(("user",    f"user:{user_id}",       self._config.user_rpm))
+        checks = self._checks(session_id, agent_name, user_id)
 
         # Check all windows before recording — don't partially record then reject
         for label, key, limit in checks:

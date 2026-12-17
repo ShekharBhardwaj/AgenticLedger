@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Tenant isolation and high availability
+- [Run an active proxy and standby per tenant](docs/tenant-clusters.md).
+  PostgreSQL coordinates leadership and preserves rate windows and loop
+  checkpoints. The Kubernetes renderer generates isolated namespaces,
+  private services, probes, network policies and disruption budgets.
+  Standalone operation remains the default.
+
 ### Enterprise governance
 - [Coordinate budget reservations](docs/enterprise-governance.md) across workers
   and require one-time approval or deny live requests by policy. Both options

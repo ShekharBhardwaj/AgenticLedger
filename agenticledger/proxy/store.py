@@ -633,10 +633,10 @@ class Store(ABC):
     """Common interface — use Store.connect(), not the subclasses directly."""
 
     @classmethod
-    async def connect(cls, dsn: str) -> "Store":
+    async def connect(cls, dsn: str, *, leader=None) -> "Store":
         if dsn.startswith("sqlite"):
             return await _SqliteStore._connect(dsn)
-        return await _PostgresStore._connect(dsn)
+        return await _PostgresStore._connect(dsn, leader=leader)
 
     @abstractmethod
     async def save(
@@ -2224,9 +2224,19 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
         self._pool = pool
 
     @classmethod
-    async def _connect(cls, dsn: str) -> "_PostgresStore":
+    async def _connect(cls, dsn: str, *, leader=None) -> "_PostgresStore":
         import asyncpg
-        pool = await asyncpg.create_pool(dsn, min_size=2, max_size=10)
+        pool = await asyncpg.create_pool(dsn, min_size=2, max_size=10,
+                                         setup=leader.check_connection if leader else None)
+        try:
+            await cls._initialize(pool, leader)
+        except BaseException:
+            pool.terminate()
+            raise
+        return cls(pool)
+
+    @staticmethod
+    async def _initialize(pool, leader):
         async with pool.acquire() as conn:
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS llm_calls (
@@ -2451,7 +2461,26 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
             await conn.execute("ALTER TABLE llm_calls ALTER COLUMN cost_usd TYPE DOUBLE PRECISION")
             for statement in _HISTORY_INDEXES:
                 await conn.execute(statement)
-        return cls(pool)
+            if leader:
+                await conn.execute("""
+                    CREATE TABLE IF NOT EXISTS rate_events(bucket TEXT NOT NULL, at_time TIMESTAMPTZ NOT NULL);
+                    CREATE INDEX IF NOT EXISTS rate_window ON rate_events(bucket);
+                    CREATE INDEX IF NOT EXISTS rate_expiry ON rate_events(at_time);
+                    CREATE TABLE IF NOT EXISTS loop_checkpoints(
+                        session_id TEXT PRIMARY KEY,
+                        action_id TEXT REFERENCES llm_calls(action_id) ON DELETE CASCADE,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+                        payload TEXT NOT NULL);
+                    CREATE INDEX IF NOT EXISTS loop_checkpoint_action ON loop_checkpoints(action_id);
+                """)
+
+    async def load_checkpoints(self, limit):
+        return await self._pool.fetch(
+            "SELECT session_id,payload FROM loop_checkpoints ORDER BY updated_at DESC LIMIT $1", limit)
+
+    async def lift_checkpoint(self, session_id, payload):
+        await self._pool.execute("UPDATE loop_checkpoints SET payload=$2 WHERE session_id=$1",
+                                 session_id, payload)
 
     async def save(self, action_id, req, resp, *, session_id=None, user_id=None,
                    agent_name=None, app_id=None, parent_action_id=None,
@@ -2459,8 +2488,10 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
                    status_code=200, error_detail=None, framework=None,
                    thread_id=None, step_index=None, turn_index=None,
                    prev_action_id=None, run_id=None, iteration=None,
-                   loop_flags=None, team=None) -> None:
-        async with self._pool.acquire() as conn:
+                   loop_flags=None, team=None, checkpoint=None) -> None:
+        async with self._pool.acquire() as conn, (
+            conn.transaction() if checkpoint else contextlib.nullcontext()
+        ):
             await conn.execute(
                 """
                 INSERT INTO llm_calls
@@ -2506,6 +2537,12 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
                 resp.cache_write_1h_tokens, resp.reasoning_tokens,
                 json.dumps(price_evidence(req, resp), separators=(",", ":")),
             )
+            if checkpoint:
+                await conn.execute("""
+                    INSERT INTO loop_checkpoints(session_id,action_id,payload) VALUES ($1,$2,$3)
+                    ON CONFLICT(session_id) DO UPDATE SET action_id=EXCLUDED.action_id,
+                        payload=EXCLUDED.payload, updated_at=clock_timestamp()
+                """, session_id, action_id, checkpoint)
 
     async def history(self, request: History):
         columns = _RUN_AGGREGATE_COLUMNS_PG if request.kind == "run" else _SESSION_COLUMNS

@@ -52,6 +52,7 @@ loaded_path: Optional[Path] = None
 _KEY_MAP: dict[str, dict[str, str]] = {
     "proxy": {
         "port": "AGENTICLEDGER_PORT",
+        "tenant": "AGENTICLEDGER_TENANT",
         "host": "AGENTICLEDGER_HOST",
         "upstream_url": "AGENTICLEDGER_UPSTREAM_URL",
         "bedrock_gateway_url": "AGENTICLEDGER_BEDROCK_GATEWAY_URL",

@@ -18,6 +18,7 @@ Reads config from environment variables:
     AGENTICLEDGER_DSN                   Database URL (default: sqlite:///agenticledger.db,
                                       relative to the cwd; `agenticledger start` defaults to
                                       ~/.agenticledger/agenticledger.db instead)
+    AGENTICLEDGER_TENANT                Opt into isolated PostgreSQL active/standby mode
     AGENTICLEDGER_HOST                  Bind host (default: 0.0.0.0)
     AGENTICLEDGER_PORT                  Bind port (default: 8000)
     AGENTICLEDGER_API_KEY               Master admin key; protects dashboard/API/management
@@ -152,7 +153,8 @@ import uvicorn
 
 from ..config import apply_config
 from .alerts import AlertConfig
-from .app import _secret_env, create_app
+from .app import _secret_env
+from .cluster import serve
 from .notify import NotifyConfig
 from .oidc import OIDCConfig, parse_role_map, parse_scope_map
 from .otel import init_otel
@@ -206,7 +208,11 @@ dsn          = os.environ.get("AGENTICLEDGER_DSN", "sqlite:///agenticledger.db")
 host         = os.environ.get("AGENTICLEDGER_HOST", "0.0.0.0")
 port         = int(os.environ.get("AGENTICLEDGER_PORT", "8000"))
 
-app = create_app(
+tenant = os.environ.get("AGENTICLEDGER_TENANT")
+if tenant is not None and os.environ.get("AGENTICLEDGER_TLS", "").lower() in ("1", "true", "auto"):
+    raise ValueError("Use a single listener with TLS termination at the tenant ingress.")
+app = serve(
+    tenant=tenant,
     upstream_url=upstream_url,
     dsn=dsn,
     upstream_auto=upstream_auto,

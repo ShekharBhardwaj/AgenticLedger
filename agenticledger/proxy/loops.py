@@ -22,7 +22,8 @@ structure the calls themselves reveal:
 Explicit headers always win over inference: x-agenticledger-run-id and
 x-agenticledger-iteration pin run grouping exactly.
 
-Thread/session state is in-memory and best-effort: a proxy restart forgets
+Tenant mode checkpoints loop counters and chain hashes. By default,
+thread/session state is in-memory and best-effort: a proxy restart forgets
 chains (calls then start new threads), and multi-replica deployments need
 sticky routing for coherent inference. Run SIGNATURES are the exception:
 every change is written through to the store and reloaded at boot, so an
@@ -88,7 +89,7 @@ def _tool_signature(tool_calls: Optional[list]) -> Optional[tuple[str, ...]]:
     if not tool_calls:
         return None
     return tuple(
-        f"{tc.get('name')}:{_digest(tc.get('arguments'))}"
+        f"{_digest(tc.get('name'))}:{_digest(tc.get('arguments'))}"
         for tc in tool_calls
         if isinstance(tc, dict)
     ) or None
@@ -151,6 +152,34 @@ class LoopTracker:
         # claim/refresh/advance so the store can mirror it. Wired by app
         # startup; None in bare unit tests.
         self._on_sig_change = None
+
+    def checkpoint(self, session_id):
+        """Only guard state and digests. Never persist prompts, pending tool payloads or tool names."""
+        state = self._sessions.get(session_id or "-")
+        if not state:
+            return None
+        threads = []
+        for thread in state.threads:
+            threads.append(dict(thread_id=thread.thread_id, chain=thread.chain, step_index=thread.step_index,
+                                last_action_id=thread.last_action_id, repeat_streak=thread.repeat_streak,
+                                last_ts=thread.last_ts, step_base=thread.step_base,
+                                last_tool_sig=thread.last_tool_sig))
+        return json.dumps(dict(threads=threads, flags=sorted(state.flags), run_id=state.run_id,
+                               iteration=state.iteration, last_seen=state.last_seen))
+
+    async def recover(self, store):
+        for row in await store.load_checkpoints(_MAX_SESSIONS):
+            self.restore(row["session_id"], row["payload"])
+
+    def restore(self, session_id, payload):
+        data = json.loads(payload)
+        threads = []
+        for row in data.pop("threads"):
+            row["chain"] = tuple(row["chain"])
+            if row["last_tool_sig"]:
+                row["last_tool_sig"] = tuple(row["last_tool_sig"])
+            threads.append(_Thread(**row))
+        self._sessions[session_id] = _SessionState(threads=threads, flags=set(data.pop("flags")), **data)
 
     def set_persistence(self, on_sig_change) -> None:
         self._on_sig_change = on_sig_change

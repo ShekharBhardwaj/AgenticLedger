@@ -292,7 +292,11 @@ in escalating order:
 
 ## Scaling: the honest section
 
-Run **one replica** for consistent enforcement across all controls.
+For failover, deploy a [tenant cluster](tenant-clusters.md) with one active
+replica and a standby per dedicated PostgreSQL database. The guide includes
+Kubernetes resources, isolation requirements and a staging handoff drill.
+
+For standalone mode run **one replica** for consistent enforcement.
 [Shared budgets](enterprise-governance.md) coordinate reservations, approvals
 and audit writes across workers using the same database. Local budgets
 remain the default. Rate limiting, loop tracking, gateway rotation and
@@ -325,4 +329,4 @@ support window.
 - [ ] Redaction/capture level/retention chosen deliberately
 - [ ] Postgres DSN for shared deployments; backups scheduled
 - [ ] `/metrics` scraped; `/health` wired to your orchestrator's probes
-- [ ] Single replica (see above), sized with headroom
+- [ ] Active replica sized with headroom, standby and failover tested if using tenant mode

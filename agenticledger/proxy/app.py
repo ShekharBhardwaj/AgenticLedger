@@ -279,7 +279,7 @@ _REFUSAL_REASONS = (
     "calls_stopped", "provider_not_allowed", "model_not_allowed",
     "rate_limit_exceeded", "loop_detected", "run_stopped",
     "run_ceiling_reached", "budget_exceeded", "policy_denied", "approval_required",
-    "approval_invalid", "budget_unavailable",
+    "approval_invalid", "budget_unavailable", "rate_unavailable",
 )
 
 _STOP_HINT = "lift it from the dashboard banner or DELETE /api/stop"
@@ -401,6 +401,7 @@ def create_app(
     oidc_config: Optional[OIDCConfig] = None,   # sign in with an identity provider (0.16)
     gateway_config: Optional[dict | str] = None,
     governance_config: Optional[dict | str] = None,
+    leader=None,
 ) -> FastAPI:
 
     broadcaster = _Broadcaster()
@@ -466,7 +467,11 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        app.state.store = await Store.connect(dsn)
+        if leader:
+            app.state.store = await Store.connect(dsn, leader=leader)
+            await _loop_tracker.recover(app.state.store)
+        else:
+            app.state.store = await Store.connect(dsn)
         _notifier.store = app.state.store
         app.state.notifier = _notifier
         # Runs already summarized (before this boot) are not announced again.
@@ -506,10 +511,13 @@ def create_app(
         # inside the run gap are reloaded, so a loop's next iteration joins
         # the same tile and a stopped run's wall still matches it. Every
         # later change writes through, off the request's critical path.
-        with suppress(Exception):
+        try:
             _loop_tracker.load_signatures(
                 await app.state.store.get_run_signatures(
                     time.time() - loop_run_gap_seconds))
+        except Exception:
+            if leader:
+                raise
 
         # Tracked so shutdown can flush stragglers before the store closes:
         # the wall must not lose its very last update to a restart.
@@ -557,6 +565,12 @@ def create_app(
             prov: httpx.AsyncClient(base_url=cfg["url"], timeout=httpx.Timeout(120.0))
             for prov, cfg in (replay_targets or {}).items()
         }
+        app.state.leader = leader
+        if leader:
+            for client in (app.state.client, app.state.client_anthropic, app.state.client_bedrock,
+                           app.state.client_bedrock_gateway, *app.state.replay_clients.values()):
+                if client:
+                    client.event_hooks["request"].append(leader.before_dispatch)
         app.state.broadcaster = broadcaster
         app.state.run_watch_once = _run_watch_once
         worker: Optional[asyncio.Task] = None
@@ -643,7 +657,20 @@ def create_app(
             return meter.total
         return 0.0
 
+    # Serialize a session's checkpoint with captures and operator lifts.
+    _session_locks = [asyncio.Lock() for _ in range(128)] if leader else []
+
+    def _session_lock(session):
+        return _session_locks[hash(session) % len(_session_locks)]
+
     async def _persist(job: _CaptureJob) -> None:
+        if leader:
+            async with _session_lock(job.meta.get("session_id")):
+                await _persist_call(job)
+        else:
+            await _persist_call(job)
+
+    async def _persist_call(job: _CaptureJob) -> None:
         """Do the post-call work for a captured request. The store write is the
         critical part (and counts the capture); span/broadcast/alerts are best-effort."""
         # Apply governance here so every sink (store, OTel span, dashboard) sees the
@@ -661,6 +688,8 @@ def create_app(
             and not is_utility_call(job.req, job.meta)
             else {}
         )
+        if leader and loop_fields:
+            loop_fields["checkpoint"] = _loop_tracker.checkpoint(job.meta.get("session_id"))
         tool_executions = loop_fields.pop("tool_executions", [])
         apply_capture_policy(job.req, job.resp, _capture_level, _redactor)
         job.error_detail = captured_error(job.error_detail, _capture_level, _redactor)
@@ -956,6 +985,8 @@ def create_app(
     # unless it carries a matching x-agenticledger-ingest-key — closing the open relay.
     # When unset the proxy forwards anything (zero-config dev UX); __main__ warns loudly.
     _ingest_key = _secret_env("AGENTICLEDGER_INGEST_KEY")
+    if leader and (not _api_key or not _ingest_key or len({_api_key, _ingest_key, _audit_hmac_key}) != 3):
+        raise ValueError("Missing or duplicate tenant credentials during promotion.")
     # Read/management endpoints enforce auth only when a master key is configured.
     # The master key grants admin (and is the bootstrap for minting tokens); API
     # tokens grant their own role. When unset, access is open (dev UX) and __main__ warns.
@@ -1200,6 +1231,7 @@ def create_app(
         else:
             bedrock = "off — no AWS credentials in the service's environment"
         return JSONResponse({"status": "ok", "version": _version, "bedrock": bedrock,
+                             **({"role": "active"} if leader else {}),
                              "instance": os.environ.get("AGENTICLEDGER_INSTANCE") or None,
                              "calls_stopped": bool(getattr(app.state, "calls_stopped", None))})
 
@@ -1905,7 +1937,18 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             raise HTTPException(status_code=404, detail="session_id not found")
         await _audit(principal, request, "loop_block_lift", session_id,
                      "loop guard lifted; guards re-armed from now")
-        lifted = _loop_tracker.lift_block(session_id)
+        if leader:
+            async with _session_lock(session_id):
+                before = _loop_tracker.checkpoint(session_id)
+                lifted = _loop_tracker.lift_block(session_id)
+                if before:
+                    try:
+                        await request.app.state.store.lift_checkpoint(session_id, _loop_tracker.checkpoint(session_id))
+                    except BaseException:
+                        _loop_tracker.restore(session_id, before)
+                        raise
+        else:
+            lifted = _loop_tracker.lift_block(session_id)
         return JSONResponse({"session_id": session_id, "lifted": lifted, "blocked": False})
 
     @app.post("/api/runs/{run_id}/stop")
@@ -2221,6 +2264,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         the next restart; the answer says so, and says when an environment
         variable will keep winning."""
         principal = await _require(request, ROLE_ADMIN)
+        if leader:
+            raise HTTPException(409, "Update tenant configuration through the deployment.")
         from ..config import _split_key, applied_from_file, set_value
         try:
             payload = await request.json()
@@ -2277,6 +2322,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         The process re-executes itself after the answer is sent; the pid
         and the environment stay, the dashboard polls /health and reloads."""
         principal = await _require(request, ROLE_ADMIN)
+        if leader:
+            raise HTTPException(409, "Restart tenant replicas through the deployment.")
         await _audit(principal, request, "restart", None, "restart requested from the dashboard")
         hook = getattr(request.app.state, "restart_hook", None) or _reexec
 
@@ -4204,14 +4251,18 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                         refusal_type(list_error), list_error, status=403)
 
         # ── Rate limit check ─────────────────────────────────────────────────
-        # Fail open: a rate-limiter error must never block the agent's LLM call.
+        # Local checks fail open. A tenant must retain its limit through a handoff.
         # count_tokens is free — it neither consumes quota nor gets blocked.
         if is_llm_path and not is_count_tokens:
             try:
-                rate_error = _rate_limiter.check(
-                    meta.get("session_id"), meta.get("agent_name"), meta.get("user_id")
-                )
+                dimensions = (meta.get("session_id"), meta.get("agent_name"), meta.get("user_id"))
+                if leader:
+                    rate_error = await _rate_limiter.check_shared(request.app.state.store._pool, *dimensions)
+                else:
+                    rate_error = _rate_limiter.check(*dimensions)
             except Exception:
+                if leader:
+                    return await _file_refusal("rate_unavailable", "Shared rate limit unavailable.", status=503)
                 logger.warning("Rate limiter check failed — allowing call through", exc_info=True)
                 rate_error = None
             if rate_error:
@@ -4935,6 +4986,8 @@ def _retry_bedrock_signer(app) -> None:
     app.state.bedrock_signer = signer
     app.state.client_bedrock = httpx.AsyncClient(
         base_url=signer.endpoint, timeout=httpx.Timeout(120.0))
+    if getattr(app.state, "leader", None):
+        app.state.client_bedrock.event_hooks["request"].append(app.state.leader.before_dispatch)
 
 
 def _is_bedrock(path: str) -> bool:

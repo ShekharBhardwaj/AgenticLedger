@@ -47,6 +47,7 @@ flowchart LR
 
 | Module | Owns | Change it when |
 |---|---|---|
+| `proxy/cluster.py`, `proxy/kubernetes.py` | Tenant database checks, PostgreSQL leadership, active-only ASGI dispatch and Kubernetes manifest generation | [Tenant isolation and failover](docs/tenant-clusters.md) |
 | `proxy/governance.py`, `proxy/governance_store.py` | Policy matching, shared budget reservations, atomic approvals and audit writes | [Enterprise governance](docs/enterprise-governance.md) |
 | `proxy/gateway.py`, `proxy/gateway_cache.py` | Optional same-upstream model pools, ordered fallback and worker-local semantic reuse | [Gateway rules and lifecycle](docs/intelligent-gateway.md) |
 | `proxy/app.py` | HTTP surface: proxying, walls, every `/api` route | new endpoint, new enforcement |
@@ -90,9 +91,9 @@ flowchart LR
 - Replay is answer-only: nothing a replayed model says is executed, and
   each step is graded inside the original run's context. See the README
   section on replay for why that is the honest design.
-- The kill switch's in-memory stop set is per-process; with multiple
-  replicas (unsupported today, see docs/deployment.md), the marker
-  persists but other replicas pick it up on restart.
+- Only the active tenant replica serves requests. Its standby reloads
+  stops and loop checkpoints before becoming Ready. Independent standalone
+  processes still have separate in-memory stop sets.
 - Loop inference is heuristics over traffic. It is deliberately
   conservative and flags rather than concludes.
 
