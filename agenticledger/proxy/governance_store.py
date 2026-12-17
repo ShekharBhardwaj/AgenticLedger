@@ -8,6 +8,10 @@ from .auditchain import GENESIS, row_hash
 from .dataset_store import _sql
 
 SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS gateway_revisions (
+        version INTEGER PRIMARY KEY, created DOUBLE PRECISION NOT NULL,
+        actor TEXT NOT NULL, routes TEXT NOT NULL, restored_from INTEGER,
+        rule_count INTEGER NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS budget_holds (
         action_id TEXT NOT NULL, bucket TEXT NOT NULL, amount DOUBLE PRECISION NOT NULL,
         expires DOUBLE PRECISION NOT NULL, PRIMARY KEY(action_id, bucket))""",

@@ -95,6 +95,7 @@ from .detect import detect_agent
 from .evaluation import evaluate_replay
 from .export import build_export, render_html_report
 from .gateway import Gateway
+from .gateway_admin import GatewayAdmin
 from .gateway_cache import cached_response
 from .governance import HEADER as APPROVAL_HEADER
 from .governance import Governance
@@ -444,6 +445,7 @@ def create_app(
     _capture_level = normalize_capture_level(capture_level)
     _redactor = redactor
     gateway = Gateway(gateway_config, allow_cache=_capture_level == "full" and not (redactor and redactor.enabled))
+    routing = GatewayAdmin(gateway, _fleet_policy)
     # Serialize the final replay source check + save with erasure. Never
     # hold the lock over an upstream request.
     _erasure_lock = asyncio.Lock()
@@ -488,6 +490,7 @@ def create_app(
     async def _running(app: FastAPI) -> AsyncIterator[None]:
         if leader:
             await _loop_tracker.recover(app.state.store)
+        await routing.start(app.state.store)
         await platform.start(app.state.store)
         _notifier.store = app.state.store
         app.state.notifier = _notifier
@@ -609,6 +612,8 @@ def create_app(
             await _shutdown(app, worker, watcher_task, digest_task, retention_task, sig_tasks)
 
     async def _shutdown(app, worker, watcher_task, digest_task, retention_task, sig_tasks):
+        if routing.pending:
+            await asyncio.gather(*routing.pending.copy(), return_exceptions=True)
         # Finish disconnected and still-settling streams before draining the
         # queue. Only this app's tasks belong to this store and event loop.
         if app.state.capture_tasks:
@@ -1253,6 +1258,8 @@ def create_app(
             else:
                 stored = await app.state.store.add_audit(entry)
         except ApprovalConflict:
+            if action == "gateway_publish":
+                raise HTTPException(409, "Routing changed. Reload the gateway before publishing.") from None
             raise HTTPException(409, "Approval unavailable or already decided.") from None
         except Exception:
             app.state.audit_dropped += 1
@@ -1261,7 +1268,8 @@ def create_app(
             if _audit_strict or change or required:
                 raise HTTPException(
                     status_code=503,
-                    detail=("The approval could not be audited. No change was made." if change else
+                    detail=("Routing could not be saved and audited." if action == "gateway_publish" else
+                            "The approval could not be audited. No change was made." if change else
                             "The audit log is unavailable. This action was refused." if required else
                             "The audit log is unavailable and AGENTICLEDGER_AUDIT_STRICT "
                             "is on, so this action was refused.")) from None
@@ -2412,12 +2420,20 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
 
     governance.install(app, _require, _audit, _redactor, budget_daily)
 
+    routing.install(app, _require_fleet, _audit)
+
     @app.get("/api/gateway")
     async def api_gateway(request: Request) -> JSONResponse:
         principal = await _require(request, ROLE_ADMIN)
         if principal.projects is not None:
             raise HTTPException(403, "Gateway statistics require fleet access.")
-        return JSONResponse(gateway.report(), headers={"Cache-Control": "no-store"})
+        return JSONResponse({
+            **gateway.report(), "version": routing.version, "startup": routing.startup_active,
+            "automatic": upstream_auto, "ingest_required": bool(_ingest_key),
+            "policy": _fleet_policy.as_dict(), "audit_enabled": _audit_enabled,
+            "demo": bool(getattr(app.state, "demo_dataset", None)),
+            "budget_daily": budget_daily, "budget_action": budget_action,
+        }, headers={"Cache-Control": "no-store"})
 
     @app.delete("/api/gateway/cache")
     async def clear_gateway_cache(request: Request) -> JSONResponse:
@@ -3868,7 +3884,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             "token": raw, "expires_at": expires_at, "budget_daily": budget_daily,
             **{f: parse_list(card_lists.get(f)) for f in LIST_FIELDS},
             "note": "Store this token now — it is shown only once.",
-        }, status_code=201)
+        }, status_code=201, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/tokens")
     async def list_api_tokens(request: Request) -> JSONResponse:
@@ -4665,7 +4681,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         forward_headers = _outbound_headers(request.app, client, path, request.method,
                                             forward_headers, body_bytes, query)
         lookup = None
-        if (route and route.pool.rule.get("semantic_cache") and gateway.allow_cache
+        if (route and route.pool.active and route.pool.rule.get("semantic_cache") and gateway.allow_cache
                 and path == "v1/chat/completions"):
             lookup = await gateway.cache.lookup(request, body_json, route)
             if stopped():

@@ -81,6 +81,9 @@ No traffic moves and no model settings change.
 
 ![Support desk results with the monthly estimate for a ten percent trial and each model’s pass rate.](dashboard-savings.png)
 
+Ready to test routing? Keep the same demo running and [try a simulated fallback](intelligent-gateway.md#try-the-simulated-support-desk).
+You can try Gateway before or after comparing models.
+
 Press **Ctrl+C** in the demo terminal to discard the temporary database.
 Restart the script for a fresh copy. The links above use port 8097.
 
@@ -97,7 +100,8 @@ for in-app help. The links in this section assume port 8000.
 | [Evaluations](http://127.0.0.1:8000/app#/evaluations) | Review examples, verify answers and test models against the same cases. |
 | [Savings](http://127.0.0.1:8000/app#/evaluations?view=savings) | Review saved comparisons for lower-cost candidates and estimate a trial. |
 | [Reports](http://127.0.0.1:8000/app#/reports) | Inspect recorded cost and latency by model, project or team. |
-| [Settings](http://127.0.0.1:8000/app#/settings) | Check deployment, agent access, routing and operational controls. |
+| [Gateway](http://127.0.0.1:8000/app#/gateway) | [Preview requests, split traffic and restore routing](intelligent-gateway.md). Issue or revoke team keys. |
+| [Settings](http://127.0.0.1:8000/app#/settings) | Check deployment, agent access, policy and operational controls. |
 
 Press **⌘K** on macOS or **Ctrl+K** elsewhere. Try `approvals` to jump to
 Governance. Try `project:demo model:sonnet timeout` to narrow a search.
@@ -166,11 +170,16 @@ or the section picker on smaller screens. Each section has a direct link.
 | [Overview](http://127.0.0.1:8000/app#/settings) | Change this browser's appearance, check deployment and view [usage statements](commercial-platform.md). |
 | [Agent permissions](http://127.0.0.1:8000/app#/settings/agents) | [Preview access](agent-governance.md), manage credentials and inspect tools and handoffs. |
 | [Governance](http://127.0.0.1:8000/app#/settings/governance) | [Review approvals](enterprise-governance.md), shared budgets and audit exports. |
-| [Gateway](http://127.0.0.1:8000/app#/settings/gateway) | [Inspect routing](intelligent-gateway.md), fallback attempts and cache behavior. |
+| [Gateway](http://127.0.0.1:8000/app#/gateway) | Shortcut to the full Gateway workspace. Existing `#/settings/gateway` links still work. |
 | [Configuration](http://127.0.0.1:8000/app#/settings/config) | Search for a setting such as `circuit breaker` or a variable such as `AGENTICLEDGER_LOOP_ACTION`. Reprice older calls after updating prices. |
 | [Notifications](http://127.0.0.1:8000/app#/settings/notifications) | Review delivery history and send a test to the configured destination. |
 | [Audit trail](http://127.0.0.1:8000/app#/settings/audit) | Filter changes by action, actor or target. |
 | [Maintenance](http://127.0.0.1:8000/app#/settings/maintenance) | Detect missing framework names on earlier calls. |
+
+**Routing changes.** Open **Gateway → Routes** to edit the traffic split or
+fallback list. **Review changes** checks the draft without affecting traffic.
+**Publish** activates it immediately. **Gateway → History** lets you return
+to an earlier version or startup settings.
 
 **Configuration changes.** The source column shows whether an environment
 variable, file or default supplies the value. Environment variables take

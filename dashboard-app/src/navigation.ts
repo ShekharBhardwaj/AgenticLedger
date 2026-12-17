@@ -11,4 +11,4 @@ export const settingsTopics = [
   { path: "/notifications", name: "Notifications", icon: Bell, hint: "Check alert delivery and send a test notification." },
   { path: "/audit", name: "Audit trail", icon: History, hint: "Find changes by action, actor or target." },
   { path: "/maintenance", name: "Maintenance", icon: Wrench, hint: "Detect missing framework names on earlier calls." },
-].map(topic => ({ ...topic, href: "#/settings" + topic.path }));
+].map(topic => ({ ...topic, href: topic.path === "/gateway" ? "#/gateway" : "#/settings" + topic.path }));

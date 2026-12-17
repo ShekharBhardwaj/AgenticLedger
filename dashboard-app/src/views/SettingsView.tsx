@@ -1,7 +1,6 @@
 import { settingsTopics } from "../navigation";
 import { useCallback, useEffect, useState } from "react";
 import { fmtAgo, get, health, listNotifications, NotificationList, post, repriceCalls, restartLedger, sendTestNotification, setConfigValue } from "../api";
-import GatewayPanel from "./GatewayPanel";
 import GovernancePanel from "./GovernancePanel";
 import PlatformPanel from "./PlatformPanel";
 import AgentsPanel from "./AgentsPanel";
@@ -55,7 +54,7 @@ function AppearancePicker() {
 
 export default function SettingsView({ route }: { route: string }) {
   const topic = settingsTopics.find(t => t.href === route.split("?")[0]) ?? settingsTopics[0];
-  const [filter, setFilter] = useState("");
+  const [filter, setFilter] = useState(() => new URLSearchParams(route.split("?")[1]).get("q") ?? "");
   const [body, setBody] = useState<SettingsBody | null>(null);
   const [error, setError] = useState<string | null>(null);
   // Edits are written to the config file and wait for one restart; the
@@ -139,7 +138,6 @@ export default function SettingsView({ route }: { route: string }) {
         {!topic.path && <><AppearancePicker /><PlatformPanel /></>}
         {topic.path === "/agents" && <AgentsPanel />}
         {topic.path === "/governance" && <GovernancePanel />}
-        {topic.path === "/gateway" && <GatewayPanel />}
         {topic.path === "/notifications" && <Notifications />}
         {topic.path === "/maintenance" && <Maintenance />}
         {topic.path === "/audit" && <AuditTrail />}

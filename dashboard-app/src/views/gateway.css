@@ -1,10 +1,84 @@
-.gateway-panel { margin-bottom: 24px; font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }
-.gateway-controls, .gateway-weight > div { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; }
-.gateway-rule {
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr));
-  gap: 16px; padding: 16px; margin: 12px 0; font-variant-numeric: tabular-nums;
-  border: 1px solid var(--border); border-radius: 10px; background: var(--bg-card);
+.gateway-panel {
+  max-width: 1110px; margin: 0 auto 40px; color: var(--text); font-size: 14px; line-height: 1.5;
+  font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
 }
-.gateway-rule p { margin: 6px 0; }
-.gateway-weight > div { justify-content: space-between; }
-.gateway-weight progress { display: block; width: 100%; height: 8px; margin: 6px 0 12px; accent-color: var(--accent); }
+.gateway-panel h2.page-title { margin: 0; font-size: 28px; }
+.gateway-panel h3 { font-size: 19px; letter-spacing: -.4px; margin: 0; }
+.gateway-panel h4 { font-size: 15px; margin: 0; }
+.gateway-panel p { color: var(--text-dim); margin: 6px 0 14px; }
+.gateway-panel p:last-child { margin-bottom: 0; }
+.gateway-panel a, .gateway-panel summary { color: var(--accent); cursor: pointer; }
+.gw-line, .gw-actions, .gw-counts, .gateway-weight > div, .gw-nav {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+}
+.gw-line, .gateway-weight > div { justify-content: space-between; }
+.gw-line > *, .gateway-weight > div > * { min-width: 0; }
+.gateway-panel button {
+  display: inline-flex; align-items: center; gap: 7px; min-height: 34px; border: 1px solid var(--border);
+  padding: 7px 12px; font: 550 13px/1.35 var(--sans); cursor: pointer; color: var(--text);
+  border-radius: 7px; background: var(--bg-card);
+}
+.gateway-panel button:disabled { opacity: .5; cursor: default; }
+.gateway-panel button:enabled:hover { border-color: var(--accent); color: var(--accent); }
+.gateway-panel button.gw-primary { background: var(--accent); color: var(--bg); }
+.gateway-panel button.gw-primary:enabled:hover { color: var(--bg); filter: brightness(1.09); }
+.gw-nav { margin: 14px 0 24px; border-bottom: 1px solid var(--border); gap: 18px; }
+.gw-nav button { border: 0; border-bottom: 2px solid transparent; background: none; color: var(--text-dim); padding: 12px 4px; border-radius: 0; }
+.gw-nav button[aria-current] { color: var(--accent); border-color: currentColor; }
+.gw-demo, .gw-box, .gateway-panel [role="status"], .gateway-panel [role="alert"], .gateway-panel .gw-warning {
+  margin: 12px 0; padding: 18px 20px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-card);
+}
+.gw-demo { margin-bottom: 24px; background: color-mix(in srgb, var(--accent) 8%, var(--bg-card)); border-color: color-mix(in srgb, var(--accent) 25%, transparent); }
+.gw-demo strong, .gw-demo button, .gw-index { color: var(--accent); }
+.gw-demo p { margin-top: 4px; }
+.gateway-panel [role="alert"], .gateway-panel .gw-warning { color: var(--amber); background: var(--warning-bg); }
+.gateway-panel [role="status"] { color: var(--green); }
+.gw-chip, .gw-index { display: inline-block; margin-left: 6px; padding: 3px 9px; color: var(--accent); border-radius: 6px; background: var(--accent-soft); font: 500 12px var(--sans); vertical-align: middle; letter-spacing: normal; }
+.gw-index { margin: 0 9px 0 0; }
+.gw-counts { color: var(--text-dim); gap: 8px; font-size: 13px; }
+.gw-counts svg { color: var(--green); }
+.gw-counts span { padding-left: 12px; margin-left: 6px; border-left: 1px solid var(--border); }
+.gateway-rule { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 36px; align-items: center; }
+.gateway-rule p, .gateway-weight span { font-size: 13px; color: var(--text-dim); }
+.gateway-weight progress {
+  display: block; width: 100%; height: 7px; border: none; border-radius: 6px; background: var(--bg-hover);
+  margin: 6px 0 12px; accent-color: var(--accent); overflow: hidden;
+}
+.gateway-weight progress::-webkit-progress-bar { background: var(--bg-hover); }
+.gateway-weight progress::-webkit-progress-value { background: var(--accent); border-radius: 6px; }
+.gw-box li { margin-block: 7px; }
+.gw-box ol, .gw-box ul { padding-left: 20px; }
+.gateway-panel fieldset { padding: 0; margin: 0; border: none; min-width: 0; }
+.gateway-panel label { display: grid; gap: 5px; font-size: 13px; font-weight: 550; min-width: 0; }
+.gateway-panel input:not([type=checkbox]), .gateway-panel select {
+  padding: 9px 10px; font: 400 14px var(--sans); min-width: 0; width: 100%;
+  border: 1px solid var(--border-control); border-radius: 6px; color: var(--text); background: var(--bg-input);
+}
+.gw-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 20px; margin: 14px 0; }
+.gw-grid .gw-box { margin: 0; }
+.gateway-panel .gw-inline { display: flex; align-items: center; gap: 8px; }
+.gw-test output { display: block; color: var(--accent); }
+.gw-target { display: grid; grid-template-columns: minmax(0, 1fr) 110px 72px 42px; gap: 12px; align-items: end; margin-bottom: 12px; }
+.gw-target output { align-self: end; line-height: 36px; color: var(--accent); }
+.gw-footer, .gw-fallback, .gw-secret, .gw-secret button { margin-top: 18px; }
+.gw-editor, .gw-rule-name { scroll-margin-top: 20px; }
+.gw-editor h3:focus { outline: none; }
+.gw-editor { max-width: 880px; margin-top: 24px; }
+.gw-editor .gw-rule-name { color: var(--accent); font-weight: 600; border: none; padding-left: 0; font-size: 15px; }
+@media (max-width: 900px) {
+  .gateway-rule { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .gw-nav { gap: 10px; }
+  .gw-nav button { padding: 10px 2px; }
+}
+@media (max-width: 640px) {
+  .gateway-panel h2.page-title { font-size: 23px; }
+  .gw-nav { display: grid; grid-template-columns: auto auto; gap: 4px 12px; }
+  .gw-nav button { font-size: 12px; }
+  .gw-grid { grid-template-columns: minmax(0,1fr); }
+  .gw-target { grid-template-columns: minmax(0,1fr) 70px 42px; gap: 8px; }
+  .gw-target label:first-child { grid-column: 1 / -1; }
+  .gw-box, .gw-demo { padding: 14px; }
+  .gw-counts span { padding: 0; margin: 0; border: 0; }
+  .gw-actions { gap: 6px; }
+  .gateway-panel button { padding: 8px; }
+}

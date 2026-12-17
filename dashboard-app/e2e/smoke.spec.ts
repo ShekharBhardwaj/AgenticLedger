@@ -1217,7 +1217,7 @@ test("cost optimization ranks saved trials, estimates savings and opens the exac
   expect(posts).toEqual([]);
 });
 
-test("gateway shows the traffic split and a simulated fallback in Settings", async ({ page, request }) => {
+test("the original Settings link still opens gateway traffic and simulated fallback results", async ({ page, request }) => {
   const host = "http://127.0.0.1:8100";
   const question = { role: "user", content: "Where is my order 5183? Will it arrive on Friday?" };
   const data = { model: "support-auto", messages: [question], tools: [{ type: "function",
@@ -1457,4 +1457,123 @@ test("Savings refreshes a pending comparison and keeps the user's filter", async
   await page.getByRole("button", { name: "Clear filters" }).click();
   await expect(page.getByText("Comparison finished")).toBeVisible();
   expect(reads).toBe(2);
+});
+
+test("Gateway previews request conditions and runs the simulated fallback", async ({ page }) => {
+  const requests: string[] = [];
+  page.on("request", r => { if (r.url().endsWith("/v1/chat/completions")) requests.push(r.url()); });
+  await page.goto("http://127.0.0.1:8100/app#/runs");
+  await page.getByRole("button", { name: "Gateway", exact: true }).click();
+  await expect(page).toHaveURL(/#\/gateway$/);
+  await page.getByRole("button", { name: "Preview request" }).click();
+  const result = page.locator(".gw-test output");
+  await expect(result).toContainText("Rule 1");
+  await page.getByLabel("Includes tools").uncheck();
+  await expect(result).toContainText("Rule 2");
+  await expect(result).toContainText("demo-balanced 75%");
+  await page.getByLabel("Requested model").fill("unknown");
+  await expect(result).toContainText("No matching rule");
+  expect(requests).toHaveLength(0);
+  await page.getByRole("button", { name: "Run demo request" }).click();
+  await expect(page.getByText(/demo-original responded after 2 attempts/)).toBeVisible();
+  expect(requests).toHaveLength(1);
+  await page.getByRole("button", { name: "Test traffic split" }).click();
+  await expect(page.getByText(/Four simulated replies/)).toContainText("demo-balanced × 3");
+  await expect(page.getByText(/Four simulated replies/)).toContainText("demo-original × 1");
+  expect(requests).toHaveLength(5);
+  await page.getByRole("button", { name: "Providers & models" }).click();
+  await expect(page.getByText("demo-balanced", { exact: true })).toBeVisible();
+  await page.getByRole("link", { name: /Policy settings/ }).click();
+  await expect(page.getByLabel("Find a setting")).toHaveValue("policy");
+  await expect(page.getByText("allowed models", { exact: true })).toBeVisible();
+});
+
+test("Gateway validates weights, publishes live and restores previous versions without a restart", async ({ page }) => {
+  const host = "http://127.0.0.1:8100";
+  await page.goto(host + "/app#/gateway");
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  const current = async () => (await (await page.request.get(host + "/api/gateway")).json()).version;
+  const version = await current();
+  try {
+    await button("Edit rule 2").click();
+    await page.getByLabel("Target model 1").fill("demo-original");
+    await button("Review changes").click();
+    await expect(page.getByRole("alert")).toContainText("duplicate target");
+    await page.getByLabel("Target model 1").fill("demo-balanced");
+    await page.getByLabel("Weight", { exact: true }).first().fill("1");
+    await button("Review changes").click();
+    await expect(page.getByText(/demo-balanced 50%, demo-original 50%/)).toBeVisible();
+    await page.getByText("Preview a request against these changes").click();
+    await page.getByLabel("Includes tools").uncheck();
+    await expect(page.locator(".gw-test output")).toContainText("50%");
+    expect(await current()).toBe(version);
+    await button("Publish version " + (version + 1)).click();
+    await expect(page.getByText("50% target", { exact: false }).first()).toBeVisible();
+    await page.reload();
+    await expect(page.getByText("50% target", { exact: false }).first()).toBeVisible();
+    await button("Test traffic split").click();
+    await expect(page.getByText(/Four simulated replies/)).toContainText("demo-balanced × 2");
+    await expect(page.getByText(/Four simulated replies/)).toContainText("demo-original × 2");
+    await button("Add route").click();
+    await page.getByLabel("Requested model or alias").fill("test-route");
+    await page.getByLabel("Target model 1").fill("demo-balanced");
+    await button("Review changes").click();
+    await button("Publish version " + (version + 2)).click();
+    await expect(page.locator(".gateway-rule").filter({ hasText: "test-route" })).toBeVisible();
+    await button("History").click();
+    await button("Restore version " + (version + 1)).click();
+    await button("Review changes").click();
+    await button("Publish version " + (version + 3)).click();
+    await expect(page.locator(".gateway-rule")).toHaveCount(2);
+    await button("History").click();
+    await button("Restore startup").click();
+    await button("Review changes").click();
+    await button("Publish version " + (version + 4)).click();
+    await expect(page.getByText(/75% target/)).toBeVisible();
+  } finally {
+    const report = await (await page.request.get(host + "/api/gateway")).json();
+    if (!report.startup) await page.request.post(host + "/api/gateway/publish", {
+      data: { version: report.version, restore: 0 },
+    });
+  }
+});
+
+test("Gateway creates and revokes a scoped team key without persisting the secret", async ({ page }) => {
+  await page.goto("/app#/gateway");
+  await expect(page.getByRole("button", { name: "Run demo request" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Team keys" }).click();
+  await page.getByLabel("Team name").fill("phase15-browser");
+  await page.getByLabel(/Daily budget in USD/).fill("25");
+  await page.getByLabel(/Allowed models/).fill("support-auto,demo-*");
+  await page.getByRole("button", { name: "Issue team key" }).click();
+  const input = page.getByLabel(/Save this team key/);
+  const secret = await input.inputValue();
+  expect(secret.length).toBeGreaterThan(12);
+  expect(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]))).not.toContain(secret);
+  await page.getByRole("button", { name: "Hide key" }).click();
+  await expect(input).toHaveCount(0);
+  const row = page.locator(".gw-box").filter({ hasText: "phase15-browser" });
+  await expect(row).toContainText("$25 per day");
+  await expect(row).toContainText("demo-*");
+  page.once("dialog", dialog => dialog.accept());
+  await row.getByRole("button", { name: "Revoke" }).click();
+  await expect(row).toHaveCount(0);
+  const check = await page.request.post("/v1/chat/completions", {
+    headers: { "x-agenticledger-ingest-key": secret }, data: { model: "support-auto", messages: [] },
+  });
+  expect(check.status()).toBe(403);
+});
+
+test("Gateway fits a small screen and explains shadowed rules before publishing", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 740 });
+  await page.goto("http://127.0.0.1:8100/app#/gateway");
+  const panel = page.getByRole("region", { name: "Intelligent gateway" });
+  await panel.getByRole("button", { name: "Edit rule 2" }).click();
+  expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  await panel.getByRole("button", { name: "Move rule 2 up" }).click();
+  await panel.getByRole("button", { name: "Review changes" }).click();
+  await expect(panel).toContainText("Rule 2 is unreachable");
+  await expect(panel.getByRole("button", { name: /Publish version/ })).toBeDisabled();
+  await panel.getByRole("button", { name: "Cancel" }).click();
+  await expect(panel.locator(".gateway-rule").first()).toContainText("With tools");
 });

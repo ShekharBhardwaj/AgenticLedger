@@ -25,8 +25,9 @@ const PAGES: Array<{ label: string; tab: string; keywords?: string }> = [
   { label: "Evaluations", tab: "evaluations", keywords: "datasets replay compare models" },
   { label: "Savings", tab: savingsUrl, keywords: "cost optimization" },
   { label: "Reports", tab: "reports" },
+  { label: "Gateway", tab: "gateway", keywords: "routing routes fallback load balancing providers models team keys traffic policy rollback" },
   { label: "Dashboard guide", tab: "guide", keywords: "help getting started" },
-  ...settingsTopics.map(topic => ({
+  ...settingsTopics.filter(topic => topic.href !== "#/gateway").map(topic => ({
     label: topic.path ? "Settings · " + topic.name : "Settings",
     tab: topic.href, keywords: topic.hint,
   })),

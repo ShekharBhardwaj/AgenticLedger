@@ -45,6 +45,7 @@ class Pool:
         self.credit = dict.fromkeys(rule["targets"], 0)
         self.attempts = Counter()
         self.stats = Counter()
+        self.active = True
 
     def matches(self, provider, model, size, tools):
         r = self.rule
@@ -115,13 +116,35 @@ class Gateway:
         if not isinstance(config, dict) or config.keys() - {"routes", "cache"}:
             raise ValueError("Gateway configuration accepts routes and cache only.")
         routes = config.get("routes", [])
+        self.retired = Counter()
+        self.pools = self.compile(routes, cache_configured="cache" in config)
+        self.cache = SemanticCache(config["cache"]) if "cache" in config else None
+        self.allow_cache = allow_cache
+
+    @staticmethod
+    def compile(routes, *, cache_configured):
         if not isinstance(routes, list) or len(routes) > 128:
             raise ValueError("Gateway routes must be a list of at most 128 rules.")
-        self.pools = [Pool(rule) for rule in routes]
-        self.cache = SemanticCache(config["cache"]) if "cache" in config else None
-        if any(p.rule.get("semantic_cache") for p in self.pools) and not self.cache:
-            raise ValueError("Configure a local gateway cache before enabling semantic_cache.")
-        self.allow_cache = allow_cache
+        pools = []
+        for index, rule in enumerate(routes, 1):
+            try:
+                pool = Pool(rule)
+                if rule.get("semantic_cache") and not cache_configured:
+                    raise ValueError("Configure a local gateway cache before enabling semantic_cache.")
+            except ValueError as exc:
+                raise ValueError(f"Rule {index}. {exc}") from exc
+            pools.append(pool)
+        return pools
+
+    def activate(self, pools):
+        # Plans already dispatched retain their original pool and fallback order.
+        for pool in self.pools:
+            self.retired.update(pool.stats)
+            # In-flight requests may still record attempts after publication.
+            pool.stats = self.retired
+            pool.active = False
+        self.clear()
+        self.pools = pools
 
     def plan(self, path, body, size):
         if path not in _PATHS or not body:
@@ -146,4 +169,4 @@ class Gateway:
         for field in ("requests", "fallbacks", "hits", "misses", "embedding_errors"):
             name = f"agenticledger_gateway_{field}_total"
             yield f"# TYPE {name} counter"
-            yield f"{name} {sum(p.stats[field] for p in self.pools)}"
+            yield f"{name} {self.retired[field] + sum(p.stats[field] for p in self.pools)}"

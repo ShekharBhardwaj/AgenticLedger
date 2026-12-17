@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { authStatus, AuthStatus, connectionStatus, health, shareInfo, shareQr, signOut, staleLinkKey, whoami, WhoAmI } from "./api";
-import { ListChecks, Search, TrendingDown } from "lucide-react";
+import { ListChecks, Route as RouteIcon, Search, TrendingDown } from "lucide-react";
 import { savingsUrl } from "./navigation";
 import Guide from "./views/Guide";
+import GatewayPanel from "./views/GatewayPanel";
 import EvaluationsView from "./views/EvaluationsView";
 import ReportsView from "./views/ReportsView";
 import RunsView from "./views/RunsView";
@@ -12,7 +13,7 @@ import { Icon } from "./LedgerVisuals";
 import { StopBanner } from "./StopControls";
 import CommandPalette from "./CommandPalette";
 
-type Tab = "runs" | "sessions" | "evaluations" | "reports" | "settings" | "guide";
+type Tab = "runs" | "sessions" | "evaluations" | "reports" | "settings" | "guide" | "gateway";
 
 /** The approved geometric mark, shared with agentic-ledger.dev. */
 function Logo() {
@@ -265,6 +266,7 @@ function parseRoute(): Route {
              callId: kind === "calls" && sub ? decodeURIComponent(sub) : undefined };
   }
   if (head === "evaluations") return { tab: "evaluations" };
+  if (head === "gateway" || (head === "settings" && id === "gateway")) return { tab: "gateway" };
   if (head === "guide") return { tab: "guide" };
   if (head === "reports") return { tab: "reports" };
   if (head === "settings") return { tab: "settings" };
@@ -413,6 +415,10 @@ export default function App() {
           <button className={`tab ${tab === "reports" ? "active" : ""}`} aria-current={tab === "reports" ? "page" : undefined} onClick={() => setTab("reports")}>
             <Icon name="reports" />Reports
           </button>
+          <button className={`tab ${tab === "gateway" ? "active" : ""}`} aria-current={tab === "gateway" ? "page" : undefined}
+                  onClick={() => setTab("gateway")}>
+            <RouteIcon size={16} aria-hidden />Gateway
+          </button>
         </nav>
         <span className="spacer" />
         <button className="palette-open" onClick={() => setPaletteOpen(true)}
@@ -449,6 +455,8 @@ export default function App() {
         <ReportsView />
       ) : tab === "settings" ? (
         <SettingsView route={route} />
+      ) : tab === "gateway" ? (
+        <GatewayPanel />
       ) : tab === "guide" ? (
         <Guide demo={demo} />
       ) : (

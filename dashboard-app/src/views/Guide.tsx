@@ -47,7 +47,7 @@ export default function Guide({ demo }: { demo?: string }) {
       <h3>Which checks should I use?</h3>
       <p>Start with a saved comparison. Matching the original tells you what changed. To judge correctness, use the facts you know. For a delivery reply, check the phrase “Friday”. For a structured response, enter <code>{'{"status":"delivered"}'}</code> in the JSON field. Leave unrelated fields empty. Require tools only when the task needs them.</p>
       <h3>Where do I find more?</h3>
-      <p><a href="#/reports">Reports</a> shows recorded spending. <a href={savingsUrl}>Savings</a> estimates potential reductions. Admins can review <a href="#/settings/agents">agent permissions</a>, <a href="#/settings/governance">approvals</a> and <a href="#/settings/gateway">routing</a> in Settings.</p>
+      <p><a href="#/reports">Reports</a> shows recorded spending. <a href={savingsUrl}>Savings</a> estimates potential reductions. Admins can review <a href="#/settings/agents">agent permissions</a>, <a href="#/settings/governance">approvals</a> and <a href="#/gateway">Gateway routing</a>.</p>
       <p>Use ⌘K or Ctrl K to find pages, traces and calls. Try <code>agent:support</code> or search for “approvals”.</p>
     </article>
   </div>;

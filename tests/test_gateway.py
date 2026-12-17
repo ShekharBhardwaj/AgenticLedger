@@ -258,3 +258,109 @@ def test_real_local_embedding_transport_and_expiration(proxy):
         finally:
             server.shutdown()
             thread.join(3)
+
+
+def test_review_publish_and_restore_live(proxy):
+    client = proxy(handler=_answer, gateway_config=CONFIG)
+    draft = {"version": 0, "routes": [dict(RULE, targets={"gpt-4.1-mini": 3, "gpt-4o-mini": 1})]}
+    preview = client.post("/api/gateway/preview", json=draft)
+    assert preview.json() == {"routes": draft["routes"], "warnings": []}
+    assert not client.upstream.requests
+    assert client.get("/api/gateway").json()["version"] == 0
+    assert client.post("/api/gateway/publish", json=draft).json() == {"version": 1}
+    assert client.post("/api/gateway/publish", json=draft).status_code == 409
+    actual = [_call(client).json()["model"] for _ in range(4)]
+    assert Counter(actual) == draft["routes"][0]["targets"]
+    assert client.post("/api/gateway/publish", json={"version": 1, "restore": 0}).is_success
+    assert _call(client).json()["model"] == "gpt-4o-mini"
+    assert client.get("/api/gateway").json()["startup"]
+    restore = {"version": 2, "restore": 1}
+    assert client.post("/api/gateway/preview", json=restore).json()["routes"] == draft["routes"]
+    assert client.post("/api/gateway/publish", json=restore).is_success
+    assert _call(client).json()["model"] == "gpt-4.1-mini"
+    assert "agenticledger_gateway_requests_total 6" in client.get("/metrics").text
+    history = client.get("/api/gateway/history").json()
+    assert [item["restored_from"] for item in history] == [1, 0, None]
+    assert [row["target"] for row in client.get("/api/audit?action=gateway_publish").json()] == ["3", "2", "1"]
+
+
+def test_live_gateway_durable_and_concurrent_writers(proxy, tmp_path):
+    dsn = "sqlite:///" + str(tmp_path / "gateway.db")
+    a, b = proxy(dsn=dsn), proxy(dsn=dsn)
+    assert a.post("/api/gateway/publish", json=dict(CONFIG, version=0)).is_success
+    assert b.post("/api/gateway/publish", json=dict(routes=[], version=0)).status_code == 409
+    c = proxy(dsn=dsn, handler=_answer)
+    assert _call(c).json()["model"] == "gpt-4o-mini"
+    assert c.post("/api/gateway/publish", json=dict(restore=0, version=1)).is_success
+    d = proxy(dsn=dsn, gateway_config={"routes": [dict(RULE, targets={"new": 1})]})
+    assert d.get("/api/gateway").json()["routes"][0]["rule"]["targets"] == {"new": 1}
+
+
+def test_live_gateway_refuses_unaudited_changes(proxy, monkeypatch):
+    client = proxy(gateway_config=CONFIG)
+
+    async def unavailable(*args, **kwargs):
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr(client.app.state.store, "add_audit", unavailable)
+    assert client.post("/api/gateway/publish", json=dict(version=0, routes=[])).status_code == 503
+    assert client.get("/api/gateway/history").json() == []
+    assert client.get("/api/gateway").json()["routes"][0]["rule"] == RULE
+
+
+def test_gateway_draft_limits_and_policy(proxy):
+    client = proxy(policy=Policy.from_values(deny_models="blocked"))
+    for body in (dict(routes=[RULE, RULE]), dict(routes=[dict(RULE, fallbacks=["blocked"])]),
+                 dict(routes=[dict(RULE, targets={"blocked": 1})])):
+        draft = dict(version=0, **body)
+        assert client.post("/api/gateway/preview", json=draft).json()["warnings"]
+        assert client.post("/api/gateway/publish", json=draft).status_code == 400
+    for body in (dict(routes=None), dict(routes=[dict(RULE, semantic_cache=True)]),
+                 dict(restore=False), dict(restore=10), dict(routes=[RULE], url="new"),
+                 dict(routes=[dict(RULE, targets={"model": 0})])):
+        assert client.post("/api/gateway/publish", json=dict(version=0, **body)).status_code == 400
+    assert client.post("/api/gateway/publish", content='{"version":0,"routes":[]}').status_code == 415
+    assert client.post("/api/gateway/preview", content='{"version":0,"routes":[],"routes":[]}',
+                       headers={"content-type": "application/json"}).status_code == 400
+    assert client.get("/api/gateway/history").json() == []
+
+
+def test_gateway_management_requires_admin(proxy, monkeypatch):
+    monkeypatch.setenv("AGENTICLEDGER_API_KEY", "master")
+    client = proxy()
+    key = client.post("/api/tokens", json=dict(name="test", role="editor"),
+                      headers={"x-agenticledger-api-key": "master"}).json()["token"]
+    for url in ("preview", "publish", "history"):
+        method = "GET" if url == "history" else "POST"
+        path = f"/api/gateway/{url}"
+        assert client.request(method, path).status_code == 401
+        assert client.request(method, path, headers={"authorization": f"Bearer {key}"}).status_code == 403
+
+
+def test_publishing_invalidates_cached_replies(proxy, embeddings):
+    client = proxy(gateway_config=CACHE, handler=_answer)
+    assert _call(client).headers["x-agenticledger-cache"] == "miss"
+    assert client.get("/api/gateway").json()["entries"] == 1
+    assert client.post("/api/gateway/publish", json={"version": 0, "routes": []}).is_success
+    assert client.get("/api/gateway").json()["entries"] == 0
+
+
+def test_previous_plan_keeps_fallback_and_metrics_on_publish():
+    gateway = Gateway(CONFIG, allow_cache=False)
+    plan = gateway.plan("v1/chat/completions", {"model": "desk"}, 100)
+    plan.pool.stats["requests"] += 1
+    gateway.activate([])
+    assert plan.models == ["gpt-4o-mini", "gpt-4o"]
+    assert not plan.pool.active
+    assert not gateway.plan("v1/chat/completions", {"model": "desk"}, 100)
+    plan.pool.stats["fallbacks"] += 1
+    assert "agenticledger_gateway_fallbacks_total 1" in list(gateway.metrics())
+    assert "agenticledger_gateway_requests_total 1" in list(gateway.metrics())
+
+
+def test_publishing_requires_enabled_audit(proxy):
+    client = proxy(gateway_config=CONFIG, audit_enabled=False)
+    assert not client.get("/api/gateway").json()["audit_enabled"]
+    assert client.post("/api/gateway/publish", json=dict(version=0, routes=[])).status_code == 503
+    assert client.get("/api/gateway/history").json() == []
+    assert client.get("/api/gateway").json()["version"] == 0

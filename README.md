@@ -146,7 +146,9 @@ Open the [dashboard](http://127.0.0.1:8000/app) on your running proxy. It update
 | Test answers against known facts | **Evaluations** → [verify cases and replay a dataset](docs/evaluation-datasets.md) |
 | Find a cheaper model that passes my checks | **Savings** → [estimate a trial](docs/cost-optimization.md) |
 | Understand recorded costs by model, project or team | **Reports** |
-| Check access, approvals, routing or configuration | **Settings** → [choose a section](docs/dashboard.md#manage-the-ledger) |
+| Split traffic, add fallbacks or roll back a change | **Gateway** → [try the routing demo](docs/intelligent-gateway.md#try-the-simulated-support-desk) |
+| Issue a team key and set its spending limit | **Gateway** → **Team keys** |
+| Check access, approvals or configuration | **Settings** → [choose a section](docs/dashboard.md#manage-the-ledger) |
 
 Press **⌘K** or **Ctrl+K** to find pages, runs, traces, agents and recorded calls. Try `approvals`, `project:demo model:sonnet timeout` or `run:nightly agent:planner`.
 
@@ -488,7 +490,10 @@ Beside the model calls, a session can carry the agent's own record: `agenticledg
 | `GET` | `/api/governance` | Active policies, shared daily totals and approvals for fleet administrators |
 | `POST` | `/api/governance/approvals/{id}` | Approve one retry or reject with a reason |
 | `GET` | `/api/governance/report` | Audit event counts by role and action over 1–90 days |
-| `GET` | `/api/gateway` | Active model rules, attempts and worker cache statistics for fleet administrators |
+| `GET` | `/api/gateway` | Active version, model rules, fleet policy, attempts and worker cache statistics for fleet administrators |
+| `POST` | `/api/gateway/preview` | [Validate a draft or restoration](docs/intelligent-gateway.md#routing-api) without dispatching model requests |
+| `POST` | `/api/gateway/publish` | Publish an audited routing revision to the active proxy |
+| `GET` | `/api/gateway/history` | Read the 50 most recent routing revisions |
 | `DELETE` | `/api/gateway/cache` | Clear this worker's semantic cache as a fleet administrator |
 | `GET` | `/api/settings` | What the proxy is running with (admin; secrets masked), each row with the config key that sets it and its choices |
 | `GET` / `PUT` | `/api/config` | The config file in effect and its values (secrets masked); `PUT {key, value}` writes one key (`null` clears), audited, applied on restart (admin) |

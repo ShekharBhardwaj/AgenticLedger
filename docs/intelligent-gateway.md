@@ -7,9 +7,47 @@ never activates a route. Review the evidence and choose the traffic share.
 
 ## Try the simulated support desk
 
-[Start the local demo](replay-evaluation.md#try-the-support-desk-demo). Open
-[Settings → Gateway](http://127.0.0.1:8097/app#/settings/gateway).
-Send the following request once. The demo provider rejects the first model
+**Goal** — Keep answering customers when a model is busy, then test a
+cheaper model on a share of the traffic. You can do the entire exercise
+in your browser. No provider key or paid model requests are needed.
+
+[Start the temporary support desk](dashboard.md#try-the-support-desk-demo),
+then open [Gateway](http://127.0.0.1:8097/app#/gateway). Check for the
+**Demo · simulated models** badge. The two rules use the same alias,
+`support-auto`. The first matching rule handles the request.
+
+| What you want to test | What to do | Expected result with the initial rules |
+| --- | --- | --- |
+| What happens if a model is busy? | Choose **Run demo request** once. | Rule 1 tries `demo-busy`, gets HTTP 429 and falls back to `demo-original`. One request took two attempts. No order tool runs. |
+| How does the gateway choose a rule? | Choose **Preview request**. Keep OpenAI and `support-auto`. Toggle **Includes tools**. | With tools, rule 1 wins. Without tools, rule 2 wins. The counters stay unchanged. |
+| Does the configured split work? | Choose **Test traffic split**. | Four simulated replies use rule 2. Three come from `demo-balanced` and one from `demo-original`. |
+
+![The Gateway screen after one order lookup. The first rule shows one fallback attempt and the second shows a 75 and 25 percent split.](gateway-routes.png)
+
+### Change the split and undo it
+
+1. Choose **Edit** on the second rule. Keep the two target model names.
+2. Change the first weight from `3` to `1`. Leave the other weight at `1`.
+   Both targets should show 50%. Weights describe relative shares.
+3. Choose **Review changes**. Expand **Preview a request against these
+   changes** and clear **Includes tools**. You should see rule 2 and the
+   proposed 50/50 split. The live rule is still 75/25.
+4. Choose **Publish version 1** on a fresh demo. Choose **Test traffic split**
+   again. You should see two replies from each model.
+5. Open **History → Restore startup → Review changes**. Confirm that the
+   proposed second rule is 75/25 before choosing **Publish version 2**.
+   Both revisions remain in history.
+
+![The review screen shows the proposed 50/50 split and the rule selected for a request without tools.](gateway-review.png)
+
+If your version numbers differ, use the next number shown. You can start
+over with a new temporary demo. The demo buttons appear only on the
+simulated server. Regular dashboards offer **Preview request** without
+dispatching a model call.
+
+### Optional command line test
+
+With the initial rules active, send the following request once. The demo provider rejects the first model
 with HTTP 429. The gateway tries the configured fallback and returns the
 order lookup requested by the second model. No tool runs.
 
@@ -35,9 +73,112 @@ done
 Choose **Refresh gateway**. With no other traffic, three additional attempts
 go to demo-balanced and one to demo-original. The demo leaves caching off.
 
+## Set up a route for your application
+
+Open **Gateway** with fleet administrator access. On a default local
+installation the [Gateway page](http://127.0.0.1:8000/app#/gateway) is
+on port 8000. Existing **Settings → Gateway** links open the same page.
+
+1. **Providers & models** shows the provider formats and targets referenced
+   by your rules. Check the upstream and fleet policies. Confirm model IDs,
+   tool capabilities, prices and availability with the provider.
+2. Under **Routes**, choose **Add route**. Select the API format the client
+   uses. Enter the requested model or an alias such as `support-auto`.
+   Your application sends this name in the request's `model` field.
+3. Set the matching conditions. For example, choose **Without tools** and
+   enter `4096` bytes for a small-request trial. Leave the byte limit empty
+   for any size.
+4. Enter a primary model with weight `9`. Choose **Add target**, enter the
+   trial model and give it weight `1`. This assigns a 10% target share.
+   Optionally enter distinct fallback model IDs in retry order.
+5. Choose **Add rule** for a general rule with the same alias and provider,
+   any tool mode, no size limit and one primary model. Use the arrows to
+   put the general rule last. Without a match, the proxy forwards the
+   requested name unchanged. Providers may reject an unknown alias.
+6. Choose **Review changes**. Fix any unreachable rules or conflicts with
+   fleet policy. Preview representative requests with and without tools.
+   A routing preview cannot verify provider availability, credentials,
+   runtime budgets or team-specific permissions.
+7. Publish when ready. Send a controlled request from your application,
+   check **Routes** and inspect the trace. Provider charges can apply.
+   **Refresh every 5 seconds** updates traffic counts while the page is in use.
+
+## Publishing and rollback
+
+- Editing is local to the page. Leaving Gateway discards unsaved edits.
+  Review shows the complete proposed rule list and lets you expand the
+  current version for comparison. An empty list disables all routing rules.
+- A publish saves the rules and audit event in one transaction. Audit logging
+  must be enabled. The active proxy applies the new version to subsequent
+  routing decisions without a restart. Requests already assigned to a pool
+  keep their original model and fallback order.
+- A publish resets rule counters, weighted rotation and the local answer
+  cache. Process-wide gateway metrics continue accumulating until restart.
+- Published rules in SQLite or PostgreSQL take precedence over startup
+  routes on subsequent starts. The startup configuration still supplies
+  provider connections, credentials, fleet policy and the embedding service.
+  Keep cache configuration available while a published rule uses it.
+- **History** lists the latest 50 revisions. **Restore version** copies a
+  saved snapshot. **Restore startup** returns control to the current startup
+  rules. Both operations require review and create a new revision. Check
+  current policies, models and pricing before restoring an old version.
+- If another administrator publishes first, reload and reapply your changes
+  to their version. The ledger refuses stale updates. If a connection drops
+  during publication, check History before retrying.
+- Use [one active proxy](deployment.md) per ledger. A new active process
+  loads the saved revision at startup. Independently running workers do
+  not synchronize live changes.
+
+## Team keys and provider credentials
+
+In **Team keys**, choose a team name and expiration. Optionally limit the
+provider, allowed models and daily spend. Include the requested alias, targets
+and fallbacks in any allow list. Fleet restrictions still apply. Choose
+**Issue team key**, save it securely and select **Hide key**. The value
+disappears after one minute. **Revoke** disables the selected key immediately.
+
+Send a team key as `x-agenticledger-ingest-key` alongside the provider's
+usual credentials. It authorizes relay access and attributes spend to a team.
+It cannot sign in to the dashboard or authenticate with the model provider.
+Set `AGENTICLEDGER_INGEST_KEY` to require authentication on the relay.
+Otherwise callers can omit a team key. See [team budgets](../README.md#team-cards---one-proxy-many-teams)
+and the [deployment checklist](deployment.md).
+
+## Routing API
+
+Use fleet admin authentication and `Content-Type: application/json` for
+writes. Start with `GET /api/gateway`. Its `version` is the current revision.
+Each result in `routes` includes a `rule`, attempt counts and statistics.
+
+| Request | Result |
+| --- | --- |
+| `POST /api/gateway/preview` | Validate the entire proposed rule list and return warnings. No model calls or saved changes. |
+| `POST /api/gateway/publish` | Validate again, save and activate a new revision, and return its version. |
+| `GET /api/gateway/history` | Return the most recent revision numbers, dates, actors, rule counts and restoration sources. |
+
+Example draft for an initial revision in the simulator. This replaces the
+whole rule list if published. To edit one rule, include the other rules too.
+Send only rule objects in the array. Omit runtime statistics.
+
+```json
+{
+  "version": 0,
+  "routes": [
+    {"provider":"openai","model":"support-auto","tools":true,"targets":{"demo-busy":1},"fallbacks":["demo-original"]},
+    {"provider":"openai","model":"support-auto","targets":{"demo-balanced":1,"demo-original":1}}
+  ]
+}
+```
+
+Send the same payload to preview and publish. For a restoration, use
+`{"version":1,"restore":0}` to restore startup rules, or a positive saved
+revision as `restore`. HTTP 409 means your base version is stale. HTTP 503
+during a write can indicate unavailable audit logging. Requests are limited
+to 1 MiB and 128 rules.
+
 ## Configure a trial
 
-Add these rules to `agenticledger.toml`, substitute models available through
+For file-managed deployments, use startup routing. Add these rules to `agenticledger.toml`, substitute models available through
 your upstream, restart the ledger and request the model `support-auto`.
 The weights below send one in ten short, tool-free calls to the trial model.
 Check your model capabilities and prices before sending real traffic.
@@ -82,11 +223,11 @@ targets = { "gpt-4o" = 1 }
   Fleet and team policy must allow the requested name, selected model and
   fallbacks. Budget admission reserves the highest estimated cost in that
   sequence. The gateway checks for operator stops before retrying.
-- To roll back, send the original model name again or set its weight as the
+- To roll back file-managed routing, send the original model name again or set its weight as the
   only target and restart. Removing the rule while callers still use a
   synthetic alias forwards that alias unchanged.
 
-`AGENTICLEDGER_GATEWAY` accepts the gateway table as JSON and overrides
+For startup settings, `AGENTICLEDGER_GATEWAY` accepts the gateway table as JSON and overrides
 the file. For example, a single-model rule looks like this.
 
 ```json
@@ -151,7 +292,7 @@ Routed responses include `x-agenticledger-model`,
 `x-agenticledger-attempts` and `x-agenticledger-cache` (hit, miss or
 bypass). A hit has zero upstream generation attempts. Fleet administrators
 can inspect `GET /api/gateway` and clear this worker's cache with
-`DELETE /api/gateway/cache` from Settings. The latter is audited.
+`DELETE /api/gateway/cache` from **Gateway → Routes**. The latter is audited.
 `/metrics` includes aggregate `agenticledger_gateway_*` counters for
 routed requests, fallback attempts, hits, misses and embedding errors.
 Counters and rotation state reset on restart.

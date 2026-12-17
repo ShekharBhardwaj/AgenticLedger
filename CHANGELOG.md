@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Gateway
+- [Preview and publish routing changes](docs/intelligent-gateway.md) from the
+  dashboard. Adjust traffic shares and ordered fallbacks, then restore a
+  previous version without restarting the proxy.
+- Inspect provider formats, fleet policy and per-rule traffic. Issue and revoke
+  team keys. Try a simulated busy model and fallback in the support desk demo.
+- Published rules persist in the ledger database and override startup routes
+  until an administrator restores startup settings. Use one active proxy.
+
 ### Dashboard
 - Follow the [support desk walkthrough](docs/dashboard.md#try-the-support-desk-demo)
   from Runs, inspect a trace and compare models on three verified cases.

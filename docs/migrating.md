@@ -39,7 +39,7 @@ your instrumentation: see the OTel section of the README.
 |---|---|---|
 | Helicone custom properties | `x-agenticledger-*` headers | user, app, environment, agent name; all optional |
 | Helicone sessions | sessions | auto-detected for Claude Code and friends, header-set otherwise |
-| Helicone caching | your provider's caching | the ledger measures it (the cache audit) rather than proxying its own |
+| Helicone caching | your provider's caching | inspect provider cache usage and optionally enable [local semantic caching](intelligent-gateway.md#optional-semantic-caching) |
 | LangSmith project | project | bind an app id and sessions file themselves |
 | LangSmith trace / run tree | session, and its calls | reconstructed from the wire, no instrumentation |
 | LangSmith monitoring dashboards | Reports | spend per day, model mix, latency percentiles, cache savings |
@@ -61,12 +61,12 @@ your instrumentation: see the OTel section of the README.
 
 ## What you lose, honestly
 
-- **Evals and datasets.** LangSmith's eval suites, annotation queues,
-  and prompt playground have no equivalent here. If those are central
-  to your workflow, keep LangSmith for them; the tools coexist fine.
-- **Hosted team dashboards.** The ledger's dashboard runs where the
-  ledger runs. Team access is pairing links and team cards, not a
-  SaaS org with SSO (that posture is deliberately downstream).
+- **Evaluation workflows.** Use [datasets](evaluation-datasets.md) and
+  [replay checks](replay-evaluation.md) to test saved examples. Keep any
+  external annotation queues and prompt playgrounds you need.
+- **Hosted team dashboards.** Your team operates its own dashboard.
+  [Gateway team keys](intelligent-gateway.md#team-keys-and-provider-credentials)
+  authorize relay traffic. Dashboard access uses separate credentials.
 - **Cross-provider fallback and vendor-side caching.** The
   [intelligent gateway](intelligent-gateway.md) supports weighted model
   pools and fallbacks within the same upstream, plus an optional local

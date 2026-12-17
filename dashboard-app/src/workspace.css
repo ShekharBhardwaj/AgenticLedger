@@ -8,14 +8,14 @@
 .workspace-heading a:hover { text-decoration: underline; }
 .topbar .tab { padding-inline: 9px; }
 .palette-open svg, .settings-button span { display: none; }
-@media (min-width: 1370px) {
+@media (min-width: 1390px) {
   .settings-button { width: auto; padding-inline: 10px; gap: 7px; }
   .settings-button span { display: inline; }
 }
-@media (max-width: 1410px) {
+@media (max-width: 1460px) {
   .topbar .connection-label { display: none; }
 }
-@media (max-width: 1230px) {
+@media (max-width: 1280px) {
   .tabs { order: 4; width: 100%; border: none; padding: 0; }
   .tabs .tab { flex: 1; justify-content: center; }
 }
@@ -137,4 +137,9 @@ button.activity-row:hover { background: var(--bg-hover); }
   .overview .ls-metric { padding-inline: 7px; }
   .overview .ls-metric:first-child { padding-left: 0; }
   .overview .ls-metric:last-child { padding-right: 0; }
+}
+
+@media (max-width: 445px) {
+  .topbar .tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .topbar .tabs .tab { min-height: 31px; font-size: 12px; padding: 4px; }
 }

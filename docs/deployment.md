@@ -334,6 +334,13 @@ For failover, deploy a [tenant cluster](tenant-clusters.md) with one active
 replica and a standby per dedicated PostgreSQL database. The guide includes
 Kubernetes resources, isolation requirements and a staging handoff drill.
 
+[Gateway publications](intelligent-gateway.md#publishing-and-rollback) take
+effect on the active process. The database stores each revision with its audit
+entry. A newly started proxy loads the latest publication. Keep equivalent
+startup configuration on the standby, including any local embedding service.
+A database restore also restores routing history. Verify the active rules and
+provider destinations before admitting traffic.
+
 For standalone mode run **one replica** for consistent enforcement.
 [Shared budgets](enterprise-governance.md) coordinate reservations, approvals
 and audit writes across workers using the same database. Local budgets
