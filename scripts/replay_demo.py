@@ -19,7 +19,7 @@ from pathlib import Path
 import httpx2 as httpx
 import uvicorn
 
-RATES = {"demo-original": [3, 12], "demo-fast": [0.3, 1.2], "demo-balanced": [1.2, 4.8],
+RATES = {"demo-busy": [3, 12], "demo-original": [3, 12], "demo-fast": [0.3, 1.2], "demo-balanced": [1.2, 4.8],
          "demo-judge": [2, 6], "demo-embed": [0.5, 0]}
 CASES = {
     "returns-4821": (
@@ -188,7 +188,13 @@ def demo_app(dsn, url):
         dict(provider="openai", model="support-auto", targets={"demo-balanced": 3, "demo-original": 1}),
     ]
     app = create_app(upstream_url=url, dsn=dsn, replay_targets={"openai": target},
-                     gateway_config={"routes": routes})
+                     gateway_config={"routes": routes}, budget_daily=5,
+                     governance_config={"shared_budgets": True, "approval_minutes": 60, "rules": [
+                         dict(name="Review refund escalations", effect="approve",
+                              model="demo-original", agent_name="refund-review"),
+                         dict(name="Block unverified refund answers", effect="deny",
+                              model="demo-fast", agent_name="refund-review"),
+                     ]})
     startup = app.router.lifespan_context
 
     @asynccontextmanager

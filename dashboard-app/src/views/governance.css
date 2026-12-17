@@ -1,0 +1,15 @@
+.governance { font-size: 14px; line-height: 1.55; margin: 20px 0; overflow-wrap: anywhere; }
+.governance summary { color: var(--accent); cursor: pointer; padding: 6px 0; }
+.governance-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin: 8px 0; }
+.approval-review, .shared-spend {
+  border: 1px solid var(--border); background: var(--bg-card); padding: 16px;
+  border-radius: 10px; margin: 12px 0; font-variant-numeric: tabular-nums;
+}
+.shared-spend progress { width: 100%; accent-color: var(--accent); height: 9px; }
+.governance input, .governance select {
+  padding: 9px; color: var(--text); background: var(--bg-input); border: 1px solid var(--border-control);
+  border-radius: 6px; font: inherit;
+}
+.governance input { width: 100%; display: block; max-width: 580px; margin: 5px 0 12px; }
+.governance table { table-layout: fixed; }
+.governance [role=alert] { color: var(--red); }

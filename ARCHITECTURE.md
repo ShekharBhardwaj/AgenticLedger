@@ -47,6 +47,7 @@ flowchart LR
 
 | Module | Owns | Change it when |
 |---|---|---|
+| `proxy/governance.py`, `proxy/governance_store.py` | Policy matching, shared budget reservations, atomic approvals and audit writes | [Enterprise governance](docs/enterprise-governance.md) |
 | `proxy/gateway.py`, `proxy/gateway_cache.py` | Optional same-upstream model pools, ordered fallback and worker-local semantic reuse | [Gateway rules and lifecycle](docs/intelligent-gateway.md) |
 | `proxy/app.py` | HTTP surface: proxying, walls, every `/api` route | new endpoint, new enforcement |
 | `proxy/store.py` | persistence, two dialects behind one contract (`_pg_plain` keeps them identical) | schema, queries; always both dialects, CI runs the full suite on real Postgres |

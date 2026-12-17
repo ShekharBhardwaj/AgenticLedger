@@ -243,6 +243,16 @@ TEMPLATE = '''\
 # openai_url = "http://localhost:1234"
 # openai_key = "lm-studio"
 
+# Optional shared budgets and approval rules. See docs/enterprise-governance.md.
+# [governance]
+# shared_budgets = true
+# approval_minutes = 15
+# [[governance.rules]]
+# name = "Review production tools"
+# effect = "approve"
+# environment = "production"
+# tools = true
+
 # Optional model routing. See docs/intelligent-gateway.md for fallback and cache rules.
 # [[gateway.routes]]
 # provider = "openai"
@@ -283,9 +293,9 @@ def _file_values(path: Optional[Path]) -> dict[str, str]:
     except Exception as exc:
         raise SystemExit(f"Could not read {path}: {exc}") from None
     for section, keys in data.items():
-        if section == "gateway":
+        if section in ("gateway", "governance"):
             # Keep ordered rules and integer weights intact across restarts.
-            values["AGENTICLEDGER_GATEWAY"] = json.dumps(keys)
+            values["AGENTICLEDGER_" + section.upper()] = json.dumps(keys)
             continue
         if not isinstance(keys, dict):
             logger.warning("%s: top-level key %r ignored (expected a [section])", path, section)

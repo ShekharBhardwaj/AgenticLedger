@@ -21,10 +21,11 @@ Semantics, decided 2026-09-26:
   policy is stated on the settings page, and
   AGENTICLEDGER_BUDGET_UNPRICED=refuse turns such calls away instead.
 
-The ledger is per process (one replica). The platform cycle moves it to
-shared rows; the interface here stays.
+The default ledger is per process. Shared mode adds transactional leases
+in governance_store and signals their release through the same reservation.
 """
 
+import asyncio
 import json
 from dataclasses import dataclass, field
 from typing import Optional
@@ -47,6 +48,7 @@ class Reservation:
     amount: float
     keys: list[Key] = field(default_factory=list)
     released: bool = False
+    shared_done: Optional[asyncio.Event] = None
 
     def release(self) -> None:
         self.ledger.release(self)
@@ -97,6 +99,8 @@ class ReservationLedger:
         if reservation is None or reservation.released:
             return
         reservation.released = True
+        if reservation.shared_done:
+            reservation.shared_done.set()
         for key in reservation.keys:
             self._reading.pop(key, None)
             left = self.held(key) - reservation.amount

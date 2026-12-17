@@ -1232,3 +1232,46 @@ test("gateway shows the traffic split and a simulated fallback in Settings", asy
   await page.setViewportSize({ width: 360, height: 800 });
   expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
 });
+
+test("governance approves a refund retry once and exports the audit report", async ({ page, request }) => {
+  const host = "http://127.0.0.1:8100";
+  const url = host + "/v1/chat/completions";
+  const data = { model: "demo-original", messages: [
+    { role: "user", content: "My receipt for order 7332 shows $89 plus $6 shipping. How much was refunded?" },
+    { role: "assistant", content: "Shipping is nonrefundable." },
+  ] };
+  const headers = { "x-agenticledger-agent-name": "refund-review", "x-agenticledger-session-id": "approval-demo" };
+  const blocked = await request.post(url, { headers, data });
+  expect(blocked.status()).toBe(403);
+  const key = "x-agenticledger-approval-id";
+  const id = blocked.headers()[key];
+  expect(id).toBeTruthy();
+  await page.goto(host + "/app#/settings");
+  const panel = page.getByRole("region", { name: "Enterprise governance" });
+  await expect(panel).toContainText("Shared budgets");
+  const review = panel.getByRole("article").filter({ hasText: id });
+  await expect(review).toContainText("Review refund escalations");
+  await expect(review).toContainText("refund-review");
+  await expect(review).not.toContainText("My receipt");
+  const approve = review.getByRole("button", { name: "Approve once" });
+  await expect(approve).toBeDisabled();
+  await review.getByLabel("Decision reason").fill("Verified refund policy");
+  await approve.click();
+  await expect(panel.getByText(/Recent decisions/)).toBeVisible();
+  const retry = { ...headers, [key]: id };
+  const accepted = await request.post(url, { headers: retry, data });
+  expect(accepted.status()).toBe(200);
+  expect((await accepted.json()).choices[0].message.content).toContain("$89");
+  expect((await request.post(url, { headers: retry, data })).status()).toBe(403);
+  await panel.getByText("Refresh governance").click();
+  await panel.getByText(/Recent decisions/).click();
+  await expect(panel.getByText("used · demo-original")).toBeVisible();
+  await panel.getByText("Audit report").click();
+  await panel.getByText("Generate report").click();
+  await expect(panel.getByRole("table")).toContainText("approval_used");
+  const download = page.waitForEvent("download");
+  await panel.getByText("Download JSON").click();
+  expect((await download).suggestedFilename()).toBe("agenticledger-audit-7d.json");
+  await page.setViewportSize({ width: 360, height: 800 });
+  expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+});

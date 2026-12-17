@@ -92,6 +92,9 @@ from .evaluation import evaluate_replay
 from .export import build_export, render_html_report
 from .gateway import Gateway
 from .gateway_cache import cached_response
+from .governance import HEADER as APPROVAL_HEADER
+from .governance import Governance
+from .governance_store import Conflict as ApprovalConflict
 from .history import Cursor, History
 from .hooks_ingest import event_from_hook
 from .loops import (
@@ -191,6 +194,7 @@ _AL_HEADERS = {
     "x-agenticledger-iteration",
     "x-agenticledger-ingest-key",
     "x-agenticledger-cache",
+    APPROVAL_HEADER,
     "x-agenticledger-api-key",
 }
 
@@ -274,7 +278,8 @@ def _token_is_valid(row: dict) -> bool:
 _REFUSAL_REASONS = (
     "calls_stopped", "provider_not_allowed", "model_not_allowed",
     "rate_limit_exceeded", "loop_detected", "run_stopped",
-    "run_ceiling_reached", "budget_exceeded",
+    "run_ceiling_reached", "budget_exceeded", "policy_denied", "approval_required",
+    "approval_invalid", "budget_unavailable",
 )
 
 _STOP_HINT = "lift it from the dashboard banner or DELETE /api/stop"
@@ -395,6 +400,7 @@ def create_app(
     replay_targets: Optional[dict] = None,  # {"openai": {"url", "key"}, "anthropic": {...}}
     oidc_config: Optional[OIDCConfig] = None,   # sign in with an identity provider (0.16)
     gateway_config: Optional[dict | str] = None,
+    governance_config: Optional[dict | str] = None,
 ) -> FastAPI:
 
     broadcaster = _Broadcaster()
@@ -441,6 +447,7 @@ def create_app(
     # this many days. None = keep forever.
     _retention_days = retention_days
     _retention_interval = retention_interval_seconds
+    governance = Governance(governance_config, audit_enabled, budget_action)
     _audit_enabled = audit_enabled
     _audit_strict = bool(audit_strict)
     _audit_hmac_key = audit_hmac_key or None
@@ -596,6 +603,7 @@ def create_app(
         if pending_replays:
             await asyncio.gather(*pending_replays, return_exceptions=True)
         gateway.clear()
+        await governance.close()
         await app.state.store.close()
         await app.state.client.aclose()
         if app.state.client_anthropic is not None:
@@ -1118,7 +1126,7 @@ def create_app(
     async def _audit(
         principal: Optional[Principal], request: Request,
         action: str, target: Optional[str] = None, details: Optional[str] = None,
-        actor_source: Optional[str] = None,
+        actor_source: Optional[str] = None, *, change=None,
     ) -> None:
         """Record a sensitive access or mutation as a chained audit row.
 
@@ -1130,6 +1138,8 @@ def create_app(
         forwarded (stdout JSON lines, OTLP logs) as the external anchor.
         """
         if not _audit_enabled:
+            if change:
+                raise HTTPException(503, "Approvals require audit logging.")
             return
         entry = {
             "id": str(uuid.uuid4()),
@@ -1143,16 +1153,22 @@ def create_app(
             "client": _effective_client_host(request),
         }
         try:
-            stored = await app.state.store.add_audit(entry)
+            if change:
+                stored = await app.state.store.add_audit(entry, change=change)
+            else:
+                stored = await app.state.store.add_audit(entry)
+        except ApprovalConflict:
+            raise HTTPException(409, "Approval unavailable or already decided.") from None
         except Exception:
             app.state.audit_dropped += 1
             logger.warning("Audit write failed for %s %s",
                            _one_line(action), _one_line(target), exc_info=True)
-            if _audit_strict:
+            if _audit_strict or change:
                 raise HTTPException(
                     status_code=503,
-                    detail="The audit log is unavailable and AGENTICLEDGER_AUDIT_STRICT "
-                           "is on, so this action was refused.") from None
+                    detail=("The approval could not be audited. No change was made." if change else
+                            "The audit log is unavailable and AGENTICLEDGER_AUDIT_STRICT "
+                            "is on, so this action was refused.")) from None
             return
         if _audit_stdout:
             with suppress(Exception):
@@ -2272,6 +2288,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
 
         asyncio.get_running_loop().create_task(_later())
         return JSONResponse({"restarting": True})
+
+    governance.install(app, _require, _audit, _redactor, budget_daily)
 
     @app.get("/api/gateway")
     async def api_gateway(request: Request) -> JSONResponse:
@@ -3515,7 +3533,9 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         """The audit trail, newest first. Filter by action, actor, target
         (substring), since/until (unix seconds); page with before_seq (the
         smallest seq already seen). Rows carry seq, prev_hash, row_hash."""
-        await _require(request, ROLE_ADMIN)
+        principal = await _require(request, ROLE_ADMIN)
+        if principal.projects is not None:
+            raise HTTPException(403, "The audit trail requires fleet access.")
         entries = await request.app.state.store.list_audit(
             limit=max(1, min(limit, 1000)), action=action or None,
             actor=actor or None, target=target or None,
@@ -3529,6 +3549,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         key cannot re-chain) or a plain sha256 chain (catches edits, not a
         determined writer with database access)."""
         principal = await _require(request, ROLE_ADMIN)
+        if principal.projects is not None:
+            raise HTTPException(403, "The audit trail requires fleet access.")
         result = await request.app.state.store.verify_audit_chain()
         await _audit(principal, request, "verify_audit",
                      details=("ok" if result["ok"] else f"break at seq {result['first_break']}"))
@@ -4070,11 +4092,15 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         # capture, and normalization all need it, and coding-agent bodies can
         # be megabytes of context.
         body_json: Optional[dict] = None
-        if request.method == "POST" and body_bytes and (path in _CAPTURED_PATHS or providers.captures(path)):
-            with suppress(Exception):
+        if request.method == "POST" and (path in _CAPTURED_PATHS or providers.captures(path)):
+            with suppress(ValueError, RecursionError):
                 parsed = json.loads(body_bytes)
                 if isinstance(parsed, dict):
                     body_json = parsed
+            if body_json is None and (governance.rules or governance.shared) and path not in _COUNT_TOKENS_PATHS:
+                await _audit(None, request, "policy_denied", details="invalid request body", actor_source="ingest")
+                return JSONResponse({"error": {"type": "policy_denied", "message": "Expected a JSON object."}},
+                                    status_code=400)
 
         is_llm_path = body_json is not None
         is_count_tokens = is_llm_path and path in _COUNT_TOKENS_PATHS
@@ -4154,6 +4180,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         # The fleet-wide emergency stop: while engaged, every LLM call is
         # refused at the wall, recorded, and answered with who stopped it
         # and how to lift it. count_tokens stays free: it costs nothing.
+        stop_generation = request.app.state.stop_generation
         if is_llm_path and not is_count_tokens and request.app.state.calls_stopped:
             return await _file_refusal(
                 "calls_stopped", _stop_message(request.app.state.calls_stopped))
@@ -4206,7 +4233,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                     f"DELETE /api/sessions/{_sid}/loop-block",
                     status=429, headers={"Retry-After": "60"})
 
-        route = (gateway.plan(path, body_json, len(body_bytes), request.app.state.stop_generation)
+        route = (gateway.plan(path, body_json, len(body_bytes))
                  if gateway.pools else None)
         if route:
             # Every possible dispatch is governed, including a retry after a 429.
@@ -4235,7 +4262,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                        or budget_daily is not None or budget_user is not None
                        or team_budget is not None)
         if (is_llm_path and not is_count_tokens
-                and (_any_budget or request.app.state.run_ceilings)):
+                and (_any_budget or governance.shared or request.app.state.run_ceilings)):
             _estimate: Optional[float] = None
             unpriced = None
             if route:
@@ -4262,7 +4289,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         _stopped_run = meta.get("run_id")
         if (_stopped_run is None and is_llm_path and not is_count_tokens
                 and (request.app.state.stopped_runs
-                     or request.app.state.run_ceilings)):
+                     or governance.shared or request.app.state.run_ceilings)):
             with suppress(Exception):
                 _stopped_run = _attribution.resolve(
                     meta, normalize_request(body_json, path)).run_id
@@ -4271,7 +4298,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             if _stopped_run in request.app.state.stopped_runs:
                 reason = (f"calls under run '{_stopped_run}' are blocked by the "
                           "operator; allow them again from the dashboard")
-            elif _stopped_run in request.app.state.run_ceilings:
+            elif not governance.shared and _stopped_run in request.app.state.run_ceilings:
                 # The bill, before the bill: the run's own ceiling refuses
                 # the call while it would still cost nothing.
                 _spent = await _run_spent(request.app, _stopped_run)
@@ -4335,7 +4362,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         # Fail open: if the store is unavailable the agent must not be blocked.
         # Budget enforcement resumes automatically once the store recovers.
         _budget_warning: Optional[str] = None  # set in warn mode; carried into actual save
-        if is_llm_path and not is_count_tokens and _any_budget:
+        if is_llm_path and not is_count_tokens and _any_budget and not governance.shared:
             if unpriced_error:
                 # Policy, not arithmetic: refused (or warned) like a breach.
                 release_reservation(reservation)
@@ -4404,6 +4431,33 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                             "agent_name": meta.get("agent_name"),
                         }, key=f"budget_exceeded:{budget_error[:80]}", dedupe_seconds=600)
 
+        if is_llm_path and not is_count_tokens:
+            if governance.shared:
+                limits = [(kind, ref, cap) for kind, ref, cap in (
+                    ("session", meta.get("session_id"), budget_session),
+                    ("agent", meta.get("agent_name"), budget_agent),
+                    ("user", meta.get("user_id"), budget_user),
+                    ("team", team_name, team_budget),
+                    ("daily", "*", budget_daily),
+                ) if ref and cap is not None]
+                if _stopped_run:
+                    limits.append(("run", _stopped_run, None))
+                if limits:
+                    failed = await governance.reserve(request.app.state.store, limits, action_id, reservation,
+                                                      _estimate is None or unpriced)
+                    if failed == "unavailable":
+                        return await _file_refusal("budget_unavailable", "Shared budget unavailable.", status=503)
+                    if failed:
+                        await _audit(None, request, "shared_budget_block", failed, actor_source="ingest")
+                        return await _file_refusal(
+                            "run_ceiling_reached" if failed == "run" else "budget_exceeded",
+                            f"Shared {failed} budget has insufficient room or a model lacks a price.",
+                            status=budget_status)
+            if governance.rules or APPROVAL_HEADER in request.headers:
+                blocked = await governance.gate(request, body_json, path, meta, route, _audit, _file_refusal)
+                if blocked is not None:
+                    return blocked
+
         forward_headers = {
             k: v for k, v in request.headers.items()
             if k.lower() not in ("host", "content-length", "transfer-encoding",
@@ -4419,12 +4473,12 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
 
         def stopped():
             state = request.app.state
-            return (state.calls_stopped or state.stop_generation != route.generation
+            return (state.calls_stopped or state.stop_generation != stop_generation
                     or (_stopped_run and _stopped_run in state.stopped_runs))
 
+        if is_llm_path and not is_count_tokens and stopped():
+            return await _file_refusal("calls_stopped", "Dispatch stopped by operator.")
         if route:
-            if stopped():
-                return await _file_refusal("calls_stopped", "Gateway dispatch stopped by operator.")
             route.pool.stats["requests"] += 1
 
         if is_streaming:
@@ -5025,7 +5079,7 @@ def _response_headers(
 ) -> dict:
     # httpx decodes the body. Starlette recomputes its length for buffered
     # responses and leaves it unset for streams.
-    strip = {"content-encoding", "transfer-encoding", "x-agenticledger-model",
+    strip = {"content-encoding", "transfer-encoding", APPROVAL_HEADER, "x-agenticledger-model",
              "x-agenticledger-attempts", "x-agenticledger-cache"}
     if "content-encoding" in upstream_headers:
         strip.add("content-length")

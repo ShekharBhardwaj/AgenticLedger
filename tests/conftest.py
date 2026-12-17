@@ -209,7 +209,7 @@ async def store() -> Store:
 #     AGENTICLEDGER_TEST_FULL_PG_DSN=postgresql://postgres:postgres@127.0.0.1:5433/agenticledger_test pytest
 
 _FULL_PG_DSN = os.environ.get("AGENTICLEDGER_TEST_FULL_PG_DSN")
-_ALL_TABLES = ("eval_reviews, eval_cases, eval_versions, replay_steps, llm_calls, api_tokens, audit_log, tool_executions, agent_events, "
+_ALL_TABLES = ("budget_holds, governance_approvals, eval_reviews, eval_cases, eval_versions, replay_steps, llm_calls, api_tokens, audit_log, tool_executions, agent_events, "
                "run_markers, run_signatures, labels, notifications, signins, people")
 
 

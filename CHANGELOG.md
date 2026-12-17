@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Enterprise governance
+- [Coordinate budget reservations](docs/enterprise-governance.md) across workers
+  and require one-time approval or deny live requests by policy. Both options
+  default to off. Review requests and download audit counts in Settings.
+- Approval transitions commit with their audit entries. Fleet-wide audit
+  listing and verification now require an administrator without project scope.
+
 ### Intelligent gateway
 - [Configure weighted model trials and fallbacks](docs/intelligent-gateway.md)
   by request size and tool needs. Inspect traffic and fallback attempts in

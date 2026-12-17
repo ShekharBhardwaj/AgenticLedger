@@ -13,6 +13,7 @@ Reads config from environment variables:
                                         call is routed by its wire format (Anthropic-style
                                         calls to Anthropic, OpenAI-style calls to OpenAI).
                                         Set it to pin one upstream (a gateway or provider).
+    AGENTICLEDGER_GOVERNANCE           JSON shared budgets and policy rules
     AGENTICLEDGER_GATEWAY              JSON routing rules and optional local semantic cache
     AGENTICLEDGER_DSN                   Database URL (default: sqlite:///agenticledger.db,
                                       relative to the cwd; `agenticledger start` defaults to
@@ -210,6 +211,7 @@ app = create_app(
     dsn=dsn,
     upstream_auto=upstream_auto,
     gateway_config=os.environ.get("AGENTICLEDGER_GATEWAY") or None,
+    governance_config=os.environ.get("AGENTICLEDGER_GOVERNANCE") or None,
     bedrock_gateway_url=os.environ.get("AGENTICLEDGER_BEDROCK_GATEWAY_URL") or None,
     telemetry_calls=os.environ.get("AGENTICLEDGER_TELEMETRY_CALLS", "").lower() in ("1", "true", "yes", "on"),
     budget_session=_float_env("AGENTICLEDGER_BUDGET_SESSION"),

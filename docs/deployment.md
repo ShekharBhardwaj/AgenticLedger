@@ -292,18 +292,13 @@ in escalating order:
 
 ## Scaling: the honest section
 
-Run **one replica**. Budget enforcement, rate limiting, and the loop
-engine's thread/run tracking keep working state in process memory - two
-replicas behind a load balancer would each see half the traffic and enforce
-half the truth. What that costs you in practice is small: the proxy is an
-async passthrough, and a single instance comfortably handles the request
-rates agent fleets generate (LLM calls are seconds-long; the proxy's added
-work is milliseconds). Scale vertically first; shared state for
-multi-replica deployments (Redis) is on the roadmap. The 0.9 kill
-switch follows the same stance: a stop takes effect instantly on the
-replica that receives it and persists in the database, but other
-replicas only load stop markers at startup, so with multiple replicas a
-stopped run is fully blocked only after they restart.
+Run **one replica** for consistent enforcement across all controls.
+[Shared budgets](enterprise-governance.md) coordinate reservations, approvals
+and audit writes across workers using the same database. Local budgets
+remain the default. Rate limiting, loop tracking, gateway rotation and
+semantic caches still keep state in each worker. A live stop takes effect
+on the receiving worker. Other workers load persisted stop markers on
+startup, so they can continue dispatching until restarted.
 
 What you *can* do today:
 

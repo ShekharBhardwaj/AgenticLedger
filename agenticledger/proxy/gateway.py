@@ -64,7 +64,6 @@ class Pool:
 class Plan:
     pool: Pool
     models: list[str]
-    generation: int
     attempts: int = 0
     cache: str = "bypass"
 
@@ -124,13 +123,13 @@ class Gateway:
             raise ValueError("Configure a local gateway cache before enabling semantic_cache.")
         self.allow_cache = allow_cache
 
-    def plan(self, path, body, size, generation):
+    def plan(self, path, body, size):
         if path not in _PATHS or not body:
             return None
         tools = bool(body.get("tools") or body.get("functions"))
         for pool in self.pools:
             if pool.matches(_PATHS[path], body.get("model"), size, tools):
-                return Plan(pool, pool.select(), generation)
+                return Plan(pool, pool.select())
         return None
 
     def clear(self):

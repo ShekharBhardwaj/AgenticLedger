@@ -24,7 +24,7 @@ from collections.abc import AsyncIterator
 from functools import cache
 from typing import Any, Optional
 
-from . import dataset_store
+from . import dataset_store, governance_store
 from .history import Cursor, History, hidden_members, history_sql
 from .normalize import CanonicalRequest, CanonicalResponse
 from .pricing import has_price, price_evidence
@@ -995,8 +995,7 @@ class Store(ABC):
     # ── Audit log: an append-only, hash-chained record ──────────────────────
     # The chain state (lock and key) is created lazily so both backends share
     # it without touching their constructors; create_app sets audit_hmac_key
-    # after connect. One process, one lock: the chain cannot fork in-process.
-    # Chain integrity across replicas is the platform cycle's job.
+    # after connect. The database serializes chain heads across workers.
 
     def _chain_lock(self) -> asyncio.Lock:
         if not hasattr(self, "_audit_lock"):
@@ -1067,11 +1066,21 @@ class Store(ABC):
         types, so a restart does not re-announce every ended run."""
         ...
 
-    @abstractmethod
-    async def add_audit(self, entry: dict[str, Any]) -> dict[str, Any]:
-        """Append an audit entry (who did what to which target, when), chained
-        to the row before it. Returns the entry with seq, prev_hash, row_hash."""
-        ...
+    async def add_audit(self, entry: dict[str, Any], *, change=None) -> dict[str, Any]:
+        """Append an audit entry and any approval transition as one transaction."""
+        async with self._chain_lock():
+            return await self.append_audit(entry, change)
+
+    async def governance_queue(self, now):
+        return await self._dataset_read(
+            """SELECT id,summary,created,expires,status,reviewer,reason FROM governance_approvals
+               WHERE expires>? ORDER BY CASE WHEN status='pending' THEN 0 ELSE 1 END,created LIMIT 500""", [now])
+
+    async def audit_summary(self, since, until):
+        return await self._dataset_read(
+            """SELECT action,actor_role,COUNT(*) AS events FROM audit_log
+               WHERE timestamp>=? AND timestamp<? GROUP BY action,actor_role ORDER BY events DESC,action,actor_role""",
+            [since, until])
 
     @abstractmethod
     async def list_audit(self, limit: int = 100, *, action: Optional[str] = None,
@@ -1105,7 +1114,7 @@ class Store(ABC):
 
 # ── SQLite ───────────────────────────────────────────────────────────────────
 
-class _SqliteStore(dataset_store.SQLiteDatasets, Store):
+class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatasets, Store):
 
     def __init__(self, db) -> None:
         self._db = db
@@ -1225,6 +1234,7 @@ class _SqliteStore(dataset_store.SQLiteDatasets, Store):
             # The hash chain's columns; already present on an upgraded DB.
             with contextlib.suppress(Exception):
                 await db.execute(f"ALTER TABLE audit_log ADD COLUMN {col} {col_type}")
+        await db.execute("CREATE INDEX IF NOT EXISTS audit_log_seq ON audit_log(seq)")
         await db.execute("""
             CREATE TABLE IF NOT EXISTS tool_executions (
                 tool_call_id          TEXT,
@@ -1315,7 +1325,7 @@ class _SqliteStore(dataset_store.SQLiteDatasets, Store):
                 await db.execute(f"ALTER TABLE labels ADD COLUMN {col} TEXT")
         for statement in _HISTORY_INDEXES:
             await db.execute(statement)
-        for statement in _REPLAY_SCHEMA + dataset_store.SCHEMA:
+        for statement in _REPLAY_SCHEMA + dataset_store.SCHEMA + governance_store.SCHEMA:
             await db.execute(statement)
         async with db.execute("PRAGMA table_info(eval_versions)") as cur:
             upgrade_thresholds = "thresholds" not in {r[1] for r in await cur.fetchall()}
@@ -2062,29 +2072,6 @@ class _SqliteStore(dataset_store.SQLiteDatasets, Store):
             rows = await cur.fetchall()
         return {r[0] for r in rows}
 
-    async def add_audit(self, entry: dict[str, Any]) -> dict[str, Any]:
-        from .auditchain import GENESIS, row_hash
-        async with self._chain_lock():
-            async with self._db.execute(
-                "SELECT seq, row_hash FROM audit_log WHERE seq IS NOT NULL "
-                "ORDER BY seq DESC LIMIT 1"
-            ) as cur:
-                last = await cur.fetchone()
-            seq = (last["seq"] + 1) if last else 1
-            prev = last["row_hash"] if last else GENESIS
-            entry = {**entry, "seq": seq, "prev_hash": prev}
-            entry["row_hash"] = row_hash(prev, entry, self.audit_hmac_key)
-            await self._db.execute(
-                "INSERT INTO audit_log "
-                "(id, timestamp, actor_role, actor_source, actor, action, target, details, "
-                "client, seq, prev_hash, row_hash) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                (entry["id"], entry["timestamp"], entry.get("actor_role"), entry.get("actor_source"),
-                 entry.get("actor"), entry["action"], entry.get("target"), entry.get("details"),
-                 entry.get("client"), seq, prev, entry["row_hash"]),
-            )
-            await self._db.commit()
-        return entry
-
     async def list_audit(self, limit: int = 100, *, action: Optional[str] = None,
                          actor: Optional[str] = None, target: Optional[str] = None,
                          since: Optional[float] = None, until: Optional[float] = None,
@@ -2231,7 +2218,7 @@ def _unix_to_iso(ts: float) -> str:
 
 # ── Postgres ─────────────────────────────────────────────────────────────────
 
-class _PostgresStore(dataset_store.PostgresDatasets, Store):
+class _PostgresStore(governance_store.PostgresGovernance, dataset_store.PostgresDatasets, Store):
 
     def __init__(self, pool) -> None:
         self._pool = pool
@@ -2272,7 +2259,7 @@ class _PostgresStore(dataset_store.PostgresDatasets, Store):
                 "WHERE table_schema = current_schema() AND table_name = 'llm_calls' AND column_name = 'action_id'"
             ) != "text":
                 await conn.execute("ALTER TABLE llm_calls ALTER COLUMN action_id TYPE TEXT")
-            for statement in _REPLAY_SCHEMA + dataset_store.SCHEMA:
+            for statement in _REPLAY_SCHEMA + dataset_store.SCHEMA + governance_store.SCHEMA:
                 await conn.execute(statement)
             await conn.execute("ALTER TABLE eval_versions ADD COLUMN IF NOT EXISTS thresholds TEXT NOT NULL DEFAULT '{}'")
             await conn.execute("ALTER TABLE replay_steps ADD COLUMN IF NOT EXISTS initial_total INTEGER")
@@ -2377,6 +2364,7 @@ class _PostgresStore(dataset_store.PostgresDatasets, Store):
             for col, pg_type in (("seq", "BIGINT"), ("prev_hash", "TEXT"), ("row_hash", "TEXT")):
                 # The hash chain's columns (0.15); no-op on an upgraded DB.
                 await conn.execute(f"ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS {col} {pg_type}")
+            await conn.execute("CREATE INDEX IF NOT EXISTS audit_log_seq ON audit_log(seq)")
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS tool_executions (
                     tool_call_id          TEXT,
@@ -3177,28 +3165,6 @@ class _PostgresStore(dataset_store.PostgresDatasets, Store):
                 "SELECT DISTINCT target_id FROM notifications WHERE type = ANY($1::text[]) "
                 "AND target_id IS NOT NULL", list(types))
         return {r["target_id"] for r in rows}
-
-    async def add_audit(self, entry: dict[str, Any]) -> dict[str, Any]:
-        from .auditchain import GENESIS, row_hash
-        async with self._chain_lock(), self._pool.acquire() as conn:
-            last = await conn.fetchrow(
-                "SELECT seq, row_hash FROM audit_log WHERE seq IS NOT NULL "
-                "ORDER BY seq DESC LIMIT 1"
-            )
-            seq = (int(last["seq"]) + 1) if last else 1
-            prev = last["row_hash"] if last else GENESIS
-            entry = {**entry, "seq": seq, "prev_hash": prev}
-            entry["row_hash"] = row_hash(prev, entry, self.audit_hmac_key)
-            await conn.execute(
-                "INSERT INTO audit_log "
-                "(id, timestamp, actor_role, actor_source, actor, action, target, details, "
-                "client, seq, prev_hash, row_hash) "
-                "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
-                entry["id"], entry["timestamp"], entry.get("actor_role"), entry.get("actor_source"),
-                entry.get("actor"), entry["action"], entry.get("target"), entry.get("details"),
-                entry.get("client"), seq, prev, entry["row_hash"],
-            )
-        return entry
 
     async def list_audit(self, limit: int = 100, *, action: Optional[str] = None,
                          actor: Optional[str] = None, target: Optional[str] = None,
