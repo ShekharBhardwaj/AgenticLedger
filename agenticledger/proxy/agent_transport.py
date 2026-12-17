@@ -110,9 +110,9 @@ class Delivery:
             raise DeliveryError
         return data["result"]
 
-    async def mcp(self, allowed, tool, arguments):
+    async def mcp(self, allowed, tool, arguments, family="tools"):
         try:
-            return await self._exchange(allowed, tool, arguments)
+            return await self._exchange(allowed, tool, arguments, family)
         finally:
             if "MCP-Session-Id" in self.headers:
                 # Release state on servers that support termination. A cleanup
@@ -124,7 +124,7 @@ class Delivery:
         async with self.client.stream("DELETE", self.url, headers=self.headers):
             pass
 
-    async def _exchange(self, allowed, tool, arguments):
+    async def _exchange(self, allowed, tool, arguments, family):
         hello = await self.rpc("initialize", {
             "protocolVersion": VERSION, "capabilities": {},
             "clientInfo": {"name": "agenticledger", "version": "1"},
@@ -133,6 +133,18 @@ class Delivery:
             raise DeliveryError
         self.headers["MCP-Protocol-Version"] = VERSION
         await self.post({"jsonrpc": "2.0", "method": "notifications/initialized"}, reply=False)
+        if tool and family == "resources":
+            result = await self.rpc("resources/read", {"uri": tool})
+            contents = result.get("contents")
+            if not isinstance(contents, list) or any(not isinstance(row, dict) or row.get("uri") != tool
+                                                      for row in contents):
+                raise DeliveryError
+            return {"contents": contents}
+        if tool and family == "prompts":
+            result = await self.rpc("prompts/get", {"name": tool, "arguments": arguments})
+            if not isinstance(result.get("messages"), list):
+                raise DeliveryError
+            return {k: result[k] for k in ("description", "messages") if k in result}
         if tool:
             result = await self.rpc("tools/call", {"name": tool, "arguments": arguments})
             if not isinstance(result.get("content"), list) or type(result.get("isError", False)) is not bool:
@@ -140,18 +152,20 @@ class Delivery:
             return {k: result[k] for k in ("content", "isError", "structuredContent") if k in result}
         # Traverse a bounded number of pages internally. Upstream cursors never cross agents.
         params, visible = {}, {}
+        key = "uri" if family == "resources" else "name"
+        fields = {"tools": ("inputSchema", "outputSchema"), "resources": ("uri", "mimeType", "size"),
+                  "prompts": ("arguments",)}[family]
         for _ in range(10):
-            page = await self.rpc("tools/list", params)
-            if not isinstance(page.get("tools"), list):
+            page = await self.rpc(family + "/list", params)
+            if not isinstance(page.get(family), list):
                 raise DeliveryError
-            for entry in page["tools"]:
-                if (isinstance(entry, dict) and isinstance(entry.get("name"), str) and entry["name"] in allowed
-                        and isinstance(entry.get("inputSchema"), dict)):
-                    visible[entry["name"]] = {k: entry[k] for k in ("name", "description", "inputSchema",
-                                                                    "outputSchema") if k in entry}
+            for entry in page[family]:
+                if (isinstance(entry, dict) and isinstance(entry.get(key), str) and entry[key] in allowed
+                        and (family != "tools" or isinstance(entry.get("inputSchema"), dict))):
+                    visible[entry[key]] = {k: entry[k] for k in ("name", "description", *fields) if k in entry}
             cursor = page.get("nextCursor")
             if cursor is None:
-                return {"tools": list(visible.values())}
+                return {family: list(visible.values())}
             if not isinstance(cursor, str) or len(cursor) > 4096:
                 raise DeliveryError
             params = {"cursor": cursor}

@@ -14,6 +14,8 @@ choose each combination and click **Check permission**.
 | --- | --- | --- | --- |
 | support | Call a tool | orders/lookup | Allowed |
 | support | Call a tool | orders/refund | Denied |
+| support | Read a resource | orders/order://terms | Allowed |
+| support | Get a prompt | orders/receipt | Allowed |
 | support | Send a handoff | billing | Allowed |
 | billing | Call a tool | orders/refund | Allowed |
 
@@ -25,8 +27,8 @@ stop. The preview-only demo cannot issue credentials or dispatch requests.
 
 Set up [dashboard authentication and ingest protection](deployment.md)
 and leave audit logging enabled. Install the agent gateway in front of
-the tool servers and inboxes you operate. Restrict direct access to those
-backends. Enforcement applies to calls that traverse the gateway. Model
+the tool servers and inboxes you operate. [Restrict direct access to those
+backends](commercial-platform.md#prevent-direct-access). Enforcement applies to calls that traverse the gateway. Model
 tool declarations, locally executed functions and caller-supplied handoff
 labels on ordinary LLM requests remain outside this execution path.
 
@@ -45,6 +47,8 @@ key_env = "AGENTICLEDGER_AGENT_SECRET_ORDERS"
 
 [agents.identities.support]
 tools = ["orders/lookup"]
+resources = ["orders/order://terms"]
+prompts = ["orders/receipt"]
 handoffs = ["billing"]
 
 [agents.identities.billing]
@@ -100,12 +104,20 @@ Use `GET /agents/me` to check the authenticated identity and its grants.
 
 Point the agent's MCP client at `/agents/mcp/orders` with its bearer token.
 The existing `/mcp` endpoint continues to serve ledger queries to readers.
-The gateway implements a tools-only subset of the MCP
+The gateway supports a subset of the MCP
 [2025-06-18 HTTP transport](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports)
-and [tools protocol](https://modelcontextprotocol.io/specification/2025-06-18/server/tools).
-It accepts one JSON-RPC message per POST, supports initialization, ping,
-`tools/list` and `tools/call`, and returns JSON. There is no standing
-event stream, server-initiated request support or persistent client session.
+for [tools](https://modelcontextprotocol.io/specification/2025-06-18/server/tools),
+[resources](https://modelcontextprotocol.io/specification/2025-06-18/server/resources)
+and [prompts](https://modelcontextprotocol.io/specification/2025-06-18/server/prompts).
+It accepts one JSON-RPC message per POST and supports initialization, ping,
+`tools/list`, `tools/call`, `resources/list`, `resources/read`, `prompts/list`
+and `prompts/get`. The gateway advertises only granted capabilities.
+Resource grants use the complete URI after the server prefix. Read results
+must match that URI. Prompt grants use exact names and arguments must be
+strings. Keep secrets out of resource URIs and validate argument values
+and embedded data at the server. Treat backend content as untrusted.
+Templates, subscriptions, standing streams, server-initiated requests
+and persistent client sessions remain unsupported.
 
 After initialization, an example request body is
 
@@ -129,8 +141,40 @@ sets the sender, recipient and delivery ID itself. The inbox authenticates
 the configured bearer credential and receives a JSON object with `id`,
 `from`, `to` and `message`. A successful inbox response produces HTTP 202
 with the ID and recipient. Acceptance does not confirm completion of the
-recipient's work. The handoff is a direct HTTP delivery with no durable
-queue or automatic retry.
+recipient's work. Direct HTTPS delivery makes one attempt.
+
+## Queue handoffs for an offline recipient
+
+Replace the recipient's entire inbox table with this configuration.
+
+```toml
+[agents.identities.billing.inbox]
+mode = "queue"
+```
+
+Generate a Fernet key once with `cryptography.fernet.Fernet.generate_key()`
+and inject it as `AGENTICLEDGER_HANDOFF_KEY` on every replica. Store it
+separately from the database. Drain pending deliveries before rotating it.
+
+1. Send the same handoff request with an `Idempotency-Key` header. Generate
+   a unique random key per message, using 1–128 letters, digits, dots,
+   underscores or hyphens. Retry an uncertain send with that same key.
+   The gateway returns HTTP 202 after persisting the encrypted envelope.
+   Reusing the same sender, recipient and key with different content returns 409.
+2. As billing, POST to `/agents/inbox/claim` with the recipient credential.
+   A response of `{"delivery":null}` means no available work. Back off
+   before polling again. Otherwise `delivery` includes the envelope,
+   a lease and its expiry in Unix seconds. The current sender grant must
+   still allow delivery. An operator stop blocks sending and claiming.
+3. Process idempotently by delivery ID. POST `{"lease":"<lease>"}` to
+   `/agents/inbox/<id>/ack` within 60 seconds. Acknowledgment clears the
+   ciphertext. An expired lease allows redelivery and an old lease returns
+   409. Acknowledgments remain possible during a stop.
+
+The queue expires messages and deduplication records after 24 hours,
+with cleanup on the next queue operation. Retry and process within this
+window. The database retains routing metadata in plaintext. Bound queue
+traffic at ingress and monitor storage and recipient availability.
 
 ## Audit and failure handling
 

@@ -1287,6 +1287,11 @@ test("agent permissions preview distinguishes tool access from handoffs without 
   await panel.getByRole("combobox", { name: "Tool", exact: true }).selectOption("orders/refund");
   await check.click();
   await expect(panel.getByRole("status")).toContainText("Denied");
+  for (const [action, target] of [["resource", "orders/order://terms"], ["prompt", "orders/receipt"]]) {
+    await panel.getByRole("combobox", { name: "Action" }).selectOption(action);
+    await check.click();
+    await expect(panel.getByRole("status")).toContainText("Allowed · support has permission for " + target);
+  }
   await panel.getByRole("combobox", { name: "Action" }).selectOption("handoff");
   await expect(panel.getByRole("status")).toHaveCount(0);
   await check.click();
@@ -1328,4 +1333,25 @@ test("agent permissions keep issued credentials out of storage and support revoc
   await panel.getByRole("button", { name: "Revoke" }).click();
   await expect(panel.getByText("demo-id")).toHaveCount(0);
   expect(revoked).toBe(true);
+});
+
+test("deployment checklist and signed statement download", async ({ page }) => {
+  const url = "http://127.0.0.1:8100/app#/settings";
+  await page.goto(url);
+  const panel = page.getByRole("region", { name: "Deployment and usage" });
+  await expect(panel).toContainText("Usage billing is off");
+  await panel.getByText("Setup checklist").click();
+  await expect(panel.getByText("First successful capture")).toBeVisible();
+  await page.route("**/api/platform", route => route.fulfill({ json: {
+    checks: {}, storage: "PostgreSQL", deployment: "tenant", months: ["2026-04", "2026-03"],
+    current: { account: "north", plan: "trial", month: "2026-04", requests: 2, included: 1,
+      base_cents: 400, total_cents: 401, overage_cents: 1, per_thousand_cents: 500 },
+  } }));
+  await page.route("**/api/platform/statements/2026-03", route => route.fulfill({ json: { document: {}, hmac_sha256: "mock" } }));
+  await page.reload();
+  await expect(panel).toContainText("$4.01 estimated");
+  await panel.getByLabel("Statement month").selectOption("2026-03");
+  const download = page.waitForEvent("download");
+  await panel.getByText("Download signed statement").click();
+  expect((await download).suggestedFilename()).toBe("usage-2026-03.json");
 });

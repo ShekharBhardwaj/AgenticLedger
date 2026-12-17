@@ -301,7 +301,7 @@ def _file_values(path: Optional[Path]) -> dict[str, str]:
     except Exception as exc:
         raise SystemExit(f"Could not read {path}: {exc}") from None
     for section, keys in data.items():
-        if section in ("gateway", "governance", "agents"):
+        if section in ("gateway", "governance", "agents", "billing"):
             # Keep ordered rules and integer weights intact across restarts.
             values["AGENTICLEDGER_" + section.upper()] = json.dumps(keys)
             continue

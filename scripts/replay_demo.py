@@ -191,7 +191,9 @@ def demo_app(dsn, url):
                      gateway_config={"routes": routes}, budget_daily=5,
                      agent_config={"preview_only": True, "servers": {"orders": {"url": "https://orders.invalid/mcp"}},
                                    "identities": {
-                                       "support": {"tools": ["orders/lookup"], "handoffs": ["billing"]},
+                                       "support": {"tools": ["orders/lookup"], "handoffs": ["billing"],
+                                                   "resources": ["orders/order://terms"],
+                                                   "prompts": ["orders/receipt"]},
                                        "billing": {"tools": ["orders/lookup", "orders/refund"],
                                                    "inbox": {"url": "https://billing.invalid/inbox"}},
                                    }},

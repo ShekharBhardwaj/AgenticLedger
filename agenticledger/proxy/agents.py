@@ -1,4 +1,4 @@
-"""Agent identities, exact tool grants and directed agent-to-agent handoffs."""
+"""Agent identities, exact MCP grants and directed agent-to-agent handoffs."""
 import asyncio
 import json
 import re
@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse, Response
 
 from .agent_transport import VERSION, Delivery, DeliveryError, Destination
 from .auth import ROLE_ADMIN, Principal, hash_token
+from .inbox import Inbox
 from .mcp import _err, _ok
 
 _ID = re.compile(r"[a-z][a-z0-9_-]{0,62}")
@@ -29,7 +30,7 @@ def _table(raw):
 def _names(raw):
     if (not isinstance(raw, list) or len(raw) > 256 or not all(isinstance(v, str) for v in raw)
             or len(set(raw)) != len(raw)):
-        raise ValueError("Expected a list of unique tool grants or recipients.")
+        raise ValueError("Expected a list of unique MCP grants or recipients.")
     return set(raw)
 
 
@@ -64,18 +65,26 @@ class AgentGateway:
         self.servers = {k: Destination.parse(v) for k, v in _table(config.get("servers", {})).items()}
         identities = _table(config.get("identities", {}))
         self.inboxes = {}
+        self.queued = set()
         self.tools = {}
         self.handoffs = {}
+        self.grants = {"tools": self.tools, "resources": {}, "prompts": {}}
         for name, policy in identities.items():
-            if not isinstance(policy, dict) or policy.keys() - {"tools", "handoffs", "inbox"}:
+            if not isinstance(policy, dict) or policy.keys() - {"tools", "resources", "prompts", "handoffs", "inbox"}:
                 raise ValueError("Unknown agent permission.")
-            if "inbox" in policy:
+            if policy.get("inbox") == {"mode": "queue"}:
+                self.queued.add(name)
+                self.inboxes[name] = None
+            elif "inbox" in policy:
                 self.inboxes[name] = Destination.parse(policy["inbox"], inbox=not self.preview)
-            self.tools[name] = _names(policy.get("tools", []))
-            for grant in self.tools[name]:
-                server, _, tool = grant.partition("/")
-                if server not in self.servers or not _TOOL.fullmatch(tool):
-                    raise ValueError("Specify a configured server and exact tool name as server/tool.")
+            for family, grants in self.grants.items():
+                grants[name] = _names(policy.get(family, []))
+                for grant in grants[name]:
+                    server, _, item = grant.partition("/")
+                    valid = (re.fullmatch(r"[A-Za-z][A-Za-z0-9+.-]*:[!-~]{1,1024}", item)
+                             if family == "resources" else _TOOL.fullmatch(item))
+                    if server not in self.servers or not valid:
+                        raise ValueError("Specify a configured server and exact MCP name or resource URI.")
             self.handoffs[name] = _names(policy.get("handoffs", []))
         for name, peers in self.handoffs.items():
             if name in peers or peers - self.inboxes.keys():
@@ -83,14 +92,15 @@ class AgentGateway:
         if (self.servers or identities) and not self.preview and not (authenticated and audit_enabled):
             raise ValueError("Agent execution requires dashboard authentication and auditing.")
         self.enabled = bool(identities) and not self.preview
+        self.inbox = Inbox() if self.enabled and self.queued else None
         self.transport = None
 
     def policy(self, name):
-        return dict(id=name, tools=sorted(self.tools[name]), handoffs=sorted(self.handoffs[name]),
-                    receives=name in self.inboxes)
+        return dict(id=name, handoffs=sorted(self.handoffs[name]), receives=name in self.inboxes,
+                    **{k: sorted(grants[name]) for k, grants in self.grants.items()})
 
     def permits(self, name, kind, target):
-        return target in (self.tools if kind == "tool" else self.handoffs)[name]
+        return target in (self.handoffs if kind == "handoff" else self.grants[kind + "s"])[name]
 
     def install(self, app, require, audit, leader):
         async def admin(request):
@@ -133,8 +143,8 @@ class AgentGateway:
             await admin(request)
             data = await _body(request)
             kind, target = data.get("kind"), data.get("target")
-            if (name not in self.tools or kind not in ("tool", "handoff") or not isinstance(target, str)
-                    or not target or len(target) > 192):
+            if (name not in self.tools or kind not in ("tool", "resource", "prompt", "handoff") or not isinstance(target, str)
+                    or not target or len(target) > 1200):
                 raise HTTPException(400, "Choose a registered agent, action and target.")
             return JSONResponse({"allowed": self.permits(name, kind, target),
                                  "stopped": bool(app.state.calls_stopped)}, headers=_PRIVATE)
@@ -206,9 +216,34 @@ class AgentGateway:
                     or not data["message"].strip() or len(data["message"]) > 16000):
                 raise HTTPException(400, "Send one message with at most 16,000 characters.")
             envelope = {"id": str(uuid.uuid4()), "from": actor.name, "to": recipient, "message": data["message"]}
+            if recipient in self.queued:
+                if app.state.calls_stopped:
+                    raise HTTPException(403, "Operator stop is active.")
+                await audit(actor, request, "agent_enqueue", recipient, actor.token_id, required=True)
+                receipt = await self.inbox.enqueue(app.state.store, envelope, request.headers.get("idempotency-key"))
+                return JSONResponse(receipt, status_code=202, headers=_PRIVATE)
             await dispatch(request, actor, "handoff", recipient, self.inboxes[recipient],
                            lambda delivery: delivery.post(envelope, reply=False))
             return JSONResponse({"id": envelope["id"], "recipient": recipient}, status_code=202, headers=_PRIVATE)
+
+        @app.post("/agents/inbox/claim")
+        async def claim(request: Request):
+            actor = await identify(request)
+            if actor.name not in self.queued or app.state.calls_stopped:
+                raise HTTPException(403, "Inbox unavailable.")
+            senders = sorted(name for name, peers in self.handoffs.items() if actor.name in peers)
+            await audit(actor, request, "agent_claim", actor.name, actor.token_id, required=True)
+            delivery = await self.inbox.claim(app.state.store, actor.name, senders)
+            return JSONResponse({"delivery": delivery}, headers=_PRIVATE)
+
+        @app.post("/agents/inbox/{ref}/ack")
+        async def acknowledge(request: Request, ref: str):
+            actor = await identify(request)
+            if actor.name not in self.queued or not re.fullmatch("[0-9a-f]{64}", ref):
+                raise HTTPException(403, "Inbox unavailable.")
+            await audit(actor, request, "agent_ack", ref, actor.token_id, required=True)
+            await self.inbox.ack(app.state.store, actor.name, ref, (await _body(request)).get("lease"))
+            return {"acknowledged": True}
 
         @app.get("/agents/mcp/{server}")
         async def no_stream(server: str):
@@ -217,8 +252,9 @@ class AgentGateway:
         @app.post("/agents/mcp/{server}")
         async def mcp(request: Request, server: str):
             actor = await identify(request)
-            allowed = {g.split("/", 1)[1] for g in self.tools[actor.name] if g.startswith(server + "/")}
-            if not allowed:
+            grants = {family: {g.split("/", 1)[1] for g in policies[actor.name] if g.startswith(server + "/")}
+                      for family, policies in self.grants.items()}
+            if not any(grants.values()):
                 await audit(actor, request, "agent_server_denied", server if _ID.fullmatch(server) else None,
                             actor.token_id)
                 raise HTTPException(403, "No access to that MCP server.")
@@ -232,25 +268,31 @@ class AgentGateway:
                 return Response(status_code=202)
             if type(ref) not in (str, int):
                 return JSONResponse(_err(None, -32600, "A request ID is required"), status_code=400)
+            capabilities = {k: {} for k, values in grants.items() if values}
             if method == "initialize":
-                return JSONResponse(_ok(ref, {"protocolVersion": VERSION, "capabilities": {"tools": {}},
+                return JSONResponse(_ok(ref, {"protocolVersion": VERSION, "capabilities": capabilities,
                                               "serverInfo": {"name": "agenticledger", "version": "1"}}))
             if method == "ping":
                 return JSONResponse(_ok(ref, {}))
-            if method not in ("tools/list", "tools/call"):
+            family = method.partition("/")[0]
+            verbs = {"tools": "call", "resources": "read", "prompts": "get"}
+            if family not in capabilities or method not in (family + "/list", family + "/" + verbs[family]):
                 return JSONResponse(_err(ref, -32601, "Unsupported method"))
-            tool = None
+            item, target, kind = None, server, "discover"
             arguments = params.get("arguments", {})
-            if method == "tools/call":
-                tool = params.get("name")
-                if not isinstance(tool, str) or not _TOOL.fullmatch(tool) or not isinstance(arguments, dict):
-                    return JSONResponse(_err(ref, -32602, "Expected a tool name and argument object."))
-                if not self.permits(actor.name, "tool", server + "/" + tool):
-                    await audit(actor, request, "agent_tool_denied", server + "/" + tool, actor.token_id)
-                    return JSONResponse(_err(ref, -32003, "Tool access denied."), headers=_PRIVATE)
-            result = await dispatch(request, actor, "tool" if tool else "discover",
-                                    server + "/" + tool if tool else server, self.servers[server],
-                                    lambda delivery: delivery.mcp(allowed, tool, arguments))
+            if method != family + "/list":
+                item = params.get("uri" if family == "resources" else "name")
+                if (not isinstance(item, str) or not item or not isinstance(arguments, dict)
+                        or (family == "prompts" and not all(isinstance(v, str) for v in arguments.values()))):
+                    return JSONResponse(_err(ref, -32602, "Invalid MCP parameters."))
+                kind = family[:-1]
+                # Resource URIs may contain sensitive path segments. Keep them out of the audit trail.
+                target = server + "/" + item if family != "resources" and _TOOL.fullmatch(item) else server
+                if not self.permits(actor.name, kind, server + "/" + item):
+                    await audit(actor, request, "agent_" + kind + "_denied", target, actor.token_id)
+                    return JSONResponse(_err(ref, -32003, "Access denied."), headers=_PRIVATE)
+            result = await dispatch(request, actor, kind, target, self.servers[server],
+                                    lambda delivery: delivery.mcp(grants[family], item, arguments, family))
             return JSONResponse(_ok(ref, result), headers=_PRIVATE)
 
         # Keep misspelled paths and unsupported methods out of the transparent LLM relay.

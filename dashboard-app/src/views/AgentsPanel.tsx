@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { del, get, post } from "../api";
 import "./governance.css";
 
-interface Agent { id: string; tools: string[]; handoffs: string[]; receives: boolean }
+interface Agent { id: string; tools: string[]; resources?: string[]; prompts?: string[]; handoffs: string[]; receives: boolean }
 interface Credential { agent: string; token_id: string; expires_at: number }
 interface Registry { agents: Agent[]; enabled: boolean; preview_only: boolean; credentials: Credential[] }
 interface Decision { allowed: boolean; stopped: boolean }
@@ -66,7 +66,13 @@ function Permissions({ registry }: { registry: Registry }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const agent = registry.agents.find(a => a.id === name)!;
-  const targets = kind === "tool" ? tools : peers;
+  const choices: Record<string, string[]> = {
+    tool: tools, handoff: peers,
+    resource: [...new Set(registry.agents.flatMap(a => a.resources ?? []))].sort(),
+    prompt: [...new Set(registry.agents.flatMap(a => a.prompts ?? []))].sort(),
+  };
+  const labels: Record<string, string> = { tool: "Tool", resource: "Resource", prompt: "Prompt", handoff: "Recipient" };
+  const targets = choices[kind];
   async function preview() {
     setBusy(true);
     setError("");
@@ -82,11 +88,12 @@ function Permissions({ registry }: { registry: Registry }) {
         {registry.agents.map(a => <option key={a.id}>{a.id}</option>)}
       </select></label>
       <label>Action <select disabled={busy} value={kind} onChange={e => {
-        setKind(e.target.value); setTarget((e.target.value === "tool" ? tools : peers)[0] ?? ""); setDecision(undefined);
+        setKind(e.target.value); setTarget(choices[e.target.value][0] ?? ""); setDecision(undefined);
       }}>
-        <option value="tool">Call a tool</option><option value="handoff">Send a handoff</option>
+        <option value="tool">Call a tool</option><option value="resource">Read a resource</option>
+        <option value="prompt">Get a prompt</option><option value="handoff">Send a handoff</option>
       </select></label>
-      <label>{kind === "tool" ? "Tool" : "Recipient"} <select disabled={busy || !target} value={target}
+      <label>{labels[kind]} <select disabled={busy || !target} value={target}
         onChange={e => { setTarget(e.target.value); setDecision(undefined); }}>
         {targets.length ? targets.map(v => <option key={v}>{v}</option>) : <option value="">None configured</option>}
       </select></label>
@@ -98,6 +105,8 @@ function Permissions({ registry }: { registry: Registry }) {
     <div className="approval-review">
       <b>{name}</b>
       <div>Allowed tools · {agent.tools.join(", ") || "None"}</div>
+      <div>Readable resources · {agent.resources?.join(", ") || "None"}</div>
+      <div>Allowed prompts · {agent.prompts?.join(", ") || "None"}</div>
       <div>Can send to · {agent.handoffs.join(", ") || "Nobody"}</div>
       {registry.enabled && <Credentials key={name} agent={name} cards={cards} setCards={setCards} />}
     </div>

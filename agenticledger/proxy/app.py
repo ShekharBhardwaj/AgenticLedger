@@ -127,6 +127,7 @@ from .otlp_ingest import extract_api_requests as extract_otlp_api_requests
 from .otlp_ingest import extract_calls as extract_otlp_calls
 from .otlp_ingest import extract_spans as extract_otlp_spans
 from .otlp_ingest import extract_tool_events as extract_otlp_tool_events
+from .platform_admin import Platform
 from .policy import LIST_FIELDS, Policy, check_policies, parse_list, refusal_type
 from .pricing import infer_provider
 from .ratelimit import RateLimitConfig, RateLimiter
@@ -405,6 +406,7 @@ def create_app(
     gateway_config: Optional[dict | str] = None,
     governance_config: Optional[dict | str] = None,
     agent_config: Optional[dict | str] = None,
+    billing_config: Optional[dict | str] = None,
     leader=None,
 ) -> FastAPI:
 
@@ -476,6 +478,11 @@ def create_app(
             await _loop_tracker.recover(app.state.store)
         else:
             app.state.store = await Store.connect(dsn)
+        try:
+            await platform.start(app.state.store)
+        except BaseException:
+            await app.state.store.close()
+            raise
         _notifier.store = app.state.store
         app.state.notifier = _notifier
         # Runs already summarized (before this boot) are not announced again.
@@ -694,6 +701,9 @@ def create_app(
         )
         if leader and loop_fields:
             loop_fields["checkpoint"] = _loop_tracker.checkpoint(job.meta.get("session_id"))
+        if (platform.plan and job.status_code == 200 and not job.error_detail
+                and job.resp.stop_reason != "count_tokens"):
+            loop_fields["billing"] = platform.meter(1)
         tool_executions = loop_fields.pop("tool_executions", [])
         apply_capture_policy(job.req, job.resp, _capture_level, _redactor)
         job.error_detail = captured_error(job.error_detail, _capture_level, _redactor)
@@ -3876,6 +3886,13 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
 
     # ── MCP ──────────────────────────────────────────────────────────────────
 
+    platform = Platform(billing_config, _secret_env("AGENTICLEDGER_BILLING_KEY"), {
+        "dashboard": _auth_enabled, "ingest": bool(_ingest_key), "audit": _audit_enabled,
+        "keyed_audit": bool(_audit_hmac_key), "shared_budgets": governance.shared,
+    })
+    if platform.plan and platform.key in (_api_key, _ingest_key, _audit_hmac_key, os.getenv("AGENTICLEDGER_HANDOFF_KEY")):
+        raise ValueError("Use a dedicated billing signing key.")
+    platform.install(app, _require, _audit)
     agents = AgentGateway(agent_config, _auth_enabled, audit_enabled)
     agents.install(app, _require, _audit, leader)
     app.state.agents = agents

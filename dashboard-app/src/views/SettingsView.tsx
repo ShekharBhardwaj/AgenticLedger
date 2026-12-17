@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { fmtAgo, get, health, listNotifications, NotificationList, post, repriceCalls, restartLedger, sendTestNotification, setConfigValue } from "../api";
 import GatewayPanel from "./GatewayPanel";
 import GovernancePanel from "./GovernancePanel";
+import PlatformPanel from "./PlatformPanel";
 import AgentsPanel from "./AgentsPanel";
 
 interface SettingRow {
@@ -139,6 +140,7 @@ export default function SettingsView() {
         </div>
       )}
       <AgentsPanel />
+      <PlatformPanel />
       <GovernancePanel />
       <GatewayPanel />
       {sections.map((sec) => (

@@ -14,6 +14,10 @@ Reads config from environment variables:
                                         calls to Anthropic, OpenAI-style calls to OpenAI).
                                         Set it to pin one upstream (a gateway or provider).
     AGENTICLEDGER_GOVERNANCE           JSON shared budgets and policy rules
+    AGENTICLEDGER_AGENTS               JSON agent permissions, destinations and inboxes
+    AGENTICLEDGER_HANDOFF_KEY          Fernet key for queued handoffs
+    AGENTICLEDGER_BILLING              JSON tenant usage plan
+    AGENTICLEDGER_BILLING_KEY          Separate key for signing usage statements
     AGENTICLEDGER_GATEWAY              JSON routing rules and optional local semantic cache
     AGENTICLEDGER_DSN                   Database URL (default: sqlite:///agenticledger.db,
                                       relative to the cwd; `agenticledger start` defaults to
@@ -219,6 +223,7 @@ app = serve(
     gateway_config=os.environ.get("AGENTICLEDGER_GATEWAY") or None,
     governance_config=os.environ.get("AGENTICLEDGER_GOVERNANCE") or None,
     agent_config=os.environ.get("AGENTICLEDGER_AGENTS") or None,
+    billing_config=os.environ.get("AGENTICLEDGER_BILLING") or None,
     bedrock_gateway_url=os.environ.get("AGENTICLEDGER_BEDROCK_GATEWAY_URL") or None,
     telemetry_calls=os.environ.get("AGENTICLEDGER_TELEMETRY_CALLS", "").lower() in ("1", "true", "yes", "on"),
     budget_session=_float_env("AGENTICLEDGER_BUDGET_SESSION"),

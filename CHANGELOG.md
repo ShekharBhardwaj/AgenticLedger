@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Commercial platform
+- [Render tenant fleets and review deployment setup](docs/commercial-platform.md).
+  Optional monthly request metering and signed exports survive trace retention.
+- [Preview and enforce MCP resource and prompt grants](docs/agent-governance.md).
+  Recipients can choose encrypted, leased handoff delivery. Fleet manifests
+  include gateway-only ingress for labeled backends.
+
 ### Agent governance
 - [Grant individual agents access to MCP tools and handoff destinations](docs/agent-governance.md).
   Fleet administrators can check permissions without dispatching, issue expiring

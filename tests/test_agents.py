@@ -304,3 +304,91 @@ def test_real_https_gateway_and_handoff_with_streamed_result(proxy, settings, tm
         finally:
             server.shutdown()
             thread.join(timeout=3)
+
+
+def test_mcp_resource_and_prompt_grants(proxy, settings):
+    config = json.loads(json.dumps(CONFIG))
+    uri = "order://terms"
+    config["identities"]["support"].update(resources=["shop/" + uri], prompts=["shop/receipt"])
+    c = proxy(agent_config=config)
+    h = bearer(grant(c))
+    calls = []
+
+    def handle(request):
+        if request.method == "DELETE":
+            return httpx.Response(204)
+        data = json.loads(request.content)
+        method = data["method"]
+        if method in ("initialize", "notifications/initialized"):
+            return upstream(request)
+        calls.append(data["params"])
+        results = {"resources/list": {"resources": [{"name": "terms", "uri": uri},
+                                                    {"name": "secret", "uri": "order://secret"}]},
+                   "resources/read": {"contents": [{"uri": uri, "text": "terms"}]},
+                   "prompts/list": {"prompts": [{"name": "receipt"}, {"name": "secret"}]},
+                   "prompts/get": {"messages": [{"role": "user", "content": {"type": "text", "text": "receipt"}}]}}
+        return httpx.Response(200, json=dict(jsonrpc="2.0", id=data["id"], result=results[method]))
+
+    c.app.state.agents.transport = httpx.MockTransport(handle)
+
+    def send(method, **params):
+        return c.post(MCP, headers=h, json=rpc(method, **params)).json()
+
+    assert set(send("initialize")["result"]["capabilities"]) == {"tools", "resources", "prompts"}
+    assert send("resources/read", uri="order://secret")["error"]["code"] == -32003
+    assert send("prompts/get", name="secret")["error"]["code"] == -32003
+    assert send("prompts/get", name="receipt", arguments={"id": 1})["error"]["code"] == -32602
+    assert not calls
+    assert send("resources/list")["result"]["resources"] == [{"name": "terms", "uri": uri}]
+    assert send("prompts/list")["result"]["prompts"] == [{"name": "receipt"}]
+    assert send("resources/read", uri=uri)["result"]["contents"][0]["text"] == "terms"
+    assert send("prompts/get", name="receipt", arguments={"id": "1"})["result"]["messages"]
+    assert calls[-2:] == [{"uri": uri}, {"name": "receipt", "arguments": {"id": "1"}}]
+    uri = "order://other"
+    assert c.post(MCP, headers=h, json=rpc("resources/read", uri="order://terms")).status_code == 502
+    assert "order://" not in c.get("/api/audit", headers=ADMIN).text
+
+
+def test_queued_delivery_leases_and_dedup(proxy, settings, monkeypatch):
+    from cryptography.fernet import Fernet
+
+    from agenticledger.proxy import inbox
+
+    config = json.loads(json.dumps(CONFIG))
+    config["identities"]["billing"]["inbox"] = {"mode": "queue"}
+    monkeypatch.delenv("AGENTICLEDGER_HANDOFF_KEY", raising=False)
+    with pytest.raises(ValueError):
+        AgentGateway(config, True, True)
+    monkeypatch.setenv("AGENTICLEDGER_HANDOFF_KEY", Fernet.generate_key().decode())
+    c = proxy(agent_config=config)
+    support, billing = bearer(grant(c)), bearer(grant(c, "billing"))
+    body = {"message": "private receipt"}
+    assert c.post(PEER, headers=support, json=body).status_code == 400
+    support["Idempotency-Key"] = "order-7332"
+    first = c.post(PEER, headers=support, json=body)
+    assert first.status_code == 202 and first.json()["queued"]
+    assert c.post(PEER, headers=support, json=body).json() == first.json()
+    assert c.post(PEER, headers=support, json={"message": "wrong"}).status_code == 409
+    db = c.app.state.store
+    rows = c.portal.call(db._dataset_read, "SELECT * FROM agent_inbox", [])
+    assert len(rows) == 1 and "private receipt" not in str(rows)
+    claim = "/agents/inbox/claim"
+    assert c.post(claim, headers=support).status_code == 403
+    policy = c.app.state.agents.handoffs["support"]
+    policy.remove("billing")
+    assert c.post(claim, headers=billing).json()["delivery"] is None
+    policy.add("billing")
+    delivery = c.post(claim, headers=billing).json()["delivery"]
+    assert delivery["message"] == body["message"] and delivery["id"] == first.json()["id"]
+    assert c.post(claim, headers=billing).json()["delivery"] is None
+    ack = "/agents/inbox/" + delivery["id"] + "/ack"
+    now = time.time()
+    monkeypatch.setattr(inbox, "time", type("Clock", (), {"time": lambda: now + 61}))
+    retry = c.post(claim, headers=billing).json()["delivery"]
+    assert retry["id"] == delivery["id"] and retry["lease"] != delivery["lease"]
+    assert c.post(ack, headers=billing, json={"lease": delivery["lease"]}).status_code == 409
+    assert c.post(ack, headers=billing, json={"lease": retry["lease"]}).is_success
+    assert c.post(PEER, headers=support, json=body).json() == first.json()
+    assert c.post(claim, headers=billing).json()["delivery"] is None
+    assert c.portal.call(db._dataset_read, "SELECT ciphertext FROM agent_inbox", []) == [{"ciphertext": None}]
+    assert "private receipt" not in c.get("/api/audit", headers=ADMIN).text

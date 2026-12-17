@@ -24,7 +24,7 @@ from collections.abc import AsyncIterator
 from functools import cache
 from typing import Any, Optional
 
-from . import dataset_store, governance_store
+from . import dataset_store, governance_store, inbox, platform_admin
 from .history import Cursor, History, hidden_members, history_sql
 from .normalize import CanonicalRequest, CanonicalResponse
 from .pricing import has_price, price_evidence
@@ -1325,7 +1325,7 @@ class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatase
                 await db.execute(f"ALTER TABLE labels ADD COLUMN {col} TEXT")
         for statement in _HISTORY_INDEXES:
             await db.execute(statement)
-        for statement in _REPLAY_SCHEMA + dataset_store.SCHEMA + governance_store.SCHEMA:
+        for statement in _REPLAY_SCHEMA + dataset_store.SCHEMA + governance_store.SCHEMA + inbox.SCHEMA + platform_admin.SCHEMA:
             await db.execute(statement)
         async with db.execute("PRAGMA table_info(eval_versions)") as cur:
             upgrade_thresholds = "thresholds" not in {r[1] for r in await cur.fetchall()}
@@ -1347,8 +1347,8 @@ class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatase
                    status_code=200, error_detail=None, framework=None,
                    thread_id=None, step_index=None, turn_index=None,
                    prev_action_id=None, run_id=None, iteration=None,
-                   loop_flags=None, team=None) -> None:
-        await self._db.execute(
+                   loop_flags=None, team=None, billing=None) -> None:
+        args = (
             """
             INSERT INTO llm_calls
                 (action_id, session_id, timestamp, model_id, provider,
@@ -1383,6 +1383,13 @@ class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatase
                 json.dumps(price_evidence(req, resp), separators=(",", ":")),
             ),
         )
+        if billing:
+            def record(conn):
+                conn.execute(*args)
+                conn.execute(platform_admin.METER, billing)
+            await self._atomic(record)
+            return
+        await self._db.execute(*args)
         await self._db.commit()
 
     async def history(self, request: History):
@@ -2269,7 +2276,7 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
                 "WHERE table_schema = current_schema() AND table_name = 'llm_calls' AND column_name = 'action_id'"
             ) != "text":
                 await conn.execute("ALTER TABLE llm_calls ALTER COLUMN action_id TYPE TEXT")
-            for statement in _REPLAY_SCHEMA + dataset_store.SCHEMA + governance_store.SCHEMA:
+            for statement in _REPLAY_SCHEMA + dataset_store.SCHEMA + governance_store.SCHEMA + inbox.SCHEMA + platform_admin.SCHEMA:
                 await conn.execute(statement)
             await conn.execute("ALTER TABLE eval_versions ADD COLUMN IF NOT EXISTS thresholds TEXT NOT NULL DEFAULT '{}'")
             await conn.execute("ALTER TABLE replay_steps ADD COLUMN IF NOT EXISTS initial_total INTEGER")
@@ -2488,9 +2495,9 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
                    status_code=200, error_detail=None, framework=None,
                    thread_id=None, step_index=None, turn_index=None,
                    prev_action_id=None, run_id=None, iteration=None,
-                   loop_flags=None, team=None, checkpoint=None) -> None:
+                   loop_flags=None, team=None, checkpoint=None, billing=None) -> None:
         async with self._pool.acquire() as conn, (
-            conn.transaction() if checkpoint else contextlib.nullcontext()
+            conn.transaction() if checkpoint or billing else contextlib.nullcontext()
         ):
             await conn.execute(
                 """
@@ -2537,6 +2544,8 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
                 resp.cache_write_1h_tokens, resp.reasoning_tokens,
                 json.dumps(price_evidence(req, resp), separators=(",", ":")),
             )
+            if billing:
+                await conn.execute(dataset_store._sql(platform_admin.METER), *billing)
             if checkpoint:
                 await conn.execute("""
                     INSERT INTO loop_checkpoints(session_id,action_id,payload) VALUES ($1,$2,$3)
