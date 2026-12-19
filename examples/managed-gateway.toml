@@ -1,0 +1,29 @@
+# Point AGENTICLEDGER_CONFIG at this file. Supply credentials through the environment.
+[governance]
+shared_budgets = true
+
+[managed_gateway]
+probe_seconds = 300
+
+[managed_gateway.guardrails]
+sensitive = "mask"
+block_injection = true
+deny_output = ["internal account notes"]
+
+[managed_gateway.models."gpt-4o"]
+provider = "openai"
+key_env = "AGENTICLEDGER_MODEL_SECRET_PRIMARY"
+
+[managed_gateway.models."gpt-4o-mini"]
+provider = "openai"
+key_env = "AGENTICLEDGER_MODEL_SECRET_PRIMARY"
+
+[managed_gateway.routes.receipt]
+teams = ["Support"]
+targets = ["gpt-4o"]
+strategy = "ordered"
+candidate = "gpt-4o-mini"
+required_text = "Order received"
+max_latency_ms = 10000
+samples = 10
+every = 20

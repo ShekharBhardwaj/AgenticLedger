@@ -1,5 +1,8 @@
 # Intelligent gateway
 
+For provider credentials, cross-provider failover, managed chat policies and monitored trials,
+start with [Managed chat](managed-gateway.md). This page covers pass-through routing.
+
 The proxy normally forwards the requested model. Optional rules let you run
 a controlled model trial, use a fallback when capacity runs out, and reuse
 answers to repeated FAQ questions. A [cost recommendation](cost-optimization.md)

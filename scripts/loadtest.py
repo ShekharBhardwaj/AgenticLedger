@@ -52,23 +52,38 @@ def _openai_response() -> dict:
     }
 
 
-async def measure_throughput(dsn: str, calls: int, concurrency: int) -> dict:
+async def measure_throughput(dsn: str, calls: int, concurrency: int, managed: bool = False) -> dict:
     """Proxied calls/sec through the real app with a mock upstream."""
-    app = create_app(upstream_url=UPSTREAM, dsn=dsn)
-    payload = {"model": "gpt-4o",
+    from agenticledger.proxy.auth import generate_token
+
+    options = {}
+    token, hashed = generate_token()
+    if managed:
+        options = dict(managed_gateway=dict(models={"gpt-4o": dict(provider="openai")},
+                                            routes={"bench": dict(teams=["bench"], targets=["gpt-4o"])}),
+                       managed_transport=httpx.MockTransport(lambda r: httpx.Response(
+                           200, json={"data": []} if r.method == "GET" else _openai_response())))
+    app = create_app(upstream_url=UPSTREAM, dsn=dsn, **options)
+    endpoint = "/ai/v1/chat/completions" if managed else "/v1/chat/completions"
+    payload = {"model": "bench" if managed else "gpt-4o",
                "messages": [{"role": "user", "content": "load test"}]}
     canned = _openai_response()
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://ledger.test"
     ) as client, app.router.lifespan_context(app):
+        if managed:
+            await app.state.store.create_token("load-" + hashed[:16], "bench", hashed, "ingest",
+                                               time.time(), time.time() + 3600)
+            client.headers["Authorization"] = "Bearer " + token
+        await app.state.client.aclose()
         app.state.client = httpx.AsyncClient(
             transport=httpx.MockTransport(
                 lambda r: httpx.Response(200, json=canned)),
             base_url=UPSTREAM,
         )
         # Warm up (schema, first-connection costs stay out of the number).
-        (await client.post("/v1/chat/completions", json=payload)).raise_for_status()
+        (await client.post(endpoint, json=payload)).raise_for_status()
 
         latencies: list[float] = []
         pending = iter(range(calls))
@@ -77,7 +92,7 @@ async def measure_throughput(dsn: str, calls: int, concurrency: int) -> dict:
             for i in pending:
                 t0 = time.perf_counter()
                 r = await client.post(
-                    "/v1/chat/completions", json=payload,
+                    endpoint, json=payload,
                     headers={"x-agenticledger-session-id": f"load-{i % 50}",
                              "x-agenticledger-run-id": f"load-run-{i % 25}"},
                 )
@@ -161,6 +176,7 @@ async def measure_scale(dsn: str, seed: int, db_path: Path | None) -> dict:
 
 async def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--managed", action="store_true", help="Benchmark managed chat with a virtual team key")
     ap.add_argument("--calls", type=int, default=2000)
     ap.add_argument("--concurrency", type=int, default=32)
     ap.add_argument("--seed", type=int, default=1_000_000)
@@ -170,6 +186,8 @@ async def main() -> int:
 
     if args.concurrency < 1 or args.calls < 1 or args.seed < 0:
         ap.error("calls and concurrency must be positive and seed non-negative")
+    if args.managed and args.dsn:
+        ap.error("Managed benchmarks create a temporary team key. Use the isolated SQLite backend.")
     if args.dsn:
         dsn, db_path = args.dsn, None
     else:
@@ -178,7 +196,7 @@ async def main() -> int:
 
     print(f"backend: {dsn.split(':', 1)[0]}", file=sys.stderr)
     results = {"throughput": await measure_throughput(
-        dsn, args.calls, args.concurrency)}
+        dsn, args.calls, args.concurrency, args.managed)}
     print(json.dumps(results["throughput"]), file=sys.stderr)
     if args.seed:
         results["scale"] = await measure_scale(dsn, args.seed, db_path)

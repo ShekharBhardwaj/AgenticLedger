@@ -183,6 +183,7 @@ export default function GatewayPanel() {
   return <div className="reports"><section className="gateway-panel" aria-label="Intelligent gateway">
     <div className="gw-line">
       <h2 className="page-title">Gateway</h2>
+      <a href="#/overview">Managed providers &amp; trials →</a>
       {!editor && <div className="gw-actions">
         <button disabled={busy} onClick={() => setRefresh(n => n + 1)}><RefreshCw size={14} aria-hidden />Refresh gateway</button>
         {data?.audit_enabled && page === "Routes" && <button disabled={busy} className="gw-primary"

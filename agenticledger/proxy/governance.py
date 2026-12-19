@@ -128,7 +128,10 @@ class Governance:
         costs = [estimate_call_cost(normalize_request(dict(body, model=m), path)) for m in targets]
         estimate = None if None in costs else max(costs)
         facts = dict(meta, provider=req.provider, tools=bool(body.get("tools") or body.get("functions") or req.tools))
-        matches = [r for r in self.rules if _matches(r, facts, [req.model_id, *targets], estimate)]
+        providers = (pool or {}).get("providers", {})
+        matches = [r for r in self.rules if any(
+            _matches(r, dict(facts, provider=providers.get(m, req.provider)), [req.model_id, m], estimate)
+            for m in targets)]
         if not matches:
             return None
         summary = {"rules": [r["name"] for r in matches], "provider": req.provider,

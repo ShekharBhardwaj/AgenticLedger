@@ -8,6 +8,8 @@ from .auditchain import GENESIS, row_hash
 from .dataset_store import _sql
 
 SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS managed_routes (
+        name TEXT PRIMARY KEY, snapshot TEXT NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS gateway_revisions (
         version INTEGER PRIMARY KEY, created DOUBLE PRECISION NOT NULL,
         actor TEXT NOT NULL, routes TEXT NOT NULL, restored_from INTEGER,
@@ -93,6 +95,15 @@ def _check(rows, limits, buckets, action, amount, now):
 
 
 class SQLiteGovernance:
+    async def update_route(self, name, update):
+        def write(conn):
+            row = conn.execute("SELECT snapshot FROM managed_routes WHERE name=?", (name,)).fetchone()
+            snapshot, result = update(row[0] if row else None)
+            conn.execute("""INSERT INTO managed_routes VALUES (?,?) ON CONFLICT(name)
+                          DO UPDATE SET snapshot=excluded.snapshot""", (name, snapshot))
+            return result
+        return await self._atomic(write)
+
     async def _atomic(self, operation):
         # A single aiosqlite worker turn prevents unrelated writes on the same
         # connection from committing midway. Acquire the file lock before reading.
@@ -142,6 +153,15 @@ class SQLiteGovernance:
 
 
 class PostgresGovernance:
+    async def update_route(self, name, update):
+        async with self._pool.acquire() as conn, conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock(9766,hashtext($1))", name)
+            old = await conn.fetchval("SELECT snapshot FROM managed_routes WHERE name=$1", name)
+            snapshot, result = update(old)
+            await conn.execute("""INSERT INTO managed_routes VALUES ($1,$2) ON CONFLICT(name)
+                              DO UPDATE SET snapshot=excluded.snapshot""", name, snapshot)
+            return result
+
     async def reserve_budget(self, limits, action, amount):
         async with self._pool.acquire() as conn, conn.transaction():
             # Acquire overlapping buckets in one stable order, then read a fresh snapshot.

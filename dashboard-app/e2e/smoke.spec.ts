@@ -1577,3 +1577,28 @@ test("Gateway fits a small screen and explains shadowed rules before publishing"
   await panel.getByRole("button", { name: "Cancel" }).click();
   await expect(panel.locator(".gateway-rule").first()).toContainText("With tools");
 });
+
+test("managed enterprise walkthrough uses the live gateway with simulated providers", async ({ page }) => {
+  await page.goto("http://127.0.0.1:8100/app#/overview");
+  const result = page.locator(".gateway-panel [role=status]");
+  await page.getByRole("button", { name: "Check return window" }).click();
+  await expect(result).toContainText("18 days");
+  await page.getByRole("button", { name: "Simulate outage" }).click();
+  await expect(result).toContainText("demo-fast · 2 attempt");
+  await page.getByRole("button", { name: "Test blocked prompt" }).click();
+  await expect(result).toContainText("Input blocked");
+  await page.getByRole("button", { name: "Start demo trial" }).click();
+  await expect(result).toContainText("Trial started");
+  await page.getByRole("button", { name: "Send order 4822" }).click();
+  await expect(result).toContainText("Trial rolled back");
+  await page.getByRole("button", { name: "Send order 4822" }).click();
+  await expect(result).toContainText("demo-original");
+  await page.getByRole("button", { name: "Check demo-original", exact: true }).click();
+  await expect(result).toContainText("Catalog check HTTP 200");
+  await page.getByRole("button", { name: "Security", exact: true }).click();
+  await expect(page.getByText("input · possible prompt injection")).toBeVisible();
+  await page.getByRole("button", { name: "Simulate policy" }).click();
+  await expect(result).toContainText("[REDACTED:email]");
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+});

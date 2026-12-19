@@ -18,6 +18,7 @@ Reads config from environment variables:
     AGENTICLEDGER_HANDOFF_KEY          Fernet key for queued handoffs
     AGENTICLEDGER_BILLING              JSON tenant usage plan
     AGENTICLEDGER_BILLING_KEY          Separate key for signing usage statements
+    AGENTICLEDGER_MANAGED_GATEWAY      JSON managed provider, guardrail and trial configuration
     AGENTICLEDGER_GATEWAY              JSON routing rules and optional local semantic cache
     AGENTICLEDGER_DSN                   Database URL (default: sqlite:///agenticledger.db,
                                       relative to the cwd; `agenticledger start` defaults to
@@ -223,6 +224,7 @@ app = serve(
     upstream_url=upstream_url,
     dsn=dsn,
     upstream_auto=upstream_auto,
+    managed_gateway=os.environ.get("AGENTICLEDGER_MANAGED_GATEWAY") or None,
     gateway_config=os.environ.get("AGENTICLEDGER_GATEWAY") or None,
     governance_config=os.environ.get("AGENTICLEDGER_GOVERNANCE") or None,
     agent_config=os.environ.get("AGENTICLEDGER_AGENTS") or None,

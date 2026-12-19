@@ -30,6 +30,7 @@ classifiers = [
 dependencies = [
     "qrcode>=7",   # terminal QR for `agenticledger share` pairing
     "fastapi>=0.110",
+    "pydantic>=2.7",
     "uvicorn[standard]>=0.29",
     # The ecosystem's successor to httpx (same public API, new package name).
     # Migrating ended the old <1.0 cap that was one popular-framework bump

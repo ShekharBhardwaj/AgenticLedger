@@ -8,6 +8,9 @@ model would do better, test the same case in **Evaluations**.
 [Use your own data](#use-your-own-data) · [Choose checks](#choose-checks) ·
 [Manage the ledger](#manage-the-ledger) · [Troubleshoot](#troubleshoot)
 
+**Testing the gateway?** The same temporary ledger has an [enterprise walkthrough](managed-gateway.md#try-the-whole-workflow-without-provider-charges)
+in **Overview**. Open **Security** to simulate a text rule or inspect recent incidents.
+
 ## Try the support desk demo
 
 **Goal** — Cut model spend by at least half while answering three support questions

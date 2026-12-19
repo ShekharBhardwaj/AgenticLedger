@@ -426,3 +426,74 @@ def test_queue_rechecks_stop_and_identity_after_audit(proxy, settings, monkeypat
         assert c.post("/agents/inbox/claim", headers=bearer(receiver)).status_code == 403
     retry = c.post("/agents/inbox/claim", headers=bearer(grant(c, "billing")))
     assert retry.json()["delivery"]["message"] == "after stop"
+
+
+def test_a2a_discovery_and_delivery_tasks(proxy, settings, monkeypatch):
+    from cryptography.fernet import Fernet
+
+    monkeypatch.setenv("AGENTICLEDGER_HANDOFF_KEY", Fernet.generate_key().decode())
+    config = dict(a2a_url="https://gateway.invalid", identities={
+        "support": {"handoffs": ["billing"]}, "other": {"handoffs": ["billing"]},
+        "billing": {"inbox": {"mode": "queue"}}})
+    c = proxy(agent_config=config)
+    path = "/agents/a2a/billing"
+    card = path + "/.well-known/agent-card.json"
+    support, billing, other = (
+        bearer(grant(c)), bearer(grant(c, "billing")), bearer(grant(c, "other")))
+    assert c.get(card, headers=billing).status_code == 403
+    assert c.get(card, headers=support).json()["url"] == "https://gateway.invalid" + path
+
+    def call(method, headers=support, **params):
+        return c.post(path, headers=headers, json=rpc(method, **params)).json()
+
+    msg = dict(messageId="order-1", role="user", kind="message", parts=[dict(kind="text", text="private")])
+    result = call("message/send", message=msg)["result"]
+    assert result["status"]["state"] == "submitted"
+    ref = result["id"]
+    assert call("message/send", message=msg)["result"]["id"] == ref
+    assert call("tasks/get", other, id=ref)["error"]["code"] == -32001
+    assert call("tasks/cancel", id=ref)["result"]["status"]["state"] == "canceled"
+    assert call("tasks/get", id=ref)["result"]["status"]["state"] == "canceled"
+    assert c.post("/agents/inbox/claim", headers=billing).json()["delivery"] is None
+    ref = call("message/send", message=dict(msg, messageId="order-2"))["result"]["id"]
+    delivery = c.post("/agents/inbox/claim", headers=billing).json()["delivery"]
+    assert delivery["id"] == ref
+    assert call("tasks/get", id=ref)["result"]["status"]["state"] == "working"
+    assert call("tasks/cancel", id=ref)["error"]["code"] == -32002
+    assert c.post("/agents/inbox/" + ref + "/ack", headers=billing, json={"lease": delivery["lease"]}).is_success
+    assert call("tasks/get", id=ref)["result"]["status"]["state"] == "completed"
+    assert "private" not in c.get("/api/audit", headers=ADMIN).text
+
+
+def test_outbound_a2a(proxy, settings):
+    config = json.loads(json.dumps(CONFIG))
+    config["identities"]["billing"]["inbox"]["mode"] = "a2a"
+    client = proxy(agent_config=config)
+    sent = []
+
+    def receive(request):
+        request_body = json.loads(request.content)
+        sent.append(request_body)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": request_body["id"],
+                                        "result": {"kind": "task", "status": {"state": "submitted"}}})
+
+    client.app.state.agents.transport = httpx.MockTransport(receive)
+    assert client.post(PEER, headers=bearer(grant(client)), json={"message": "refund"}).is_success
+    assert sent[0]["method"] == "message/send"
+    assert sent[0]["params"]["message"]["parts"] == [{"kind": "text", "text": "refund"}]
+
+
+def test_mcp_completion_is_limited_to_granted_resource_ids(proxy, settings):
+    client = proxy(agent_config=dict(servers=CONFIG["servers"], identities={
+        "support": dict(resources=["shop/order://4821", "shop/order://5183"], templates=["shop/order://{id}"])}))
+    auth = bearer(grant(client))
+
+    def invoke(method, **params):
+        return client.post(MCP, headers=auth, json=rpc(method, **params)).json()
+
+    assert "completions" in invoke("initialize")["result"]["capabilities"]
+    template = invoke("resources/templates/list")["result"]["resourceTemplates"][0]
+    result = invoke("completion/complete", ref={"type": "ref/resource", "uri": template["uriTemplate"]},
+                    argument={"name": "id", "value": "48"})
+    assert result["result"]["completion"]["values"] == ["4821"]
+    assert invoke("resources/read", uri="order://4822")["error"]["code"] == -32003

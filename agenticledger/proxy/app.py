@@ -164,6 +164,7 @@ from .reservations import (
 from .steps import build_steps
 from .store import Store
 from .stream import call_failed, detect_stream_error, is_stream_error, reconstruct_from_sse
+from .universal import Universal
 
 logger = logging.getLogger(__name__)
 
@@ -393,6 +394,8 @@ def create_app(
     replay_targets: Optional[dict] = None,  # {"openai": {"url", "key"}, "anthropic": {...}}
     oidc_config: Optional[OIDCConfig] = None,   # sign in with an identity provider (0.16)
     gateway_config: Optional[dict | str] = None,
+    managed_gateway: Optional[dict | str] = None,
+    managed_transport=None,
     governance_config: Optional[dict | str] = None,
     agent_config: Optional[dict | str] = None,
     billing_config: Optional[dict | str] = None,
@@ -481,7 +484,7 @@ def create_app(
         store = await Store.connect(dsn, leader=leader) if leader else await Store.connect(dsn)
         app.state.store = store
         try:
-            async with _running(app):
+            async with _running(app), universal.running(store, leader):
                 yield
         finally:
             await store.close()
@@ -1953,10 +1956,18 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         await store.mark_run_ended(run_id, time.time())
         return JSONResponse({"run_id": run_id, "status": "ended"})
 
+    async def refresh_stop(state):
+        marker = (await state.store.get_labels("fleet")).get("stop")
+        if marker and not state.calls_stopped:
+            state.stop_generation += 1
+        state.calls_stopped = {"by": marker.get("name"), "since": marker.get("updated_at")} if marker else None
+
     @app.get("/api/stop")
     async def api_stop_state(request: Request) -> JSONResponse:
         """Is stop all calls engaged, by whom, since when."""
         principal = await _require(request, ROLE_VIEWER)
+        if distributed:
+            await refresh_stop(request.app.state)
         stop = request.app.state.calls_stopped
         return JSONResponse({
             "calls_stopped": bool(stop),
@@ -1974,6 +1985,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         principal = await _require_fleet(request, ROLE_EDITOR)
         await _audit(principal, request, "stop_all", None,
                      "stop all calls engaged: every call refused at the wall")
+        if distributed:
+            await refresh_stop(request.app.state)
         if not request.app.state.calls_stopped:
             who = _operator_name(principal)
             await request.app.state.store.set_label("fleet", "stop", name=who)
@@ -2421,6 +2434,14 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
     governance.install(app, _require, _audit, _redactor, budget_daily)
 
     routing.install(app, _require_fleet, _audit)
+    universal = Universal(managed_gateway, managed_transport, _auth_enabled, audit_enabled)
+    distributed = universal.config.active_active
+    if distributed and (leader or not governance.shared or not dsn.startswith(("postgres:", "postgresql:"))
+                        or _loop_action == "block" or not _audit_hmac_key or not _ingest_key or not _api_key
+                        or len({_api_key, _ingest_key, _audit_hmac_key}) != 3 or not universal.routes):
+        raise ValueError("Active-active requires managed routes, PostgreSQL, shared budgets, distinct admin, "
+                         "ingest and audit keys, no leader and loop mode warn or off.")
+    universal.install(app, _require_fleet, _audit)
 
     @app.get("/api/gateway")
     async def api_gateway(request: Request) -> JSONResponse:
@@ -4208,7 +4229,23 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         team_budget: Optional[float] = None
         card_policy: Optional[Policy] = None
         supplied_ingest = request.headers.get("x-agenticledger-ingest-key")
-        if supplied_ingest and not (_ingest_key and hmac.compare_digest(supplied_ingest, _ingest_key)):
+        managed = path == "ai/v1/chat/completions" and request.method == "POST"
+        auth_headers = request.headers.getlist("authorization")
+        if any("agl_" in v for k in ("x-api-key", "api-key", "x-goog-api-key")
+               for v in request.headers.getlist(k)):
+            raise HTTPException(403, "Use a virtual key as a bearer credential.")
+        if managed:
+            if not universal.routes:
+                raise HTTPException(404, "Managed gateway disabled.")
+            path = "v1/chat/completions"
+            parts = auth_headers[0].split() if len(auth_headers) == 1 else []
+            if (len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].startswith("agl_")
+                    or supplied_ingest or "origin" in request.headers or request.url.query):
+                raise HTTPException(401, "Supply one virtual team bearer key from a server client.")
+            supplied_ingest = parts[1]
+        elif path == "ai" or path.startswith("ai/") or any("agl_" in h for h in auth_headers):
+            raise HTTPException(403, "Use a virtual bearer key only on /ai/v1/chat/completions.")
+        if supplied_ingest and (managed or not (_ingest_key and hmac.compare_digest(supplied_ingest, _ingest_key))):
             card = await request.app.state.store.get_token_by_hash(hash_token(supplied_ingest))
             if card and _token_is_valid(card) and card.get("role") == ROLE_INGEST:
                 team_name = card.get("name")
@@ -4274,6 +4311,17 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                 await _audit(None, request, "policy_denied", details="invalid request body", actor_source="ingest")
                 return JSONResponse({"error": {"type": "policy_denied", "message": "Expected a JSON object."}},
                                     status_code=400)
+
+        async def incident(direction, reason):
+            await _audit(None, request, "guardrail", team_name, f"{direction} · {reason}",
+                         actor_source="ingest", required=True)
+
+        if managed:
+            body_json, pool = await universal.prepare(body_json, team_name, incident)
+            if distributed:
+                store = request.app.state.store
+                await refresh_stop(request.app.state)
+                request.app.state.stopped_runs = set(await store.get_labels("stopped"))
 
         is_llm_path = body_json is not None
         is_count_tokens = is_llm_path and path in _COUNT_TOKENS_PATHS
@@ -4371,8 +4419,9 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                 _judged = normalize_request(body_json, path)
             if _judged is None:
                 return await _file_refusal("policy_denied", "Could not check model policy.", status=400)
-            list_error = check_policies(
-                _judged.model_id, _judged.provider, _fleet_policy, card_policy)
+            providers_to_check = pool.rule["providers"].values() if managed else [_judged.provider]
+            list_error = next((error for provider in providers_to_check if
+                               (error := check_policies(_judged.model_id, provider, _fleet_policy, card_policy))), None)
             if list_error:
                 return await _file_refusal(
                     refusal_type(list_error), list_error, status=403)
@@ -4383,12 +4432,12 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         if is_llm_path and not is_count_tokens:
             try:
                 dimensions = (meta.get("session_id"), meta.get("agent_name"), meta.get("user_id"))
-                if leader:
+                if leader or distributed:
                     rate_error = await _rate_limiter.check_shared(request.app.state.store._pool, *dimensions)
                 else:
                     rate_error = _rate_limiter.check(*dimensions)
             except Exception:
-                if leader:
+                if leader or distributed:
                     return await _file_refusal("rate_unavailable", "Shared rate limit unavailable.", status=503)
                 logger.warning("Rate limiter check failed — allowing call through", exc_info=True)
                 rate_error = None
@@ -4411,12 +4460,13 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                     f"DELETE /api/sessions/{_sid}/loop-block",
                     status=429, headers={"Retry-After": "60"})
 
-        route = (gateway.plan(path, body_json, len(body_bytes))
+        route = universal.plan(pool) if managed else (gateway.plan(path, body_json, len(body_bytes))
                  if gateway.pools else None)
         if route:
             # Every possible dispatch is governed, including a retry after a 429.
             for target in route.models:
-                error = check_policies(target, route.pool.rule["provider"], _fleet_policy, card_policy)
+                provider = pool.rule["providers"][target] if managed else route.pool.rule["provider"]
+                error = check_policies(target, provider, _fleet_policy, card_policy)
                 if error:
                     return await _file_refusal(refusal_type(error), error, status=403)
 
@@ -4678,8 +4728,20 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         start = time.monotonic()
         client = _upstream_client(request.app, path)
         query = dict(request.query_params)
-        forward_headers = _outbound_headers(request.app, client, path, request.method,
-                                            forward_headers, body_bytes, query)
+        if not managed:
+            forward_headers = _outbound_headers(request.app, client, path, request.method,
+                                                forward_headers, body_bytes, query)
+        output_blocked = False
+
+        async def still_allowed():
+            store = request.app.state.store
+            current = await store.get_token_by_hash(hash_token(supplied_ingest))
+            if not current or not _token_is_valid(current) or current["role"] != ROLE_INGEST:
+                raise HTTPException(403, "Virtual key no longer available.")
+            if stopped() or (distributed and ((await store.get_labels("fleet")).get("stop")
+                             or (_stopped_run and _stopped_run in await store.get_labels("stopped")))):
+                raise HTTPException(403, "Operator stop active.")
+
         lookup = None
         if (route and route.pool.active and route.pool.rule.get("semantic_cache") and gateway.allow_cache
                 and path == "v1/chat/completions"):
@@ -4690,6 +4752,9 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             if lookup and lookup.answer:
                 body_json["model"] = route.model
                 upstream_resp = cached_response(route.model, lookup.answer)
+            elif managed:
+                upstream_resp, output_blocked = await universal.send(
+                    route, body_json, action_id, still_allowed, incident)
             elif route:
                 upstream_resp, _ = await route.send(
                     client, _upstream_path(client, path), body_json, forward_headers, query, stopped)
@@ -4717,6 +4782,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         if is_llm_call:
             try:
                 canonical_req = normalize_request(body_json, path)
+                if managed:
+                    canonical_req.provider = pool.rule["providers"][route.model]
                 status_code = upstream_resp.status_code
                 if status_code == 200:
                     canonical_resp = normalize_response(
@@ -4737,7 +4804,9 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                         _warn_wire_mismatch(mismatch)
                 await _capture(_CaptureJob(
                     action_id, canonical_req, canonical_resp,
-                    status_code, error_detail, meta, _budget_warning,
+                    # The provider completed and billed the call. Its usage must count against
+                    # every budget even when the gateway withholds the answer from the caller.
+                    status_code, "output withheld by gateway" if output_blocked else error_detail, meta, _budget_warning,
                     reservation=reservation, completed=True,
                 ))
                 admission.pop_all()
@@ -4747,6 +4816,9 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         else:
             release_reservation(reservation)
 
+        if output_blocked:
+            return JSONResponse({"error": {"type": "policy_denied", "message": "Output failed gateway checks."}},
+                                status_code=403, headers=route.headers())
         return Response(
             content=upstream_resp.content,
             status_code=upstream_resp.status_code,

@@ -54,7 +54,9 @@ export default function GatewayAccess({ report }: { report: Report }) {
 
   return <>
     <h3>Team keys</h3>
-    <p>Send a team key in <code>x-agenticledger-ingest-key</code> alongside the provider credentials.
+    <p>For <a href="#/overview">managed chat</a>, choose the exact team name listed on a route.
+      Use this key as your app’s bearer token at <code>/ai/v1/chat/completions</code>. The gateway supplies the provider key.</p>
+    <p>For pass-through traffic, send a team key in <code>x-agenticledger-ingest-key</code> alongside the provider credentials.
       It identifies the team for budgets and reporting. It cannot open the dashboard.</p>
     {!report.ingest_required && <p className="gw-warning">This relay accepts requests without a team key.
       Configure an ingest key before relying on team limits. <a href="#/settings/config?q=AGENTICLEDGER_INGEST_KEY">Ingest settings →</a></p>}

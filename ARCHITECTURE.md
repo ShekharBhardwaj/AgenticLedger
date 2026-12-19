@@ -1,6 +1,12 @@
 # Architecture
 
-A standalone process or an active tenant replica owns live dispatch.
+The [managed chat endpoint](docs/managed-gateway.md) is the only path that supports
+active-active model dispatch across standalone workers. It adds a strict text
+contract and provider translation around the existing policy, admission and
+capture path. PostgreSQL serializes per-route trial transitions and shared
+limits. No database lock spans a provider request.
+
+For the ordinary proxy, a standalone process or an active tenant replica owns live dispatch.
 The model relay, replay workers and agent gateway use separate credentials
 and policies. The dashboard can read traces, change policy and initiate
 replays. The ledger stores operational state, audit evidence and optional

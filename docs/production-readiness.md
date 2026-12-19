@@ -127,3 +127,33 @@ ingress, sustained production traffic and multi-node contention.
    configuration with the same key versions. Verify readiness, trace reads,
    queue state, audit integrity and a synthetic request before reopening
    traffic. Restore a backup only under the deployment's data recovery plan.
+
+## Managed gateway qualification
+
+Run the full SQLite and PostgreSQL suites in CI plus the dashboard smoke
+suite. The repository tests cover synthetic provider failure, masking and
+blocking, billed output refusals, expiry of a pending trial, competing
+workers, fleet stops and queued task cancellation. Run the local benchmark
+in an isolated environment with no live credentials.
+
+```sh
+python scripts/loadtest.py --managed --calls 1000 --concurrency 24 --seed 100000
+```
+
+The benchmark verifies capture counts and reports p50 and p95 latency.
+Model replies are simulated. Database size, load and hardware change these
+numbers. Treat these tests as local regression checks.
+
+Before admitting production traffic, collect staging evidence for each gate.
+
+| Gate | Evidence to record |
+| --- | --- |
+| Provider permissions | Small authorized calls with each intended model, usage reconciliation, a revoked key and a real catalog probe |
+| Policy | Approved redaction cases, false-positive review, no raw blocked text in captures and no direct route to underlying services |
+| Availability | Two independent hosts, one shared primary, load-balancer drain, restart during a pending trial, database interruption and recovery |
+| Capacity | Sustained traffic at the intended mix, tail latency, connection pool saturation, missing captures and comparison with agreed service objectives |
+| Recovery | Backup restoration, audit verification, credential rotation and trial stop with a documented owner |
+| Interoperability | Named MCP and A2A client and server versions exercised with actual credentials and expected permission denials |
+
+Use the [managed deployment instructions](managed-gateway.md#active-active-deployment).
+Keep traffic in staging until the deployment owner accepts these results.

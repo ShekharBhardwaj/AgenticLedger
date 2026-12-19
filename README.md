@@ -15,6 +15,8 @@ Trace AI agent calls, inspect tool use and estimate spend from recorded token us
 
 [Website](https://agentic-ledger.dev) · [Integrations](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/integrations/README.md) · [Deployment](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/deployment.md) · [Architecture](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/ARCHITECTURE.md)
 
+**Try the managed gateway.** [Walk through a simulated provider outage, a blocked prompt and an automatic trial rollback](docs/managed-gateway.md). The demo includes Support and Finance, separate budgets and a deliberately incorrect answer. No provider credentials are needed.
+
 **New to the dashboard?** [Try the support desk demo](docs/dashboard.md#try-the-support-desk-demo) with simulated replies, or [find a task](docs/dashboard.md#find-a-task) in your own ledger.
 
 ## Quick Start
@@ -146,6 +148,8 @@ Open the [dashboard](http://127.0.0.1:8000/app) on your running proxy. It update
 | Test answers against known facts | **Evaluations** → [verify cases and replay a dataset](docs/evaluation-datasets.md) |
 | Find a cheaper model that passes my checks | **Savings** → [estimate a trial](docs/cost-optimization.md) |
 | Understand recorded costs by model, project or team | **Reports** |
+| Try managed providers and a virtual key | **Overview** → [managed chat](docs/managed-gateway.md#configure-your-own-provider) |
+| Simulate a text policy and inspect interventions | **Security** → [policies and trials](docs/managed-gateway.md#policies-and-trials) |
 | Split traffic, add fallbacks or roll back a change | **Gateway** → [try the routing demo](docs/intelligent-gateway.md#try-the-simulated-support-desk) |
 | Issue a team key and set its spending limit | **Gateway** → **Team keys** |
 | Check access, approvals or configuration | **Settings** → [choose a section](docs/dashboard.md#manage-the-ledger) |

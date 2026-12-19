@@ -1,0 +1,208 @@
+"""Managed chat data plane and fleet-only control plane."""
+import asyncio
+import hashlib
+import json
+from contextlib import asynccontextmanager, suppress
+
+import httpx2 as httpx
+from fastapi import HTTPException, Request
+from fastapi.responses import JSONResponse
+from pydantic import Field, ValidationError
+
+from .agents import _body
+from .auth import ROLE_ADMIN
+from .gateway import Plan, Pool
+from .guardrails import Chat, Guard, Name, Rules, Strict
+from .model_routing import Decisions, Route
+from .model_transport import Model, Transport
+
+
+class Config(Strict):
+    models: dict[Name, Model] = Field(default_factory=dict, max_length=128)
+    routes: dict[Name, Route] = Field(default_factory=dict, max_length=128)
+    guardrails: Rules = Field(default_factory=Rules)
+    active_active: bool = False
+    probe_seconds: int = Field(default=300, ge=30, le=86400)
+
+
+class Universal:
+    def __init__(self, raw, transport, authenticated, audit_enabled):
+        try:
+            self.config = Config.model_validate(json.loads(raw) if isinstance(raw, str) else
+                                                {} if raw is None else raw)
+        except ValueError:
+            raise ValueError("Invalid managed_gateway configuration. Check model, route and policy fields.") from None
+        cfg = self.config
+        if cfg.routes and (not audit_enabled or not (authenticated or isinstance(transport, httpx.MockTransport))):
+            raise ValueError("Managed routes require dashboard authentication and auditing.")
+        if bool(cfg.models) != bool(cfg.routes):
+            raise ValueError("Configure managed models and routes together.")
+        self.guard = Guard(cfg.guardrails)
+        self.routes = {}
+        self.transport = Transport(cfg.models, transport)
+        self.pools = {}
+        for name, rule in cfg.routes.items():
+            models = rule.targets + ([rule.candidate] if rule.candidate else [])
+            if len(set(models)) != len(models) or not set(models) <= cfg.models.keys():
+                raise ValueError("Each route needs distinct, registered models.")
+            if rule.candidate and (not rule.required_text or not rule.required_text.strip()):
+                raise ValueError("Set a required answer phrase before offering a trial.")
+            self.routes[name] = Decisions(name, rule, hashlib.sha256(cfg.model_dump_json().encode()).hexdigest())
+            pool = Pool(dict(provider="openai", model=name, targets=dict.fromkeys(models, 1)))
+            pool.rule["providers"] = {m: cfg.models[m].provider for m in models}
+            self.pools[name] = pool
+
+    @asynccontextmanager
+    async def running(self, store, leader):
+        if not self.routes:
+            yield
+            return
+        self.store = store
+        hooks = {"request": [leader.before_dispatch]} if leader else {}
+        async with httpx.AsyncClient(transport=self.transport.mock, trust_env=False, follow_redirects=False,
+                                     timeout=55, event_hooks=hooks) as client:
+            self.transport.client = client
+
+            async def monitor():
+                while True:
+                    for model in self.config.models:
+                        await self.transport.attempt(model)
+                    await asyncio.sleep(self.config.probe_seconds)
+
+            task = asyncio.create_task(monitor())
+            try:
+                yield
+            finally:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+
+    async def prepare(self, body, team, incident):
+        if not body or not isinstance(body.get("model"), str):
+            raise HTTPException(400, "Choose a chat route.")
+        alias = body["model"]
+        if alias not in self.routes or team not in self.config.routes[alias].teams:
+            await incident("input", "route denied")
+            raise HTTPException(403, "Route unavailable for this team.")
+        if body.keys() & {"tools", "tool_choice", "functions", "function_call"}:
+            await incident("input", "tool request denied")
+            raise HTTPException(403, "Text chat only. Use the governed MCP endpoint for tools.")
+        try:
+            chat = Chat.model_validate(body)
+            messages = chat.messages
+            for i, m in enumerate(reversed(messages)):
+                if m.role != ("assistant" if i % 2 else "user") and not (
+                        m.role == "system" and i == len(messages) - 1 and i % 2):
+                    raise ValueError()
+                m.content.encode()
+        except (ValidationError, ValueError):
+            raise HTTPException(400, "Use alternating text messages ending in a user turn. Streaming is disabled.") from None
+        masked = False
+        for m in messages:
+            reason, m.content = self.guard.inspect(m.content, "input")
+            if not m.content:
+                await incident("input", reason)
+                raise HTTPException(403, "Input blocked by gateway policy.")
+            masked |= reason == "masked"
+        if masked:
+            await incident("input", "masked")
+        return chat.model_dump(exclude_none=True, exclude={"stream"}), self.pools[alias]
+
+    async def send(self, plan, body, ref, allowed, incident):
+        route = self.routes[body["model"]]
+        await allowed()
+        plan.models = await self.store.update_route(route.name, route.reserve(ref, body))
+        for model in plan.models:
+            await allowed()
+            plan.attempts += 1
+            body["model"] = model
+            status, value, retry, elapsed = await self.transport.attempt(model, body)
+            reason = "allowed"
+            if value:
+                message = value["choices"][0]["message"]
+                reason, message["content"] = self.guard.inspect(message["content"], "output")
+            blocked = reason not in ("allowed", "masked")
+            passed = await self.store.update_route(route.name,
+                route.observe(ref, model, value, elapsed, retry, blocked))
+            if reason != "allowed":
+                await incident("output", reason)
+            if model == route.candidate and not passed:
+                await incident("trial", "candidate failed checks")
+                blocked = True
+            if value:
+                if blocked:
+                    message["content"] = "[blocked]"
+                return httpx.Response(200, json=value), blocked
+            if not retry:
+                break
+        return httpx.Response(429 if status == 429 else 502, json={"error": {
+            "type": "upstream_error", "message": "No confirmed provider response."}}), False
+
+    def plan(self, pool):
+        return Plan(pool, list(pool.rule["targets"]))
+
+    def install(self, app, require, audit):
+        @app.get("/api/managed")
+        async def overview(request: Request):
+            await require(request, ROLE_ADMIN)
+            store = app.state.store
+            rows = await store._dataset_read("SELECT name,snapshot FROM managed_routes", [])
+            raw = {row["name"]: row["snapshot"] for row in rows}
+            routes = []
+            for name, route in self.routes.items():
+                state = route.read(raw.get(name))
+                routes.append(dict(name=name, **route.rule.model_dump(), metrics=state["metrics"],
+                                   trial=state["trial"], projected=route.recommendation(state)))
+            return JSONResponse(dict(routes=routes, active_active=self.config.active_active,
+                demo=isinstance(self.transport.mock, httpx.MockTransport),
+                providers=[dict(model=m, provider=s.provider, health=self.transport.health.get(m))
+                           for m, s in self.config.models.items()],
+                guardrails=self.config.guardrails.model_dump(),
+                incidents=await store.list_audit(limit=25, action="guardrail")),
+                headers={"Cache-Control": "no-store"})
+
+        if isinstance(self.transport.mock, httpx.MockTransport):
+            @app.post("/api/managed/demo/{scenario}")
+            async def demonstrate(request: Request, scenario: str):
+                await require(request, ROLE_ADMIN)
+                if not hasattr(app.state, "scenarios") or scenario not in ("failure", "blocked", "baseline", "regression"):
+                    raise HTTPException(404, "Unknown demo step.")
+                token, alias, agent, question = app.state.scenarios[scenario]
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                             base_url="http://127.0.0.1") as client:
+                    response = await client.post("/ai/v1/chat/completions", headers={
+                        "authorization": "Bearer " + token, "x-agenticledger-agent-name": agent,
+                        "x-agenticledger-session-id": "demo-" + scenario,
+                    }, json=dict(model=alias, messages=[dict(role="user", content=question)]))
+                value = response.json()
+                return dict(status=response.status_code, model=response.headers.get("x-agenticledger-model"),
+                            attempts=response.headers.get("x-agenticledger-attempts"),
+                            answer=value["choices"][0]["message"]["content"] if response.is_success else
+                            value.get("detail") or value.get("error", {}).get("message"))
+
+        @app.post("/api/managed/simulate")
+        async def simulate(request: Request):
+            await require(request, ROLE_ADMIN)
+            body = await _body(request)
+            text, direction = body.get("text"), body.get("direction")
+            if not isinstance(text, str) or not 1 <= len(text) <= 32768 or direction not in ("input", "output"):
+                raise HTTPException(400, "Supply text and direction.")
+            reason, result = self.guard.inspect(text, direction)
+            return JSONResponse(dict(reason=reason, result=result), headers={"Cache-Control": "no-store"})
+
+        @app.post("/api/managed/probe/{model}")
+        async def probe(request: Request, model: str):
+            actor = await require(request, ROLE_ADMIN)
+            if model not in self.config.models:
+                raise HTTPException(404, "Unknown model.")
+            await audit(actor, request, "connection_test", model, required=True)
+            await self.transport.attempt(model)
+            return self.transport.health[model]
+
+        @app.post("/api/managed/trial/{name}/{action}")
+        async def trial(request: Request, name: str, action: str):
+            actor = await require(request, ROLE_ADMIN)
+            if name not in self.routes or action not in ("start", "stop"):
+                raise HTTPException(404, "Unknown trial.")
+            await audit(actor, request, "trial_" + action + "_requested", name, required=True)
+            return await app.state.store.update_route(name, self.routes[name].change(action))

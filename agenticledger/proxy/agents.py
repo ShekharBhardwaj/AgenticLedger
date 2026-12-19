@@ -57,26 +57,33 @@ class AgentGateway:
             config = json.loads(config)
         if config is None:
             config = {}
-        if not isinstance(config, dict) or config.keys() - {"servers", "identities", "preview_only"}:
+        if not isinstance(config, dict) or config.keys() - {"servers", "identities", "preview_only", "a2a_url"}:
             raise ValueError("Invalid agents configuration.")
         self.preview = config.get("preview_only", False)
         if type(self.preview) is not bool:
             raise ValueError("preview_only must be a boolean.")
         self.servers = {k: Destination.parse(v) for k, v in _table(config.get("servers", {})).items()}
         identities = _table(config.get("identities", {}))
+        self.a2a_url = Destination.parse({"url": config["a2a_url"]}).url.rstrip("/") if "a2a_url" in config else None
+        self.a2a_peers = set()
         self.inboxes = {}
         self.queued = set()
         self.tools = {}
         self.handoffs = {}
+        self.templates = {}
         self.grants = {"tools": self.tools, "resources": {}, "prompts": {}}
         for name, policy in identities.items():
-            if not isinstance(policy, dict) or policy.keys() - {"tools", "resources", "prompts", "handoffs", "inbox"}:
+            if not isinstance(policy, dict) or policy.keys() - {"tools", "resources", "prompts", "handoffs", "inbox", "templates"}:
                 raise ValueError("Unknown agent permission.")
             if policy.get("inbox") == {"mode": "queue"}:
                 self.queued.add(name)
                 self.inboxes[name] = None
             elif "inbox" in policy:
-                self.inboxes[name] = Destination.parse(policy["inbox"], inbox=not self.preview)
+                inbox = policy["inbox"]
+                if isinstance(inbox, dict) and inbox.get("mode") == "a2a":
+                    self.a2a_peers.add(name)
+                    inbox = {k: v for k, v in inbox.items() if k != "mode"}
+                self.inboxes[name] = Destination.parse(inbox, inbox=not self.preview)
             for family, grants in self.grants.items():
                 grants[name] = _names(policy.get(family, []))
                 for grant in grants[name]:
@@ -85,6 +92,19 @@ class AgentGateway:
                              if family == "resources" else _TOOL.fullmatch(item))
                     if server not in self.servers or not valid:
                         raise ValueError("Specify a configured server and exact MCP name or resource URI.")
+            # Each advertised expansion must already be an exact resource grant.
+            self.templates[name] = {}
+            for template in _names(policy.get("templates", [])):
+                server, _, uri = template.partition("/")
+                prefix, marker, suffix = uri.partition("{id}")
+                if (not marker or "{" in prefix + suffix or "}" in prefix + suffix or server not in self.servers
+                        or not re.fullmatch(r"[A-Za-z][A-Za-z0-9+.-]*:[!-~]{1,1024}", uri)):
+                    raise ValueError("Use an MCP template with a single {id} field.")
+                pattern = re.compile(re.escape(server + "/" + prefix) + r"([a-zA-Z0-9_-]+)" + re.escape(suffix))
+                values = sorted(m[1] for grant in self.grants["resources"][name] if (m := pattern.fullmatch(grant)))
+                if not values:
+                    raise ValueError("Each template needs a matching resource grant.")
+                self.templates[name].setdefault(server, {})[uri] = values
             self.handoffs[name] = _names(policy.get("handoffs", []))
         for name, peers in self.handoffs.items():
             if name in peers or peers - self.inboxes.keys():
@@ -209,13 +229,17 @@ class AgentGateway:
 
         @app.post("/agents/handoff/{recipient}")
         async def handoff(request: Request, recipient: str):
-            generation = app.state.stop_generation
             actor = await identify(request)
+            receipt = await deliver(request, recipient, actor, await _body(request),
+                                    request.headers.get("idempotency-key"))
+            return JSONResponse(receipt, status_code=202, headers=_PRIVATE)
+
+        async def deliver(request, recipient, actor, data, key):
+            generation = app.state.stop_generation
             if not self.permits(actor.name, "handoff", recipient):
                 await audit(actor, request, "agent_handoff_denied", recipient if _ID.fullmatch(recipient) else None,
                             actor.token_id)
                 raise HTTPException(403, "This handoff is not permitted.")
-            data = await _body(request)
             if (set(data) != {"message"} or not isinstance(data["message"], str)
                     or not data["message"].strip() or len(data["message"]) > 16000):
                 raise HTTPException(400, "Send one message with at most 16,000 characters.")
@@ -225,11 +249,28 @@ class AgentGateway:
                     raise HTTPException(403, "Operator stop is active.")
                 await audit(actor, request, "agent_enqueue", recipient, actor.token_id, required=True)
                 await check_dispatch(request, actor, generation)
-                receipt = await self.inbox.enqueue(app.state.store, envelope, request.headers.get("idempotency-key"))
-                return JSONResponse(receipt, status_code=202, headers=_PRIVATE)
-            await dispatch(request, actor, "handoff", recipient, self.inboxes[recipient],
-                           lambda delivery: delivery.post(envelope, reply=False))
-            return JSONResponse({"id": envelope["id"], "recipient": recipient}, status_code=202, headers=_PRIVATE)
+                return await self.inbox.enqueue(app.state.store, envelope, key)
+
+            async def transfer(delivery):
+                if recipient in self.a2a_peers:
+                    from .a2a import message
+                    result = await delivery.rpc("message/send", {
+                        "message": message(data["message"], envelope["id"], "user")})
+                    if result.get("kind") not in ("message", "task"):
+                        raise DeliveryError
+                    if result.get("kind") == "task":
+                        status = result.get("status")
+                        if not isinstance(status, dict) or status.get("state") not in ("submitted", "working", "completed"):
+                            raise DeliveryError
+                    return None
+                return await delivery.post(envelope, reply=False)
+
+            await dispatch(request, actor, "handoff", recipient, self.inboxes[recipient], transfer)
+            return {"id": envelope["id"], "recipient": recipient}
+
+        if self.a2a_url:
+            from . import a2a
+            a2a.install(app, self, identify, audit, deliver)
 
         @app.post("/agents/inbox/claim")
         async def claim(request: Request):
@@ -273,16 +314,34 @@ class AgentGateway:
             ref, method, params = body.get("id"), body.get("method"), body.get("params", {})
             if body.get("jsonrpc") != "2.0" or not isinstance(params, dict) or not isinstance(method, str):
                 return JSONResponse(_err(None, -32600, "Invalid request"), status_code=400)
-            if method == "notifications/initialized" and "id" not in body:
+            if method.startswith("notifications/") and "id" not in body:
                 return Response(status_code=202)
             if type(ref) not in (str, int):
                 return JSONResponse(_err(None, -32600, "A request ID is required"), status_code=400)
             capabilities = {k: {} for k, values in grants.items() if values}
+            templates = self.templates[actor.name].get(server, {})
+            if templates:
+                capabilities["completions"] = {}
             if method == "initialize":
                 return JSONResponse(_ok(ref, {"protocolVersion": VERSION, "capabilities": capabilities,
                                               "serverInfo": {"name": "agenticledger", "version": "1"}}))
             if method == "ping":
                 return JSONResponse(_ok(ref, {}))
+            if method == "resources/templates/list" and "resources" in capabilities:
+                entries = [{"name": key, "uriTemplate": key} for key in sorted(templates)]
+                return JSONResponse(_ok(ref, {"resourceTemplates": entries}), headers=_PRIVATE)
+            if method == "completion/complete" and templates:
+                resource, arg = params.get("ref"), params.get("argument")
+                if (not isinstance(resource, dict) or resource.get("type") != "ref/resource"
+                        or not isinstance(resource.get("uri"), str) or not isinstance(arg, dict)
+                        or arg.get("name") != "id" or not isinstance(arg.get("value"), str)):
+                    return JSONResponse(_err(ref, -32602, "Expected a resource template and id prefix."))
+                allowed = templates.get(resource["uri"])
+                if allowed is None:
+                    return JSONResponse(_err(ref, -32003, "Access denied."), headers=_PRIVATE)
+                matches = [v for v in allowed if v.startswith(arg["value"])]
+                return JSONResponse(_ok(ref, {"completion": {"values": matches[:100], "total": len(matches),
+                                                          "hasMore": len(matches) > 100}}), headers=_PRIVATE)
             family = method.partition("/")[0]
             verbs = {"tools": "call", "resources": "read", "prompts": "get"}
             if family not in capabilities or method not in (family + "/list", family + "/" + verbs[family]):

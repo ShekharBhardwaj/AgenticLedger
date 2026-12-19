@@ -116,8 +116,14 @@ Resource grants use the complete URI after the server prefix. Read results
 must match that URI. Prompt grants use exact names and arguments must be
 strings. Keep secrets out of resource URIs and validate argument values
 and embedded data at the server. Treat backend content as untrusted.
-Templates, subscriptions, standing streams, server-initiated requests
-and persistent client sessions remain unsupported.
+For finite catalogs, add `templates = ["orders/order://{id}"]` to the
+identity alongside exact grants such as `resources = ["orders/order://4821"]`.
+`resources/templates/list` returns these templates. The gateway advertises
+[completions](https://modelcontextprotocol.io/specification/2025-06-18/server/utilities/completion)
+when available. `completion/complete` returns only granted IDs matching the
+prefix. Each ID consists of letters, digits, underscores or hyphens. Every
+read still requires an exact grant. Subscriptions, standing streams,
+server-initiated requests and persistent client sessions remain unsupported.
 
 After initialization, an example request body is
 
@@ -189,3 +195,45 @@ A failed dispatch or timeout can leave an unknown outcome. Check the
 destination before repeating a side-effecting request. Model budgets and
 model rate limits are separate from tool execution. Configure limits at
 the ingress and the receiving service.
+
+## Connect an A2A client
+
+This integration uses [A2A 0.3 JSON-RPC](https://a2a-protocol.org/v0.3.0/specification/)
+for text handoffs. Set `a2a_url = "https://gateway.example.com"` under
+`[agents]` to enable inbound discovery and messaging. Use the deployed
+public base URL. Keep the sender's existing handoff grants. Both operations
+require that sender's agent bearer credential.
+
+1. Read `GET /agents/a2a/billing/.well-known/agent-card.json`. The card
+   advertises text delivery and the configured endpoint.
+2. POST this JSON to `/agents/a2a/billing` with the same credential.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "request-1",
+  "method": "message/send",
+  "params": {
+    "message": {
+      "messageId": "order-7332-review",
+      "kind": "message",
+      "role": "user",
+      "parts": [{"kind": "text", "text": "Please verify the refund for order 7332."}]
+    }
+  }
+}
+```
+
+3. A direct recipient returns a delivery receipt. For a queued inbox, the
+   message ID is the delivery deduplication key. Save the returned task ID.
+   Use `tasks/get` or `tasks/cancel` with `params` containing that ID as
+   `id`. Tasks are visible to the sending identity for up to 24 hours.
+   Only unclaimed deliveries can be canceled. Completed means acknowledged
+   by the recipient. Check business completion separately.
+
+To forward to an external A2A agent, set `mode = "a2a"` alongside the
+recipient inbox's fixed HTTPS URL and dedicated key variable. The gateway
+sends a fresh user message via `message/send` and checks acceptance. The
+remote task remains at that service. Direct delivery lacks the queue's
+deduplication guarantees. This profile excludes streaming, push callbacks,
+multi-turn contexts, attachments and long-running business task orchestration.

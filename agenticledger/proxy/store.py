@@ -2244,7 +2244,9 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
 
     @staticmethod
     async def _initialize(pool, leader):
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, conn.transaction():
+            # Serialize schema creation when multiple managed workers cold-start together.
+            await conn.execute("SELECT pg_advisory_xact_lock(9767, 1)")
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS llm_calls (
                     action_id   TEXT        PRIMARY KEY,
@@ -2468,11 +2470,14 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
             await conn.execute("ALTER TABLE llm_calls ALTER COLUMN cost_usd TYPE DOUBLE PRECISION")
             for statement in _HISTORY_INDEXES:
                 await conn.execute(statement)
+            # Both active-active workers and elected tenant leaders use shared rate limits.
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS rate_events(bucket TEXT NOT NULL, at_time TIMESTAMPTZ NOT NULL);
+                CREATE INDEX IF NOT EXISTS rate_window ON rate_events(bucket);
+                CREATE INDEX IF NOT EXISTS rate_expiry ON rate_events(at_time);
+            """)
             if leader:
                 await conn.execute("""
-                    CREATE TABLE IF NOT EXISTS rate_events(bucket TEXT NOT NULL, at_time TIMESTAMPTZ NOT NULL);
-                    CREATE INDEX IF NOT EXISTS rate_window ON rate_events(bucket);
-                    CREATE INDEX IF NOT EXISTS rate_expiry ON rate_events(at_time);
                     CREATE TABLE IF NOT EXISTS loop_checkpoints(
                         session_id TEXT PRIMARY KEY,
                         action_id TEXT REFERENCES llm_calls(action_id) ON DELETE CASCADE,
