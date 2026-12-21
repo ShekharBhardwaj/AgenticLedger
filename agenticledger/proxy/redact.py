@@ -177,6 +177,8 @@ def captured_error(detail: Optional[str], level: str, redactor: Optional[Redacto
     if not detail:
         return detail
     if level == CAPTURE_METADATA:
+        if detail == "output withheld by gateway":
+            return detail  # fixed disposition with no user-supplied content
         if detail.startswith("budget_warning:") and "; stream_error:" in detail:
             return "budget_warning: omitted; stream_error: omitted"
         category = detail.partition(":")[0]

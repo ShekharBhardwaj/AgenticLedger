@@ -302,6 +302,7 @@ function CallCard({ call, num, onOpenSession, focused, onFocus }: {
   // Inspector opens on the response (or the relevant error, shown first).
   const [itab, setItab] = useState<"response" | "tools" | "prompt" | "pricing" | "raw">("response");
   const cost = recordedCost(call);
+  const withheld = call.error_detail === "output withheld by gateway";
   const blocked = call.error_detail?.startsWith("blocked:") ?? false;
   const transient = call.error_detail?.startsWith("transient:") ?? false;
   const probe = call.error_detail?.startsWith("probe:") ?? false;
@@ -320,7 +321,8 @@ function CallCard({ call, num, onOpenSession, focused, onFocus }: {
   // lives in the inspector. Blocked/transient/probe/partial are refusals
   // and hiccups, not failures, and never aggregate into one red count.
   const flagNames: string[] = call.loop_flags ? JSON.parse(call.loop_flags) : [];
-  const status = blocked ? { cls: "blocked", text: "Blocked" }
+  const status = withheld ? { cls: "blocked", text: "Withheld" }
+    : blocked ? { cls: "blocked", text: "Blocked" }
     : transient ? { cls: "blocked", text: `Transient ${call.status_code}` }
     : probe ? { cls: "fw", text: "Probe" }
     : streamFailed ? { cls: "error", text: "Stream failed" }
@@ -414,7 +416,8 @@ function CallCard({ call, num, onOpenSession, focused, onFocus }: {
           {itab === "pricing" && <PricingEvidence actionId={call.action_id} />}
           {itab === "response" && (
             <>
-              {call.error_detail && (<><h4>{failed ? "Error" : "Refusal / note"}</h4><pre>{call.error_detail}</pre></>)}
+              {withheld ? <p>The provider generated a reply, but the gateway withheld it. Usage still counts toward the budget. <a href="#/security">Review incidents →</a></p>
+                : call.error_detail && (<><h4>{failed ? "Error" : "Refusal / note"}</h4><pre>{call.error_detail}</pre></>)}
               {call.thinking && (
                 <details><summary>Captured thinking (what the provider returned; not proof of full reasoning)</summary>
                   <pre>{call.thinking}</pre></details>
@@ -710,7 +713,7 @@ export default function SessionsView({ focusSession, focusCall, onOpenRun, onSel
                 <span className="badge error" title="calls that actually failed">{s.error_count} failed</span>
               )}
               {(s.blocked_count ?? 0) > 0 && (
-                <span className="badge blocked" title="calls the ledger refused on purpose (over budget)">{s.blocked_count} blocked</span>
+                <span className="badge blocked" title="requests blocked or replies withheld by the gateway">{s.blocked_count} blocked</span>
               )}
             </div>
           </div>
@@ -779,7 +782,7 @@ export default function SessionsView({ focusSession, focusCall, onOpenRun, onSel
             <CostChart title="Cost per call" unit="Call" points={calls.map((c, i) => ({
               id: c.action_id, label: String(i + 1), cost: recordedCost(c),
               detail: c.model_id, onOpen: () => onCallFocused?.(selected, c.action_id),
-              tone: c.error_detail?.startsWith("blocked:") ? "blocked" : undefined,
+              tone: c.error_detail?.startsWith("blocked:") || c.error_detail === "output withheld by gateway" ? "blocked" : undefined,
             }))} />
             <div className="section-heading"><h3>Captured calls</h3><span>Most recent first</span></div>
           </>

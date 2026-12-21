@@ -128,7 +128,12 @@ def test_controlled_trial(setup):
     replies.append("2 days")
     assert chat(client, auth).status_code == 403
     row = client.get("/api/managed", headers=ADMIN).json()["routes"][0]["trial"]
-    assert row["status"] == "rolled back" and row["count"] == 2 and row["savings"] > 0
+    assert row["status"] == "rolled back" and row["count"] == 2
+    assert row["reason"] == "required phrase missing"
+    # Only the accepted reply replaces baseline work. Both replies incur spend.
+    first = client.get("/api/managed", headers=ADMIN).json()["routes"][0]
+    assert row["savings"] == pytest.approx(first["metrics"]["gpt-4o"]["spend"] - row["spend"])
+    assert first["projected"] is None and client.post(trial, headers=ADMIN).status_code == 409
     assert chat(client, auth).is_success
     assert json.loads(sent[-1].content)["model"] == "gpt-4o"
 
@@ -227,3 +232,72 @@ def test_postgres_concurrent_limit(setup, monkeypatch):
         results = list(pool.map(lambda client: chat(client, auth).status_code, [first, second] * 3))
     assert sorted(results) == [200] * 3 + [429] * 3
     assert len(sent) == 3
+
+
+def test_failed_first_candidate_cost_and_recovery(setup):
+    build, sent, replies = setup
+    client = build()
+    auth = issue(client)
+    assert chat(client, auth).is_success
+    assert client.post("/api/managed/trial/support/start", headers=ADMIN).is_success
+    replies.append("Your order has 118 days left.")
+    withheld = chat(client, auth)
+    assert withheld.status_code == 403 and "118 days" not in withheld.text
+    assert withheld.headers["x-agenticledger-action-id"]
+    row = client.get("/api/managed", headers=ADMIN).json()["routes"][0]
+    assert row["trial"]["savings"] == -row["trial"]["spend"] < 0
+    assert row["projected"] is None
+    assert chat(client, auth).is_success
+    assert json.loads(sent[-1].content)["model"] == "gpt-4o"
+    assert client.get("/api/managed", headers=ADMIN).json()["routes"][0]["trial"]["recovered"]
+
+
+@pytest.mark.parametrize("failure", ["audit", "outcome"])
+def test_post_dispatch_failure_withholds_output_and_preserves_usage(setup, monkeypatch, failure):
+    build, sent, replies = setup
+    client = build()
+    auth = issue(client)
+    store = client.app.state.store
+    original = store.update_route
+
+    async def unavailable(*args, **kwargs):
+        if not sent:
+            return await original(*args, **kwargs)
+        raise RuntimeError("Unavailable")
+
+    monkeypatch.setattr(store, "add_audit" if failure == "audit" else "update_route", unavailable)
+    replies.append("18 days, contact private@example.net")
+    response = chat(client, auth)
+    assert response.status_code == 503 and len(sent) == 1
+    assert "private" not in response.text
+    calls = client.portal.call(store._dataset_read, "SELECT * FROM llm_calls", [])
+    assert len(calls) == 1 and "private@example.net" not in str(calls)
+    assert calls[0]["cost_usd"] > 0 and calls[0]["error_detail"] == "output withheld by gateway"
+
+
+def test_unknown_management_routes_stay_local(setup):
+    build, sent, _ = setup
+    client = build()
+    assert client.post("/api/managed/simulat", headers=ADMIN, json={"text": "example"}).status_code == 404
+    assert chat(client, issue(client), "   ").status_code == 400
+    assert not sent and not client.upstream.requests
+
+
+@pytest.mark.parametrize("capture", ["full", "metadata"])
+def test_withheld_usage_is_visible_in_trace_totals(setup, capture):
+    from agenticledger.proxy.steps import _call_status
+
+    build, _, replies = setup
+    client = build(capture_level=capture)
+    auth = dict(issue(client), **{"x-agenticledger-session-id": "managed-review"})
+    replies.append("classified")
+    response = chat(client, auth)
+    assert response.status_code == 403
+    store = client.app.state.store
+    call, = client.portal.call(store.get_session, "managed-review")
+    assert call["action_id"] == response.headers["x-agenticledger-action-id"]
+    assert _call_status(call) == "blocked"
+    assert "classified" not in str(call)
+    session, = client.portal.call(store.list_sessions)
+    assert session["blocked_count"] == 1 and not session["error_count"]
+    assert client.portal.call(store.get_session_cost, "managed-review") > 0

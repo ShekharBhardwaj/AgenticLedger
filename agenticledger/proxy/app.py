@@ -4217,6 +4217,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             return await _forward(request, path, admission)
 
     async def _forward(request: Request, path: str, admission: ExitStack) -> Response:
+        if path == "api/managed" or path.startswith("api/managed/"):
+            raise HTTPException(404, "Unknown managed gateway endpoint.")
         # A misdirected agent bearer must never travel to a model provider.
         if any(part.startswith(AGENT_PREFIX)
                for value in request.headers.getlist("authorization") for part in value.split()):
@@ -4731,7 +4733,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         if not managed:
             forward_headers = _outbound_headers(request.app, client, path, request.method,
                                                 forward_headers, body_bytes, query)
-        output_blocked = False
+        output_blocked = None
 
         async def still_allowed():
             store = request.app.state.store
@@ -4817,8 +4819,11 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             release_reservation(reservation)
 
         if output_blocked:
-            return JSONResponse({"error": {"type": "policy_denied", "message": "Output failed gateway checks."}},
-                                status_code=403, headers=route.headers())
+            error = ({"type": "policy_denied", "message": "Output failed gateway checks."}
+                     if output_blocked == 403 else
+                     {"type": "gateway_unavailable", "message": "Output withheld. Check the ledger before retrying."})
+            return JSONResponse({"error": error}, status_code=output_blocked,
+                                headers={**route.headers(), "x-agenticledger-action-id": action_id})
         return Response(
             content=upstream_resp.content,
             status_code=upstream_resp.status_code,

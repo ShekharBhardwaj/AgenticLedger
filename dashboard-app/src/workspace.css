@@ -148,9 +148,17 @@ button.activity-row:hover { background: var(--bg-hover); }
 .ops-stats div { padding: 14px; background: var(--bg-card); border: 1px solid var(--border); color: var(--text-dim); border-radius: 10px; }
 .ops-stats strong { display: block; font-size: 23px; font-weight: 550; color: var(--text); }
 .ops-text { width: 100%; padding: 12px; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 7px; margin: 12px 0; }
-.ops-steps { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(210px,100%),1fr)); padding: 0; gap: 18px; list-style-position: inside; }
+.ops-steps { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); padding: 0; gap: 18px; list-style-position: inside; }
 .ops-steps li::marker { color: var(--accent); font-weight: 700; }
-.ops-steps li > div:first-child { margin: 4px 0 12px; }
+.ops-steps li > div:first-of-type { margin: 4px 0 12px; }
+.gateway-panel [role="status"].gw-warning { color: var(--amber); }
+.gateway-panel [role="status"] { scroll-margin: 14px; }
+@media (min-width: 1160px) {
+  .ops-steps { grid-template-columns: repeat(4,minmax(0,1fr)); }
+}
+@media (max-width: 560px) {
+  .ops-steps { grid-template-columns: 1fr; }
+}
 @media (max-width: 760px) {
   .topbar .tabs { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); }
   .topbar .tabs .tab { justify-content: center; font-size: clamp(10px, 2.8vw, 13px); padding: 6px 1px; }

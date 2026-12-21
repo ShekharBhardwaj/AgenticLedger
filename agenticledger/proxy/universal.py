@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 from contextlib import asynccontextmanager, suppress
 
 import httpx2 as httpx
@@ -15,6 +16,8 @@ from .gateway import Plan, Pool
 from .guardrails import Chat, Guard, Name, Rules, Strict
 from .model_routing import Decisions, Route
 from .model_transport import Model, Transport
+
+logger = logging.getLogger(__name__)
 
 
 class Config(Strict):
@@ -94,6 +97,8 @@ class Universal:
                 if m.role != ("assistant" if i % 2 else "user") and not (
                         m.role == "system" and i == len(messages) - 1 and i % 2):
                     raise ValueError()
+                if not m.content.strip():
+                    raise ValueError()
                 m.content.encode()
         except (ValidationError, ValueError):
             raise HTTPException(400, "Use alternating text messages ending in a user turn. Streaming is disabled.") from None
@@ -121,22 +126,38 @@ class Universal:
             if value:
                 message = value["choices"][0]["message"]
                 reason, message["content"] = self.guard.inspect(message["content"], "output")
-            blocked = reason not in ("allowed", "masked")
-            passed = await self.store.update_route(route.name,
-                route.observe(ref, model, value, elapsed, retry, blocked))
+            withheld = 403 if reason not in ("allowed", "masked") else None
+            # A successful provider response has billable usage even if the audit
+            # sink or trial store fails. Preserve usage for capture and fail closed.
             if reason != "allowed":
-                await incident("output", reason)
+                try:
+                    await incident("output", reason)
+                except HTTPException:
+                    withheld = 503
+            try:
+                passed = await self.store.update_route(
+                    route.name, route.observe(ref, model, value, elapsed, retry, bool(withheld)))
+            except Exception:
+                logger.exception("Could not record managed route outcome for %s", route.name)
+                if not value:
+                    raise HTTPException(503, "Gateway outcome storage unavailable.") from None
+                withheld, passed = 503, False
             if model == route.candidate and not passed:
-                await incident("trial", "candidate failed checks")
-                blocked = True
+                try:
+                    await incident("trial", "candidate failed checks")
+                except HTTPException:
+                    withheld = 503
+                withheld = withheld or 403
             if value:
-                if blocked:
+                if withheld:
                     message["content"] = "[blocked]"
-                return httpx.Response(200, json=value), blocked
+                return httpx.Response(200, json=value), withheld
+            if withheld == 503:
+                raise HTTPException(503, "Gateway audit unavailable.")
             if not retry:
                 break
         return httpx.Response(429 if status == 429 else 502, json={"error": {
-            "type": "upstream_error", "message": "No confirmed provider response."}}), False
+            "type": "upstream_error", "message": "No confirmed provider response."}}), None
 
     def plan(self, pool):
         return Plan(pool, list(pool.rule["targets"]))
@@ -154,7 +175,7 @@ class Universal:
                 routes.append(dict(name=name, **route.rule.model_dump(), metrics=state["metrics"],
                                    trial=state["trial"], projected=route.recommendation(state)))
             return JSONResponse(dict(routes=routes, active_active=self.config.active_active,
-                demo=isinstance(self.transport.mock, httpx.MockTransport),
+                demo=isinstance(self.transport.mock, httpx.MockTransport) and hasattr(app.state, "scenarios"),
                 providers=[dict(model=m, provider=s.provider, health=self.transport.health.get(m))
                            for m, s in self.config.models.items()],
                 guardrails=self.config.guardrails.model_dump(),
@@ -176,6 +197,7 @@ class Universal:
                     }, json=dict(model=alias, messages=[dict(role="user", content=question)]))
                 value = response.json()
                 return dict(status=response.status_code, model=response.headers.get("x-agenticledger-model"),
+                            action_id=response.headers.get("x-agenticledger-action-id"),
                             attempts=response.headers.get("x-agenticledger-attempts"),
                             answer=value["choices"][0]["message"]["content"] if response.is_success else
                             value.get("detail") or value.get("error", {}).get("message"))

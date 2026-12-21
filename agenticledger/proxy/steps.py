@@ -124,7 +124,7 @@ def _last_user_text(messages: list) -> Optional[str]:
 
 def _call_status(call: dict) -> str:
     detail = call.get("error_detail") or ""
-    if isinstance(detail, str) and detail.startswith("blocked:"):
+    if isinstance(detail, str) and (detail.startswith("blocked:") or detail == "output withheld by gateway"):
         return "blocked"
     code = call.get("status_code")
     if (code is not None and code != 200) or is_stream_error(detail):

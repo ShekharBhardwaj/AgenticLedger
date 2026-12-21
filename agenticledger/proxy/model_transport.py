@@ -52,7 +52,10 @@ def translate(name, data, bedrock):
         finish = {"end_turn": "stop", "max_tokens": "length", "stop_sequence": "stop"}.get(data["stopReason"])
     else:
         choice, = data["choices"]
-        text = choice["message"]["content"]
+        message = choice["message"]
+        if message.get("tool_calls") or message.get("function_call") or message.get("refusal"):
+            raise ValueError()
+        text = message["content"]
         incoming, outgoing = usage["prompt_tokens"], usage["completion_tokens"]
         finish = choice["finish_reason"]
     if (finish not in ("stop", "length") or not isinstance(text, str) or not text.strip()
@@ -125,7 +128,8 @@ class Transport:
                 buf.extend(chunk)
             data = json.loads(buf)
             if body is None:
-                if not isinstance(data, dict) or not any(k in data for k in ("data", "modelSummaries", "models")):
+                if not isinstance(data, dict) or not any(isinstance(data.get(k), list)
+                                                      for k in ("data", "modelSummaries", "models")):
                     raise ValueError()
                 return 200, None
             return 200, translate(name, data, provider == "bedrock")

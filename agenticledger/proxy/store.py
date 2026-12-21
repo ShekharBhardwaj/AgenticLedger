@@ -229,7 +229,7 @@ _SESSION_COLUMNS = f"""
                 MAX(app_id)      AS app_id,
                 MAX(run_id)      AS run_id,
                 {_ERROR_COUNT_SQL} AS error_count,
-                SUM(CASE WHEN error_detail LIKE 'blocked:%'
+                SUM(CASE WHEN error_detail LIKE 'blocked:%' OR error_detail = 'output withheld by gateway'
                          THEN 1 ELSE 0 END) AS blocked_count
 """
 
@@ -303,7 +303,7 @@ _ITERATION_AGGREGATE_COLUMNS = f"""
                 SUM(COALESCE(cache_read_tokens, 0)) AS cache_read_tokens,
                 SUM(CASE WHEN loop_flags LIKE '%repeat_tool_call%' OR loop_flags LIKE '%step_budget_exceeded%' THEN 1 ELSE 0 END) AS flagged_calls,
                 {_ERROR_COUNT_SQL}   AS error_calls,
-                SUM(CASE WHEN error_detail LIKE 'blocked:%'
+                SUM(CASE WHEN error_detail LIKE 'blocked:%' OR error_detail = 'output withheld by gateway'
                          THEN 1 ELSE 0 END)   AS blocked_calls,
                 MAX(session_id)               AS session_id
 """
@@ -398,7 +398,7 @@ def _report_sessions_sql(*, pg: bool, totals: bool, scoped: bool, projects=None)
           SUM(CASE WHEN cost_usd IS NULL AND COALESCE(error_detail, '') NOT LIKE 'blocked:%'
                       THEN 1 ELSE 0 END) AS unpriced_calls, SUM(COALESCE(cost_usd, 0)) AS cost_usd,
           {_ERROR_COUNT_SQL} AS error_count,
-          SUM(CASE WHEN error_detail LIKE 'blocked:%' THEN 1 ELSE 0 END) AS blocked_count
+          SUM(CASE WHEN error_detail LIKE 'blocked:%' OR error_detail = 'output withheld by gateway' THEN 1 ELSE 0 END) AS blocked_count
     """ if totals else ""
     having = ""
     if projects is not None:
@@ -435,7 +435,7 @@ def _report_queries(*, pg: bool, scoped: bool, tz_offset_minutes: int, models_on
         SUM(COALESCE(cache_write_tokens, 0)) AS cache_write_tokens,
         SUM(COALESCE(cache_write_1h_tokens, 0)) AS cache_write_1h_tokens,
         SUM(COALESCE(reasoning_tokens, 0)) AS reasoning_tokens"""
-    blocked = "SUM(CASE WHEN error_detail LIKE 'blocked:%' THEN 1 ELSE 0 END)"
+    blocked = "SUM(CASE WHEN error_detail LIKE 'blocked:%' OR error_detail = 'output withheld by gateway' THEN 1 ELSE 0 END)"
     errors = f"{_ERROR_COUNT_SQL} AS error_calls, {blocked} AS blocked_calls"
     queries = {"models": f"""
         SELECT model_id, provider, {counts}, {tokens}, {errors}, {latency}

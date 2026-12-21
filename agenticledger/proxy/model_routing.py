@@ -1,5 +1,6 @@
 """Bounded per-route statistics and one-at-a-time canaries shared by replicas."""
 import json
+import re
 import time
 from typing import Literal
 
@@ -37,6 +38,12 @@ class Decisions:
         self.name, self.rule, self.version = name, rule, version
         self.base = rule.targets[0]
         self.candidate = rule.candidate
+        # Match whole words/numbers at the edges. "118 days" must not pass "18 days".
+        phrase = (rule.required_text or "").strip().casefold()
+        self.required = re.compile(
+            (r"(?<!\w)" if phrase[:1].isalnum() else "") + re.escape(phrase)
+            + (r"(?!\w)" if phrase[-1:].isalnum() else "")
+        ) if phrase else None
 
     def read(self, raw):
         state = json.loads(raw) if raw else {}
@@ -46,14 +53,17 @@ class Decisions:
 
     def recommendation(self, state):
         stats = state["metrics"].get(self.base)
-        if (not stats or not stats["passed"] or not self.candidate or not healthy(state, self.candidate)
-                or state["trial"]["status"] == "running"):
+        trial = state["trial"]
+        if (not stats or not stats.get("last_passed") or not self.candidate
+                or not healthy(state, self.candidate) or not healthy(state, self.base)
+                or trial["status"] == "running" or trial.get("pending")
+                or (trial["status"] == "rolled back" and not trial.get("recovered"))):
             return None
-        usage = stats["incoming"], stats["outgoing"]
+        usage = stats["passed_in"], stats["passed_out"]
         before, after = price(self.base, *usage), price(self.candidate, *usage)
         if before is None or after is None or before <= after:
             return None
-        return (before - after) / stats["responses"] * self.rule.samples
+        return (before - after) / stats["passed_samples"] * self.rule.samples
 
     def change(self, action):
         def update(raw):
@@ -64,7 +74,7 @@ class Decisions:
                 if projected is None:
                     raise HTTPException(409, "No eligible trial. Refresh route evidence.")
                 state["trial"] = dict(status="running", count=0, seen=0, projected=projected,
-                                      savings=0, spend=0, started=time.time())
+                                      savings=0, spend=0, started=time.time(), accounting="delivered")
             elif trial["status"] == "running":
                 trial["status"] = "stopped"
             else:
@@ -94,15 +104,15 @@ class Decisions:
                 return 0
 
             eligible.sort(key=rank)
-            if trial["status"] == "running":
-                if trial.get("pending") and time.time() - trial["dispatched"] > 90:
-                    trial["status"] = "rolled back"
-                    trial["reason"] = "missing result"
-                elif not trial.get("pending") and eligible[0] == self.base and healthy(state, self.candidate):
-                    trial["seen"] += 1
-                    if (trial["seen"] - 1) % self.rule.every == 0:
-                        trial.update(pending=ref, dispatched=time.time())
-                        eligible.insert(0, self.candidate)
+            if trial.get("pending") and time.time() - trial["dispatched"] > 90:
+                trial.pop("pending")
+                trial.update(status="rolled back", reason="missing result")
+            if (trial["status"] == "running" and not trial.get("pending")
+                    and eligible[0] == self.base and healthy(state, self.candidate)):
+                trial["seen"] += 1
+                if (trial["seen"] - 1) % self.rule.every == 0:
+                    trial.update(pending=ref, dispatched=time.time())
+                    eligible.insert(0, self.candidate)
             return json.dumps(state), eligible
         return update
 
@@ -120,20 +130,28 @@ class Decisions:
                 choice = value["choices"][0]
                 text = choice["message"]["content"]
                 passed = (not blocked and elapsed <= self.rule.max_latency_ms and choice["finish_reason"] == "stop"
-                          and (self.rule.required_text or "").casefold() in text.casefold())
+                          and (self.required is None or self.required.search(text.casefold()) is not None))
                 usage = value["usage"]
                 incoming, outgoing = usage["prompt_tokens"], usage["completion_tokens"]
                 data["responses"] += 1
+                if passed:
+                    data["passed_in"] = data.get("passed_in", 0) + incoming
+                    data["passed_out"] = data.get("passed_out", 0) + outgoing
+                    data["passed_samples"] = data.get("passed_samples", 0) + 1
                 data["incoming"] += incoming
                 data["outgoing"] += outgoing
                 cost = price(model, incoming, outgoing)
                 if cost is not None:
                     data["spend"] += cost
-                    saving = (price(self.base, incoming, outgoing) or 0) - cost
+                    # Withheld answers still cost money and replace no usable baseline work.
+                    saving = (price(self.base, incoming, outgoing) or 0) - cost if passed else -cost
                 else:
                     data["unpriced"] = True
             data["passed"] += int(passed)
+            data["last_passed"] = passed
             trial = state["trial"]
+            if model == self.base and trial["status"] == "rolled back" and passed:
+                trial["recovered"] = True
             if trial.get("pending") == ref and model == self.candidate:
                 del trial["pending"]
                 trial["count"] += 1
@@ -141,7 +159,11 @@ class Decisions:
                 trial["savings"] += saving
                 if trial["status"] == "running":
                     if not passed or cost is None:
-                        trial.update(status="rolled back", reason="quality, policy, latency or provider failure")
+                        reason = ("provider error" if not value else "output policy" if blocked else
+                                  "latency limit" if elapsed > self.rule.max_latency_ms else
+                                  "incomplete answer" if choice["finish_reason"] != "stop" else
+                                  "missing price" if cost is None else "required phrase missing")
+                        trial.update(status="rolled back", reason=reason)
                     elif trial["count"] >= self.rule.samples:
                         trial.update(status="completed")
             return json.dumps(state), passed

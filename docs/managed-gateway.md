@@ -23,7 +23,10 @@ admission and capture paths, and simulated upstream responses.
 4. Return to **Overview**, choose **Start demo trial**, then **Send order
    4822**. The dates are the same. The cheaper model says 2 days, which
    fails the required phrase. The answer is withheld. Send 4822 again to
-   see the original model give 18 days. Review the trial totals below.
+   see the original model give 18 days. **View trace** shows which answer
+   was withheld and how much it cost. The first failed sample shows a
+   small negative saving because the provider still billed for that attempt.
+   **Repeat demo trial** becomes available after recovery.
 5. Open **Traces** for the captured calls or **Evaluations** to compare
    replies against the [separate support dataset](dashboard.md#try-the-support-desk-demo).
    Stop the demo process to discard its temporary database.
@@ -125,14 +128,18 @@ Review where every fallback can process data before enabling it.
   candidate is cheaper on observed token counts. The first eligible request
   and then every Nth eligible request use the candidate. Eligibility requires
   the baseline to rank first. Only one sample may be outstanding. Failure
-  rolls back the trial. A missing result expires on the next eligible call
+  rolls back the trial. Check a fresh passing baseline before retrying.
+  The phrase check respects word boundaries, so “118 days” fails a check
+  for “18 days”. A missing result expires on the next eligible call
   after 90 seconds. Completion and **Stop trial** both return to regular
   routing. A successful trial does not promote a model. Edit the configuration
   after reviewing evidence. In-flight work may still finish.
 - **Savings** compare list prices for the same token volume. Projection
-  uses average baseline tokens times the sample target. Realized estimates
-  use actual candidate tokens, including withheld replies. Discounts,
-  cache effects, retries and differences in answer length can change invoices.
+  uses average tokens from passing baseline replies times the sample target.
+  Estimated net savings credit only accepted candidate answers at the baseline
+  rate and subtract the cost of all priced candidate answers. A withheld reply
+  incurs spend and earns no credit. Discounts, cache effects, retries and
+  differences in answer length can change invoices.
   Counters are scoped to the managed configuration and reset when it changes.
 
 These controls cover the managed endpoint. Keep provider credentials and
