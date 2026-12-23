@@ -27,7 +27,7 @@ Install with [uv](https://docs.astral.sh/uv/) and start the background service o
 
 ```bash
 uv tool install agentic-ledger
-AGENTICLEDGER_HOST=127.0.0.1 agenticledger start
+agenticledger start
 ```
 
 Check storage, then send a synthetic tool event. This example only writes to the local ledger. It needs neither Claude Code nor a file named `demo.txt`.
@@ -95,7 +95,7 @@ Other paths such as `GET /v1/models` can pass through without creating model cal
 
 ```bash
 agenticledger stop
-AGENTICLEDGER_HOST=127.0.0.1 AGENTICLEDGER_UPSTREAM_URL=http://127.0.0.1:4000 agenticledger start
+AGENTICLEDGER_UPSTREAM_URL=http://127.0.0.1:4000 agenticledger start
 ```
 
 Keep the client pointed at the ledger and use the gateway's key and model name. To restore automatic routing, remove any upstream setting and restart. If the URL came from TOML, run `agenticledger config unset proxy.upstream_url`.
@@ -112,7 +112,7 @@ Pick **one** way to run the proxy on port 8000.
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install -U agentic-ledger
-AGENTICLEDGER_HOST=127.0.0.1 agenticledger start
+agenticledger start
 ```
 
 **Docker**: The image includes the Postgres driver and OpenTelemetry extra. Publish only on loopback and keep SQLite in a named volume. Docker can forward requests from a bridge address, so generate a dashboard key even for local use.
@@ -241,7 +241,7 @@ service before sending its credentials. Make one call and check
    then install the extra and restart:
    ```bash
    pip install "agentic-ledger[bedrock]"
-   agenticledger stop && AGENTICLEDGER_HOST=127.0.0.1 agenticledger start
+   agenticledger stop && agenticledger start
    ```
 2. In **Settings → Configuration**, the Bedrock row should read "signing as
    the ledger in <your region>".
@@ -266,7 +266,7 @@ Many companies front Bedrock with a gateway that does the authentication itself;
 1. Tell the ledger where the gateway is (the host `ANTHROPIC_BEDROCK_BASE_URL` pointed at before):
    ```bash
    agenticledger config set proxy.bedrock_gateway_url https://bedrock-gateway.company.example
-   agenticledger stop && AGENTICLEDGER_HOST=127.0.0.1 agenticledger start
+   agenticledger stop && agenticledger start
    ```
 2. Point Claude Code at the ledger instead: `ANTHROPIC_BEDROCK_BASE_URL=http://localhost:8000`. If that value lives in the IT-managed settings file (`/Library/Application Support/ClaudeCode/managed-settings.json`), it overrides everything else and IT has to change it; if it is in `~/.claude/settings.json`, edit it there.
 3. `/health` and **Settings → Configuration** read "forwarding as sent to the gateway at ...". Calls appear with the Bedrock mark and the region-prefixed model id.
@@ -276,7 +276,7 @@ Many companies front Bedrock with a gateway that does the authentication itself;
 1. Set `AZURE_OPENAI_ENDPOINT` to your resource URL and configure the upstream.
    ```bash
    agenticledger config set proxy.upstream_url "${AZURE_OPENAI_ENDPOINT:?Set AZURE_OPENAI_ENDPOINT first}"
-   agenticledger stop && AGENTICLEDGER_HOST=127.0.0.1 agenticledger start
+   agenticledger stop && agenticledger start
    ```
 2. Point the client's Azure endpoint at `http://localhost:8000`; keep
    your `api-key` header as it was.
@@ -289,7 +289,7 @@ Many companies front Bedrock with a gateway that does the authentication itself;
 1. Set the upstream to the local server:
    ```bash
    agenticledger config set proxy.upstream_url http://localhost:1234
-   agenticledger stop && AGENTICLEDGER_HOST=127.0.0.1 agenticledger start
+   agenticledger stop && agenticledger start
    ```
 2. `export OPENAI_BASE_URL=http://localhost:8000/v1` in the agent.
 3. Models without configured prices show usage with unknown cost. See
@@ -300,7 +300,7 @@ Many companies front Bedrock with a gateway that does the authentication itself;
 1. Set the upstream to the gateway:
    ```bash
    agenticledger config set proxy.upstream_url https://openrouter.ai/api
-   agenticledger stop && AGENTICLEDGER_HOST=127.0.0.1 agenticledger start
+   agenticledger stop && agenticledger start
    ```
 2. `export OPENAI_BASE_URL=http://localhost:8000/v1`; keep the gateway
    key as it was.
@@ -755,13 +755,12 @@ the `[postgres]` extra and set the database URL and keys first.
 
 ```bash
 # Local development with automatic OpenAI and Anthropic routing
-AGENTICLEDGER_HOST=127.0.0.1 agenticledger serve
+agenticledger serve
 
 # LiteLLM gateway
-AGENTICLEDGER_HOST=127.0.0.1 AGENTICLEDGER_UPSTREAM_URL=http://127.0.0.1:4000 agenticledger serve
+AGENTICLEDGER_UPSTREAM_URL=http://127.0.0.1:4000 agenticledger serve
 
 # Postgres with dashboard and ingest keys, budgets and rate limits
-AGENTICLEDGER_HOST=127.0.0.1 \
 AGENTICLEDGER_DSN="${DATABASE_URL:?Set DATABASE_URL first}" \
 AGENTICLEDGER_API_KEY="${AGENTICLEDGER_API_KEY:?Set the dashboard key first}" \
 AGENTICLEDGER_INGEST_KEY="${AGENTICLEDGER_INGEST_KEY:?Set the ingest key first}" \

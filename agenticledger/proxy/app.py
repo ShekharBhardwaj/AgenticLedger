@@ -2680,7 +2680,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             # An editable/source install stamps this at install time, so it
             # can name an old tag while the code is far newer — say so
             # instead of looking like a stale release.
-            version += " (dev build — stamped when the package was installed; "\
+            version += " (dev build, stamped when the package was installed; "\
                        "reinstall to refresh)"
         # Report the file this process actually loaded at startup, not what a
         # fresh search would find now — a file created after start has NOT
@@ -2706,12 +2706,22 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                       "provider whose wire format it speaks.",
                 key="[proxy] upstream_url"),
             row("Proxy", "database", masked_dsn(dsn), "AGENTICLEDGER_DSN",
-                means="Where the ledger is stored — a SQLite file or Postgres.",
+                means="Where the ledger is stored: a SQLite file or Postgres.",
                 key="[proxy] db"),
             row("Proxy", "port", os.environ.get("AGENTICLEDGER_PORT", "8000"),
                 "AGENTICLEDGER_PORT",
                 means="The port the proxy and dashboard listen on.",
                 key="[proxy] port"),
+            row("Proxy", "listening on",
+                (f"{listen_host} (this machine only)" if _local_only
+                 else f"{listen_host} (open to the network)") if listen_host
+                else "set by the program that started this ledger",
+                "AGENTICLEDGER_HOST",
+                means="Which devices can reach the ledger. 127.0.0.1 is this "
+                      "machine only. 0.0.0.0 opens it to your network, and "
+                      "other devices then need the pairing key or the "
+                      "dashboard key.",
+                key="[proxy] host", choices=["127.0.0.1", "0.0.0.0"]),
             row("Access", "dashboard key", key_state(_auth_enabled),
                 "AGENTICLEDGER_API_KEY",
                 means="The key needed to read the ledger. Not set means open on "
@@ -2742,7 +2752,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                       "the absolute limit; an admin can end one sooner.",
                 key="[auth] session_idle_hours / session_max_hours"),
             row("Access", "ingest key (relay)",
-                key_state(bool(_ingest_key)) + ("" if _ingest_key else " — OPEN RELAY"),
+                key_state(bool(_ingest_key)) + ("" if _ingest_key else ": OPEN RELAY"),
                 "AGENTICLEDGER_INGEST_KEY",
                 means="The key agents must present to send calls through. Open "
                       "relay means anyone who can reach this port can spend your "
@@ -2766,7 +2776,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                 key="[budgets] daily"),
             row("Budgets", "per session", budget_session,
                 "AGENTICLEDGER_BUDGET_SESSION",
-                means="Ceiling for a single session — one chat, one story cycle.",
+                means="Ceiling for a single session: one chat, one story cycle.",
                 key="[budgets] session"),
             row("Budgets", "per agent / day", budget_agent,
                 "AGENTICLEDGER_BUDGET_AGENT",
@@ -2779,7 +2789,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             row("Budgets", "on breach", f"{budget_action} → HTTP {budget_status}",
                 "AGENTICLEDGER_BUDGET_ACTION",
                 means="What happens at the wall: block the call or only warn, and "
-                      "which answer the agent gets — 429 says 'come back later' "
+                      "which answer the agent gets. 429 says 'come back later' "
                       "(with Retry-After), 402 says 'no' and stops retries.",
                 key="[budgets] status"),
             row("Budgets", "unpriced models", _budget_unpriced,
@@ -2835,7 +2845,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                       "stops it before it burns more quota."),
             row("Loops", "completion promise", completion_promise or None,
                 "AGENTICLEDGER_COMPLETION_PROMISE",
-                means="The phrase your loop prints to declare victory — what turns "
+                means="The phrase your loop prints to declare victory. It turns "
                       "a run 'complete' instead of merely 'ended'.",
                 key="[proxy] completion_promise"),
             row("Policy", "allowed models", ", ".join(_fleet_policy.allow_models) or None,
@@ -2869,16 +2879,16 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             host = urlparse(tcfg["url"]).netloc or tcfg["url"]
             local = host.split(":")[0] in ("localhost", "127.0.0.1")
             rows.append(row("Replay", f"target: {prov}",
-                            f"{host}{' (local — free)' if local else ''}",
+                            f"{host}{' (local, free)' if local else ''}",
                             f"AGENTICLEDGER_REPLAY_{prov.upper()}_URL",
-                            means=("A local destination — replays here cost nothing."
+                            means=("A local destination. Replays here cost nothing."
                                    if local else
                                    f"Replays sent here run on {prov} and cost real tokens."),
                             key=f"[replay] {prov}_url + {prov}_key"))
         rows.append(row("Alerts", "webhook",
                         key_state(bool(_alert_config and _alert_config.webhook_url)),
                         "AGENTICLEDGER_ALERT_WEBHOOK_URL",
-                        means="Where alerts are posted — Slack, Discord, PagerDuty. "
+                        means="Where alerts are posted: Slack, Discord, PagerDuty. "
                               "Alerts notify after the fact; budgets block before."))
         rows.append(row("Alerts", "format",
                         _notifier.format if _notifier.enabled else None,

@@ -136,6 +136,7 @@ function KeyPanel() {
   // link when `agenticledger share` is running, wifi link otherwise.
   const [pair, setPair] = useState<{ svg: string; url: string; kind: string } | null>(null);
   const [pairErr, setPairErr] = useState<string | null>(null);
+  const [pairLocal, setPairLocal] = useState(false);
   useEffect(() => { if (!open) { setPair(null); setPairErr(null); } }, [open]);
   const loadPair = () => {
     setPairErr(null);
@@ -144,6 +145,7 @@ function KeyPanel() {
         const kind = info.tunnel_url ? "tunnel" : "wifi";
         const url = info.tunnel_url ?? info.wifi_url;
         if (!url) {
+          setPairLocal(Boolean(info.local_only));
           setPairErr(info.local_only ?? "No network address found. Is this machine online?");
           return;
         }
@@ -201,7 +203,18 @@ function KeyPanel() {
             <span className="spacer" />
             <button className="link-btn" onClick={loadPair}>Pair a device</button>
           </div>
-          {pairErr && <div className="key-status warn">{pairErr}</div>}
+          {pairErr && (
+            <div className="key-status warn">
+              {pairErr}
+              {pairLocal && (
+                <div style={{ marginTop: 8 }}>
+                  No terminal needed: change <b>listening on</b> in{" "}
+                  <a href="#/settings/config" style={{ color: "inherit", textDecoration: "underline" }}
+                     onClick={() => setOpen(false)}>Settings</a> and restart from there.
+                </div>
+              )}
+            </div>
+          )}
           {pair && (
             <div className="pair-box">
               <div className="pair-qr" dangerouslySetInnerHTML={{ __html: pair.svg }} />

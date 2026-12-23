@@ -8,7 +8,7 @@ needs to record supported calls.
 Start the proxy with automatic routing for OpenAI and Anthropic.
 
 ```bash
-AGENTICLEDGER_HOST=127.0.0.1 agenticledger start
+agenticledger start
 ```
 
 In `opencode.json`, point the provider at the proxy:

@@ -484,6 +484,13 @@ test("pairing on a ledger that listens on this machine only says how to open it"
   const note = page.locator(".key-status.warn");
   await expect(note).toContainText("agenticledger config set proxy.host 0.0.0.0");
   await expect(page.locator(".pair-box")).toHaveCount(0);
+  await note.getByRole("link", { name: "Settings" }).click();
+  await expect(page).toHaveURL(/#\/settings\/config/);
+  const row = page.locator("tr", { hasText: "listening on" });
+  await expect(row).toContainText("127.0.0.1 (this machine only)");
+  await row.getByRole("button", { name: "Change listening on" }).click();
+  await expect(row.getByLabel("New value for listening on").locator("option")).toHaveText(
+    ["pick a value", "127.0.0.1", "0.0.0.0"]);
 });
 
 test("a run with no prices has no dollar total on the timeline", async ({ page }) => {

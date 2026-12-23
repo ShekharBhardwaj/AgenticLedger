@@ -19,7 +19,7 @@ restart the proxy.
 
 ```bash
 agenticledger config set proxy.upstream_url "${AZURE_OPENAI_ENDPOINT:?Set AZURE_OPENAI_ENDPOINT first}"
-agenticledger stop && AGENTICLEDGER_HOST=127.0.0.1 agenticledger start
+agenticledger stop && agenticledger start
 ```
 
 Set `AZURE_OPENAI_API_KEY`, `OPENAI_API_VERSION` and `AZURE_OPENAI_DEPLOYMENT`

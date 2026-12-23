@@ -5,7 +5,7 @@ One argument on your model client routes every call through the ledger.
 ## Setup
 
 ```bash
-AGENTICLEDGER_HOST=127.0.0.1 agenticledger start
+agenticledger start
 ```
 
 ```python

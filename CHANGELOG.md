@@ -28,6 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   button give no same-network link while the ledger listens on this machine
   only. They say so and show the command above. `agenticledger share` (the
   https tunnel) works as before. `/health` reports `local_only`.
+- The same setting is on the dashboard: **Settings, Configuration, listening
+  on** changes it and **Restart now** applies it. The Pair a device message
+  links there. A ledger started with `AGENTICLEDGER_HOST` set in its
+  environment keeps that value until it is started without it.
 
 ### Database
 

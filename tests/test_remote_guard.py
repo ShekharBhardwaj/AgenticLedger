@@ -515,6 +515,19 @@ def test_pairing_on_a_network_bind_gives_the_link(proxy, tmp_path, monkeypatch):
     assert embedded.get("/api/share").json()["wifi_url"]
 
 
+def test_settings_let_the_listening_address_be_changed(proxy, monkeypatch):
+    """The breaking default must be changeable from the Settings page, not
+    only from a terminal."""
+    monkeypatch.delenv("AGENTICLEDGER_HOST", raising=False)
+    for host, shown in (("127.0.0.1", "127.0.0.1 (this machine only)"),
+                        ("0.0.0.0", "0.0.0.0 (open to the network)")):
+        rows = proxy(listen_host=host).get("/api/settings").json()["rows"]
+        row = next(r for r in rows if r["label"] == "listening on")
+        assert row["value"] == shown
+        assert row["config_key"] == "proxy.host"
+        assert row["choices"] == ["127.0.0.1", "0.0.0.0"]
+
+
 @pytest.mark.parametrize("local_only", [True, False])
 def test_share_wifi_prints_no_dead_link(local_only, tmp_path, monkeypatch, capsys):
     from agenticledger import service

@@ -5,7 +5,7 @@ LiteLLM plays either role:
 ## LiteLLM as your gateway (ledger in front)
 
 ```bash
-AGENTICLEDGER_HOST=127.0.0.1 AGENTICLEDGER_UPSTREAM_URL=http://127.0.0.1:4000 agenticledger start
+AGENTICLEDGER_UPSTREAM_URL=http://127.0.0.1:4000 agenticledger start
 ```
 
 Point OpenAI clients at `http://127.0.0.1:8000/v1` using your gateway key

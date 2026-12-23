@@ -115,7 +115,7 @@ The database user needs permission to create and update the ledger schema.
 
 ```bash
 python -m pip install -U 'agentic-ledger[postgres]'
-AGENTICLEDGER_DSN="${DATABASE_URL:?Set DATABASE_URL first}" AGENTICLEDGER_HOST=127.0.0.1 agenticledger start
+AGENTICLEDGER_DSN="${DATABASE_URL:?Set DATABASE_URL first}" agenticledger start
 ```
 
 For a fresh uv tool installation, replace the pip line with
@@ -176,7 +176,7 @@ container itself.
 2. **Python**: Upgrade using the same installation method and database. For the
    [quick start](../README.md#quick-start) service, run
    `agenticledger stop` if still running, then `agenticledger upgrade` and
-   `AGENTICLEDGER_HOST=127.0.0.1 agenticledger start`. Reapply any environment
+   `agenticledger start`. Reapply any environment
    overrides, including the DSN, when you start it.
 3. **Containers**: Pull the desired image and recreate the container with the
    same volume and environment. For Compose, rebuild with
