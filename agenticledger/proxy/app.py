@@ -1877,7 +1877,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         allows (keys, the master key, the open local dashboard, unscoped
         people). A scoped person sees exactly their projects; work filed
         under no project is invisible to them (the operator's decision,
-        recorded in GAMEPLAN under 0.16). Built once per request with the
+        taken in 0.16). Built once per request with the
         three label sources loaded, so every check is a dict lookup."""
 
         def __init__(self, projects, labels_session: dict, labels_run: dict,

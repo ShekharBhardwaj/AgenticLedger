@@ -6,8 +6,8 @@ Patterns are shell globs (``claude-*``, ``gpt-4o``, ``bedrock``) matched
 case-insensitively against the model id and the provider name the proxy
 resolved for the call. Deny wins over allow, and an allow list that exists
 admits only what it names. The fleet lists always apply; a card can narrow
-them further but never widen them (the operator's decision, recorded in
-GAMEPLAN under 0.15).
+them further but never widen them (the operator's decision, taken in
+0.15).
 """
 
 from __future__ import annotations
