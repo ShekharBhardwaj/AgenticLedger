@@ -59,6 +59,6 @@ upstream_not_configured: Azure OpenAI calls need an explicit upstream ...
 
 ## Pricing
 
-The ledger estimates charges using the OpenAI price pack. If your region
+The ledger works out each call's cost from the OpenAI price pack. If your region
 or contract differs, override rates with `AGENTICLEDGER_PRICING` (inline
 JSON) or `AGENTICLEDGER_PRICING_FILE`. See [pricing](../pricing.md).

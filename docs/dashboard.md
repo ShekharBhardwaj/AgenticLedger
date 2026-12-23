@@ -13,7 +13,7 @@ in **Overview**. Open **Security** to simulate a text rule or inspect recent inc
 
 ## Try the support desk demo
 
-**Goal** — Cut model spend by at least half while answering three support questions
+**Goal**: Cut model spend by at least half while answering three support questions
 correctly. The demo uses a temporary ledger with a simulated provider. It requires
 no model credentials and makes no paid model calls.
 

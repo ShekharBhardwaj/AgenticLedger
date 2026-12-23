@@ -1,5 +1,5 @@
 import PricingEvidence from "./PricingEvidence";
-import { recordedCost, summarizeCost } from "./cost";
+import { countedCost, ESTIMATE_LABEL, isEstimate, summarizeCost } from "./cost";
 import { useMemo, useState } from "react";
 import { fmtNum, fmtUsd, plural, Run, RunCall } from "./api";
 import ProviderMark from "./views/ProviderMark";
@@ -42,6 +42,7 @@ interface Row {
   end: number;
   cost: number | null;
   unpriced: number;
+  estimated: number;
   tokens: number;
   children: number;
   call?: RunCall;
@@ -97,10 +98,11 @@ export default function RunStrip({ run, calls, onOpenSession, anatomyOpen, onTog
         });
       }
       for (const c of members) {
-        const cost = recordedCost(c);
+        const cost = countedCost(c);
         rows.push({
           key: c.action_id, kind: "call", name: c.model_id || "model call", depth,
           start: startOf(c), end: endOf(c), cost, unpriced: cost == null ? 1 : 0,
+          estimated: isEstimate(c) ? cost ?? 0 : 0,
           tokens: (c.tokens_in ?? 0) + (c.tokens_out ?? 0), children: 0, call: c,
         });
       }
@@ -135,6 +137,7 @@ export default function RunStrip({ run, calls, onOpenSession, anatomyOpen, onTog
               ? ` · ${plural(total.unpriced, "unpriced call")}`
               : ` known · ${plural(total.unpriced, "unpriced call")} excluded`}
           </span>}
+          {total.estimated > 0 && <span className="timeline-note"> · {ESTIMATE_LABEL}</span>}
           {flagged > 0 && <span className="timeline-note"> · {flagged} flagged</span>}
         </span>
         <span className="spacer" />
@@ -188,13 +191,14 @@ export default function RunStrip({ run, calls, onOpenSession, anatomyOpen, onTog
                     {failed && <span className="badge error">failed</span>}
                     {flags.length > 0 && <span className="badge flagged" title={flags.join(", ")}>flagged</span>}
                   </button>
-                  <span className="timeline-stat mono">
+                  <span className={`timeline-stat mono${r.cost != null && !call && (r.estimated > 0 || r.unpriced > 0) ? " noted" : ""}`}>
                     {r.tokens > 0 && `${fmtNum(r.tokens)} tok · `}
                     {call ? <button type="button" className="price-link" aria-expanded={pricing === call.action_id}
                       title="Show recorded usage and pricing"
                       onClick={() => setPricing(pricing === call.action_id ? null : call.action_id)}>
                       {fmtUsd(r.cost)}
                     </button> : fmtUsd(r.cost)}
+                    {r.cost != null && r.estimated > 0 && (call ? " (estimate)" : ` (${ESTIMATE_LABEL})`)}
                     {r.cost != null && r.unpriced > 0 && ` + ${r.unpriced} unpriced`}
                   </span>
                 </div>

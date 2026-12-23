@@ -157,6 +157,8 @@ def _call_step(call: dict) -> Optional[dict]:
         "agent_id": None,
         "model": call.get("model_id"),
         "cost_usd": call.get("cost_usd"),
+        # Set when the provider reported no usage: what the call counts for.
+        "budget_estimate_usd": call.get("budget_estimate_usd") if call.get("cost_usd") is None else None,
         "tokens_in": call.get("tokens_in"),
         "tokens_out": call.get("tokens_out"),
         "input": _short(_last_user_text(_as_list(call.get("messages")))),
@@ -497,6 +499,7 @@ def build_steps(calls: list[dict], events: list[dict], tool_executions: list[dic
         "steps": len(out),
         "call_count": counts.get("call", 0),
         "unpriced_calls": sum(r["kind"] == "call" and r["cost_usd"] is None
+                              and r.get("budget_estimate_usd") is None
                               and r["status"] != "blocked" for r in out),
         "kinds": counts,
         "sources": sorted(sources),
@@ -504,6 +507,8 @@ def build_steps(calls: list[dict], events: list[dict], tool_executions: list[dic
         "ended_at": _iso(last_end) if last_end else None,
         "duration_ms": round((last_end - min(t0s)) * 1000.0, 1) if t0s and last_end else 0.0,
         "placed_by_time": sum(1 for r in out if r["link"] == "time"),
-        "cost_usd": round(sum(float(r["cost_usd"] or 0) for r in out), 6),
+        # Recorded cost plus estimates, the same total the budgets compare.
+        "cost_usd": round(sum(float(r["cost_usd"] or r.get("budget_estimate_usd") or 0) for r in out), 6),
+        "estimated_cost_usd": round(sum(float(r.get("budget_estimate_usd") or 0) for r in out), 6),
     }
     return {"steps": out, "summary": summary}

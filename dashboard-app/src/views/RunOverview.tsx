@@ -1,6 +1,6 @@
 import { Activity, ChevronRight, CircleDollarSign, Flag } from "lucide-react";
 import { fmtAgo, fmtNum, fmtUsd, plural, Run, runStatusInfo } from "../api";
-import { amount, costLabel, sumGroups } from "../cost";
+import { amount, costLabel, ESTIMATE_LABEL, sumGroups } from "../cost";
 import { LabelMark } from "../LabelMarks";
 import { CostChart } from "../LedgerVisuals";
 import { StopAllControl } from "../StopControls";
@@ -34,9 +34,12 @@ export default function RunOverview({ runs, projectFilter, onSelect, demo }: {
     </div>
     <div className="landing-summary">
       <div className="ls-metric">
-        <div className="ls-label"><CircleDollarSign size={16} aria-hidden />Recorded spend</div>
+        <div className="ls-label"><CircleDollarSign size={16} aria-hidden />Spend</div>
         <div className="ls-value">{fmtUsd(amount(spend))}</div>
-        {!!spend.unpriced_calls && <small>{plural(spend.unpriced_calls, "unpriced call")}</small>}
+        {(!!spend.unpriced_calls || !!spend.estimated_cost_usd) && <small>{[
+          spend.unpriced_calls ? plural(spend.unpriced_calls, "unpriced call") : "",
+          spend.estimated_cost_usd ? ESTIMATE_LABEL : "",
+        ].filter(Boolean).join(" · ")}</small>}
       </div>
       <div className="ls-metric">
         <div className="ls-label"><Activity size={16} aria-hidden />Model calls</div>

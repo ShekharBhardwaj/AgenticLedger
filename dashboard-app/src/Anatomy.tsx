@@ -1,4 +1,4 @@
-import { recordedCost, summarizeCost } from "./cost";
+import { callCostText, ESTIMATE_LABEL, summarizeCost } from "./cost";
 import {
   useEffect, useLayoutEffect, useMemo, useRef, useState,
   type KeyboardEvent, type PointerEvent, type CSSProperties,
@@ -213,7 +213,7 @@ function columnTitle(b: Beat): string {
     if (c.tokens_out != null) parts.push(`${fmtNum(c.tokens_out)} written`);
   }
   parts.push(didText(b));
-  parts.push(fmtUsd(recordedCost(c)));
+  parts.push(callCostText(c));
   if (b.flags.length) parts.push(`flagged: ${b.flags.map((f) => flagInfo(f).title).join(", ")}`);
   return parts.join(" · ");
 }
@@ -767,7 +767,7 @@ function LaneView({ lane, pos: posIn, playing, peak, peakOut, longest, hasCache,
             {cur && <span><b>{fmtElapsed(cur.elapsedMs)}</b> elapsed</span>}
             <span><b>{fmtNum(totals.read)}</b> read so far</span>
             <span><b>{fmtNum(totals.out)}</b> written</span>
-            <span><b>{fmtUsd(totals.cost)}</b> so far{totals.unpriced ? ` (${totals.unpriced} unpriced)` : ""}</span>
+            <span><b>{fmtUsd(totals.cost)}</b> so far{totals.estimated > 0 ? ` (${ESTIMATE_LABEL})` : ""}{totals.unpriced ? ` (${totals.unpriced} unpriced)` : ""}</span>
             {cur?.flags.map((f) => (
               <span key={f} className={`badge ${flagBadgeClass(f)}`} title={flagInfo(f).detail}>{flagInfo(f).title}</span>
             ))}

@@ -119,12 +119,16 @@ async def check_and_fire(
     if config.daily_spend:
         try:
             since = _today_start_ts()
+            # The same total the daily budget enforces, estimates included.
             spent = await store.get_period_cost(since)
             if spent >= config.daily_spend:
+                estimated = await store.get_estimated_cost(since)
+                note = f" (includes estimate ${estimated:.4f})" if estimated > 0 else ""
                 alerts.append({
                     "type":      "daily_spend",
-                    "message":   f"Daily spend ${spent:.4f} crossed alert threshold ${config.daily_spend:.4f}",
+                    "message":   f"Daily spend ${spent:.4f}{note} crossed alert threshold ${config.daily_spend:.4f}",
                     "value":     spent,
+                    "estimated": estimated,
                     "threshold": config.daily_spend,
                 })
         except Exception:

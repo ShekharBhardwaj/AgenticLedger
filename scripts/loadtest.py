@@ -70,7 +70,7 @@ async def measure_throughput(dsn: str, calls: int, concurrency: int, managed: bo
     canned = _openai_response()
 
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://ledger.test"
+        transport=httpx.ASGITransport(app=app), base_url="http://localhost"
     ) as client, app.router.lifespan_context(app):
         if managed:
             await app.state.store.create_token("load-" + hashed[:16], "bench", hashed, "ingest",
@@ -152,7 +152,7 @@ async def measure_scale(dsn: str, seed: int, db_path: Path | None) -> dict:
     app = create_app(upstream_url=UPSTREAM, dsn=dsn)
     timings: dict[str, float] = {}
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://ledger.test"
+        transport=httpx.ASGITransport(app=app), base_url="http://localhost"
     ) as client, app.router.lifespan_context(app):
         for name, url in (
             ("list_sessions", "/api/sessions"),

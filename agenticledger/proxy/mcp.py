@@ -222,6 +222,7 @@ def _call_summary(index: int, r: dict) -> dict:
         "cache_read_tokens": r.get("cache_read_tokens"),
         "cache_write_tokens": r.get("cache_write_tokens"),
         "cost_usd": r.get("cost_usd"),
+        "budget_estimate_usd": r.get("budget_estimate_usd"),
         "latency_ms": r.get("latency_ms"),
         "agent_name": r.get("agent_name"),
         "framework": r.get("framework"),

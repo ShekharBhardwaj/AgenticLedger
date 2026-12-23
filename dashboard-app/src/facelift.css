@@ -38,6 +38,9 @@ button:focus-visible, [role="button"]:focus-visible, summary:focus-visible, a:fo
 .sidebar .card-title { font-family: var(--sans); font-size: 12px; padding-right: 53px; }
 .card-meta-row { margin-top: 10px; gap: 5px; }
 .card-meta-row .card-cost { font-size: 11px; }
+/* A cost with a note is long: it gets its own line on the card. */
+.card-meta-row:has(> .card-cost.noted) { flex-wrap: wrap; }
+.card-meta-row .card-cost.noted { flex-basis: 100%; margin-left: 0; text-align: right; }
 .card-sub { gap: 6px; margin-top: 9px; font-size: 11px; }
 .card-sub .model-cell { width: 100%; font-size: 11px; overflow-wrap: anywhere; }
 .card-sub .badge { font-size: 11px; }
@@ -633,6 +636,11 @@ table.grid, .rtable { background: var(--bg-card); border: 1px solid var(--border
 .kind-root .timeline-text { font-weight: 600; }
 .kind-root .timeline-bar { background: var(--text-dim); opacity: 0.25; top: 13px; height: 6px; }
 .timeline-stat { flex: 0 0 auto; font-size: 10.5px; color: var(--text-dim); white-space: nowrap; padding-right: 4px; font-variant-numeric: tabular-nums; }
+/* A total with a note (includes estimate, unpriced) is long: it takes its
+   own line under the name, so the name keeps the column. */
+.timeline-label:has(> .timeline-stat.noted) { flex-wrap: wrap; }
+.timeline-label:has(> .timeline-stat.noted) .timeline-name { flex-basis: 60%; }
+.timeline-stat.noted { margin-left: auto; max-width: 100%; white-space: normal; text-align: right; }
 
 /* ── Run strip: the run on one axis, the Timeline's language one level up ── */
 .runstrip { margin: 2px 0 18px; container-type: inline-size; }

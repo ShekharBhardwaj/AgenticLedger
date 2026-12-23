@@ -8,6 +8,11 @@ variable the proxy has always used, and a variable that is already set in
 the environment ALWAYS wins — so Docker/Kubernetes deployments and one-off
 `VAR=x agenticledger start` overrides keep working unchanged.
 
+The database is the one setting that falls through: when the file in effect
+does not set [proxy] db, the db named in ~/.agenticledger/config.toml is
+used, so starting from a project folder never swaps the everyday ledger for
+an empty default.
+
 `agenticledger init` writes a fully commented template next to you.
 
 Secrets: prefer the *_file keys — they point at a file whose contents are
@@ -18,6 +23,7 @@ file or shell history.
 import json
 import logging
 import os
+import shlex
 import stat
 import sys
 from pathlib import Path
@@ -47,6 +53,10 @@ _SERVICE_DB = "_AGENTICLEDGER_DEFAULT_DSN"
 load_attempted = False
 loaded_path: Optional[Path] = None
 
+# The one way to let other machines reach a native ledger, named wherever
+# the ledger says it is listening on this machine only.
+OPEN_TO_NETWORK = "agenticledger config set proxy.host 0.0.0.0"
+
 # config key → environment variable. The env pipeline stays the single
 # source of truth; the file is just a friendlier way to fill it.
 _KEY_MAP: dict[str, dict[str, str]] = {
@@ -58,6 +68,7 @@ _KEY_MAP: dict[str, dict[str, str]] = {
         "bedrock_gateway_url": "AGENTICLEDGER_BEDROCK_GATEWAY_URL",
         "telemetry_calls": "AGENTICLEDGER_TELEMETRY_CALLS",
         "relay_max_bytes": "AGENTICLEDGER_RELAY_MAX_BYTES",
+        "stream_usage": "AGENTICLEDGER_STREAM_USAGE",
         "db": "AGENTICLEDGER_DSN",
         "completion_promise": "AGENTICLEDGER_COMPLETION_PROMISE",
     },
@@ -158,6 +169,7 @@ TEMPLATE = '''\
 # upstream_url = "https://api.openai.com"   # or https://api.anthropic.com, or LM Studio
 # bedrock_gateway_url = "https://bedrock-gateway.company.example"   # Bedrock through your gateway, forwarded as sent
 # telemetry_calls = true     # record Claude Code's telemetry as calls when the proxy cannot be in the path
+# stream_usage = "off"       # "off": send streamed chat calls exactly as sent. "keep": ask for usage and relay the usage event too
 # db = "sqlite:///agenticledger.db"         # or postgresql://...
 # completion_promise = "COMPLETE"           # lets loops declare victory
 
@@ -274,6 +286,10 @@ TEMPLATE = '''\
 '''
 
 
+def _home_config() -> Path:
+    return Path.home() / ".agenticledger" / "config.toml"
+
+
 def find_config(explicit: Optional[str] = None) -> Optional[Path]:
     """The config file in effect as an ABSOLUTE path, or None. Order:
     AGENTICLEDGER_CONFIG, ./agenticledger.toml, ~/.agenticledger/config.toml.
@@ -287,7 +303,7 @@ def find_config(explicit: Optional[str] = None) -> Optional[Path]:
     candidates = [
         requested,
         "agenticledger.toml",
-        Path.home() / ".agenticledger" / "config.toml",
+        _home_config(),
     ]
     for cand in candidates:
         if cand and Path(cand).expanduser().is_file():
@@ -295,10 +311,221 @@ def find_config(explicit: Optional[str] = None) -> Optional[Path]:
     return None
 
 
-def _file_values(path: Optional[Path]) -> dict[str, str]:
-    """Resolve file settings without mutating the running process."""
+_SQLITE = "sqlite:///"
+
+# One sentence about a database choice the user should know about, waiting
+# to be shown. Set only when apply_config takes the db from a file, and
+# shown once by whoever opens the database (database_dsn, or `start`).
+_db_note: Optional[str] = None
+# The config file and the relative db value in it that apply_config took
+# the database from. `start` records the file it settled on for this pair.
+_db_origin: Optional[tuple[str, str]] = None
+
+
+class _DbChoice:
+    """What reading a config file's db found out, for the caller to keep."""
+    note: Optional[str] = None
+    origin: Optional[tuple[str, str]] = None
+
+
+def _sqlite_file(dsn: str) -> Optional[Path]:
+    """The file a SQLite DSN names, or None (in-memory, Postgres)."""
+    if not dsn.startswith(_SQLITE) or dsn[len(_SQLITE):] in ("", ":memory:"):
+        return None
+    return Path(dsn[len(_SQLITE):]).expanduser()
+
+
+def _absolute_sqlite(dsn: str, base: Path) -> str:
+    """A SQLite DSN with its path made absolute against base. Anything else
+    is returned unchanged."""
+    path = _sqlite_file(dsn)
     if path is None:
-        return {}
+        return dsn
+    return _SQLITE + str(path if path.is_absolute() else (base / path).resolve())
+
+
+def _pin_command(db: Path, source: Optional[Path] = None) -> str:
+    """The exact command that sets db, as an absolute path, in source (or,
+    without one, in the config file in effect for the current folder)."""
+    command = f"agenticledger config set proxy.db {shlex.quote(_SQLITE + str(db))}"
+    if source is not None:
+        # The file a plain `config set` would edit when the command is
+        # pasted later: AGENTICLEDGER_CONFIG may be set for this one
+        # command only, so it is left out of the comparison.
+        in_effect = next((Path(c).expanduser().resolve() for c in ("agenticledger.toml", _home_config())
+                          if Path(c).expanduser().is_file()), None)
+        if in_effect != source:
+            # `config set` edits the file in effect here, which is another one.
+            command = f"AGENTICLEDGER_CONFIG={shlex.quote(str(source))} {command}"
+    return command
+
+
+def _db_record_file() -> Path:
+    return Path.home() / ".agenticledger" / "proxy.database"
+
+
+def _recorded_db(source: Path, value: str) -> Optional[Path]:
+    """The database file the everyday ledger was last started with for this
+    exact setting (this config file, this relative value), if it still
+    exists. A record made for another file or value says nothing."""
+    try:
+        record = json.loads(_db_record_file().read_text(encoding="utf-8"))
+        if record.get("source") != str(source) or record.get("value") != value:
+            return None
+        path = _sqlite_file(str(record.get("dsn") or ""))
+    except (OSError, ValueError, AttributeError):
+        return None
+    return path if path is not None and path.is_absolute() and path.is_file() else None
+
+
+def record_database(dsn: str) -> None:
+    """Called by `agenticledger start` for the everyday ledger: remember
+    which file a relative db in a config file was settled on, so commands
+    run later from any folder open the same one."""
+    if _db_origin is None or "AGENTICLEDGER_DSN" not in applied_from_file:
+        return
+    try:
+        target = _db_record_file()
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        target.write_text(json.dumps(
+            {"source": _db_origin[0], "value": _db_origin[1], "dsn": dsn}), encoding="utf-8")
+    except OSError:
+        pass  # without the record a later command falls back to the file's own folder
+
+
+def _file_db(value: str, source: Path, choice: _DbChoice, in_effect: bool) -> str:
+    """A config file's db as an absolute DSN.
+
+    A relative path belongs to the file that names it, so every command
+    agrees wherever it runs. Older versions resolved it against the folder
+    the proxy was started from, so an existing database is never traded for
+    a different or empty file:
+
+    - the file the ledger was last started with for this setting stays in
+      use, from every folder;
+    - before any such start, for the file in effect (the one older versions
+      read), a database that exists in the current folder stays in use.
+
+    Either way the note says so and gives the command that pins it."""
+    path = _sqlite_file(value)
+    if path is None or path.is_absolute():
+        return _absolute_sqlite(value, source.parent)
+    choice.origin = (str(source), value)
+    pinned = (source.parent / path).resolve()
+    kept = _recorded_db(source, value)
+    recorded = kept is not None
+    why = "the database the ledger was last started with"
+    if kept is None and in_effect:
+        kept = (Path.cwd() / path).resolve()
+        why = "the existing database in this folder"
+    # A database of the same name in this folder that is not the one in
+    # use (the ledger was once started from another folder): say so.
+    here = (Path.cwd() / path).resolve() if recorded and in_effect else None
+    if here is not None and (here in (kept, pinned) or not here.is_file()):
+        here = None
+    if kept is None or kept == pinned or not kept.is_file():
+        if here is not None:
+            choice.note = (
+                f"{source} names its database as a relative path ({value}). Using {pinned}, "
+                f"{why}. {here}, in this folder, also exists and is not in use. "
+                f"To switch to it, run: {_pin_command(here, source)}  "
+                f"To keep the current one, run: {_pin_command(pinned, source)}")
+        return _SQLITE + str(pinned)
+    other = f" {pinned} also exists and is not in use." if pinned.is_file() else ""
+    if here is not None:
+        other += f" {here}, in this folder, also exists and is not in use."
+    choice.note = (
+        f"{source} names its database as a relative path ({value}). Using {kept}, "
+        f"{why}.{other} To make this choice permanent, run: "
+        f"{_pin_command(kept, source)}")
+    return _SQLITE + str(kept)
+
+
+def _never_used(db: Path) -> bool:
+    """True only when db is certainly a ledger database nothing was ever
+    recorded in: an empty file, or the tables with no rows. Any doubt (not
+    readable, locked, not a database) counts as used."""
+    import sqlite3
+    try:
+        if db.stat().st_size == 0:
+            return True
+        con = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=1)
+        try:
+            # Every table counts: hook events, labels and settings are
+            # records too, not only model calls.
+            tables = [name for (name,) in con.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' "
+                "AND name NOT LIKE 'sqlite_%'")]
+            return not any(
+                con.execute(f'SELECT 1 FROM "{table}" LIMIT 1').fetchone()
+                for table in tables)
+        finally:
+            con.close()
+    except Exception:
+        return False
+
+
+def take_db_note() -> Optional[str]:
+    """The pending database note, handed out once."""
+    global _db_note
+    note, _db_note = _db_note, None
+    return note
+
+
+def database_dsn() -> str:
+    """The database this process uses, as an absolute DSN.
+
+    AGENTICLEDGER_DSN (the shell's, or the config file's via apply_config)
+    wins; a relative path in it is relative to the current folder, as in
+    any shell command. With no database named anywhere the default is
+    ~/.agenticledger/agenticledger.db, the same file `agenticledger start`
+    uses, unless that file does not exist yet, or holds no records, and
+    this folder holds the agenticledger.db older versions wrote: an
+    existing database is not left behind for a new empty one."""
+    note = take_db_note()
+    if note:
+        logger.warning(note)
+    named = os.environ.get("AGENTICLEDGER_DSN")
+    if named:
+        return _absolute_sqlite(named, Path.cwd())
+    state = Path.home() / ".agenticledger"
+    default = (state / "agenticledger.db").resolve()
+    local = Path("agenticledger.db").resolve()
+    if local.is_file() and local != default:
+        pin = _pin_command(local)
+        # A home database nothing was recorded in (a command that only
+        # reads, such as `mcp`, creates one) does not displace this one.
+        if not default.exists() or _never_used(default):
+            logger.warning(
+                "No database is configured. Using the existing one in this folder, %s. "
+                "To use it from every folder, run: %s", local, pin)
+            return _SQLITE + str(local)
+        logger.warning(
+            "Using %s. The agenticledger.db in this folder is not in use. "
+            "To use it for one command, start that command with "
+            "AGENTICLEDGER_DSN=sqlite:///agenticledger.db. To make it the ledger "
+            "for every folder, run: %s", default, pin)
+    try:
+        state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError as exc:
+        # No usable home folder (a service account, a read-only container
+        # user). The ledger still starts, in this folder, and says so.
+        logger.warning(
+            "Cannot create %s (%s). Using %s instead. To choose the database "
+            "yourself, set AGENTICLEDGER_DSN.", state, exc.strerror or exc, local)
+        return _SQLITE + str(local)
+    return _SQLITE + str(default)
+
+
+def database_label(dsn: str) -> str:
+    """Keep credentials and connection parameters out of startup diagnostics."""
+    return dsn if dsn.startswith("sqlite:///") else "PostgreSQL"
+
+
+def _read_file(path: Path, choice: _DbChoice, in_effect: bool) -> dict[str, str]:
+    """One config file's settings as environment values. choice collects
+    what the caller should know about the database; in_effect says this is
+    the file older versions read from this folder (see _file_db)."""
     values: dict[str, str] = {}
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
@@ -324,21 +551,59 @@ def _file_values(path: Optional[Path]) -> dict[str, str]:
                 continue
             if key.endswith("_file") or key.endswith("_FILE"):
                 value = str(Path(str(value)).expanduser())
+            if env_name == "AGENTICLEDGER_DSN":
+                if env_name in values:
+                    continue
+                value = _file_db(str(value), path, choice, in_effect)
             values.setdefault(env_name, _plain(value))
+    return values
+
+
+def _file_values(path: Optional[Path], choice: Optional[_DbChoice] = None) -> dict[str, str]:
+    """Resolve file settings without mutating the running process.
+
+    The file in effect supplies every setting. The database alone falls
+    back to ~/.agenticledger/config.toml when that file does not name one:
+    a project file that only sets, say, an upstream must not move the
+    ledger to an empty default database."""
+    if path is None:
+        return {}
+    choice = choice or _DbChoice()
+    values = _read_file(path, choice, True)
+    home = _home_config()
+    if "AGENTICLEDGER_DSN" not in values and home.is_file() and home.resolve() != path:
+        # Older versions never read this file from here, so there is no
+        # earlier choice tied to this folder to keep.
+        try:
+            home_db = _read_file(home.resolve(), choice, False).get("AGENTICLEDGER_DSN")
+        except SystemExit as exc:
+            raise SystemExit(
+                f"{exc} (This file is read for its database setting, because "
+                f"{path} does not set one.)") from None
+        if home_db:
+            values["AGENTICLEDGER_DSN"] = home_db
     return values
 
 
 def apply_config(explicit: Optional[str] = None) -> Optional[Path]:
     """Load the config file, preserving explicit environment overrides."""
-    global load_attempted, loaded_path
+    global load_attempted, loaded_path, _db_note, _db_origin
     applied_from_file.update(os.environ.pop(_FILE_KEYS, "").split())
+    named = os.environ.get("AGENTICLEDGER_DSN")
+    if named:
+        # A relative path typed in the shell means this folder. Settle it
+        # now, so the background proxy and a later restart keep the file.
+        os.environ["AGENTICLEDGER_DSN"] = _absolute_sqlite(named, Path.cwd())
     path = find_config(explicit)
     load_attempted = True
     loaded_path = path
-    for name, value in _file_values(path).items():
+    choice = _DbChoice()
+    for name, value in _file_values(path, choice).items():
         if name not in os.environ:
             os.environ[name] = value
             applied_from_file.add(name)
+            if name == "AGENTICLEDGER_DSN":
+                _db_note, _db_origin = choice.note, choice.origin
     return path
 
 

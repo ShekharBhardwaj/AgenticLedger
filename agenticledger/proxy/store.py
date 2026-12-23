@@ -25,6 +25,7 @@ from functools import cache
 from typing import Any, Optional
 
 from . import dataset_store, governance_store, inbox, platform_admin
+from .governance_store import BUDGET_COST
 from .history import Cursor, History, hidden_members, history_sql
 from .normalize import CanonicalRequest, CanonicalResponse
 from .pricing import has_price, price_evidence
@@ -40,6 +41,7 @@ _MIGRATION_COLUMNS = [
     ("max_tokens",       "INTEGER"),
     ("tool_results",     "TEXT"),   # JSON
     ("cost_usd",         "REAL"),
+    ("budget_estimate_usd", "REAL"),
     ("handoff_from",     "TEXT"),
     ("handoff_to",       "TEXT"),
     ("status_code",      "INTEGER"),
@@ -61,6 +63,17 @@ _MIGRATION_COLUMNS = [
     ("team",               "TEXT"),   # ingest-token (team card) attribution
 ]
 
+# One meaning of "spend" for every total, the same one the budget walls use:
+# each call counts once, at its recorded cost, or at its stored estimate when
+# the provider reported no usage. _ESTIMATED_SQL is that estimated part, so a
+# reader can always tell it from recorded cost. A call with neither is
+# unpriced and stays out of the total.
+_UNPRICED_SQL = """SUM(CASE WHEN cost_usd IS NULL AND budget_estimate_usd IS NULL
+                         AND COALESCE(error_detail, '') NOT LIKE 'blocked:%'
+                      THEN 1 ELSE 0 END)"""
+_SPEND_SQL = f"SUM(COALESCE({BUDGET_COST}, 0))"
+_ESTIMATED_SQL = "SUM(CASE WHEN cost_usd IS NULL THEN COALESCE(budget_estimate_usd, 0) ELSE 0 END)"
+
 # Shared run-aggregation projection — one template so the backends can't
 # drift apart; only the distinct-model aggregation differs by dialect.
 # promise_seen = a completion-promise flag was observed on any call in the
@@ -69,12 +82,14 @@ _RUN_AGGREGATE_COLUMNS_BASE = """
                 run_id,
                 MAX(iteration)                AS iterations,
                 COUNT(*)                      AS call_count,
-                SUM(CASE WHEN cost_usd IS NULL AND COALESCE(error_detail, '') NOT LIKE 'blocked:%'
+                SUM(CASE WHEN cost_usd IS NULL AND budget_estimate_usd IS NULL
+                         AND COALESCE(error_detail, '') NOT LIKE 'blocked:%'
                       THEN 1 ELSE 0 END) AS unpriced_calls,
                 COUNT(DISTINCT session_id)    AS session_count,
                 MIN(timestamp)                AS started_at,
                 MAX(timestamp)                AS last_call_at,
-                SUM(COALESCE(cost_usd, 0))    AS total_cost_usd,
+                SUM(COALESCE(cost_usd, budget_estimate_usd, 0)) AS total_cost_usd,
+                SUM(CASE WHEN cost_usd IS NULL THEN COALESCE(budget_estimate_usd, 0) ELSE 0 END) AS estimated_cost_usd,
                 SUM(COALESCE(tokens_in, 0))   AS total_tokens_in,
                 SUM(COALESCE(tokens_out, 0))  AS total_tokens_out,
                 MAX(framework)                AS framework,
@@ -213,14 +228,14 @@ _HISTORY_INDEXES = (
 _SESSION_COLUMNS = f"""
                 session_id,
                 COUNT(*)         AS call_count,
-                SUM(CASE WHEN cost_usd IS NULL AND COALESCE(error_detail, '') NOT LIKE 'blocked:%'
-                      THEN 1 ELSE 0 END) AS unpriced_calls,
+                {_UNPRICED_SQL} AS unpriced_calls,
                 MIN(timestamp)   AS started_at,
                 MAX(timestamp)   AS last_call_at,
                 SUM(latency_ms)  AS total_latency_ms,
                 SUM(tokens_in)   AS total_tokens_in,
                 SUM(tokens_out)  AS total_tokens_out,
-                SUM(cost_usd)    AS total_cost_usd,
+                SUM({BUDGET_COST}) AS total_cost_usd,
+                {_ESTIMATED_SQL} AS estimated_cost_usd,
                 MAX(model_id)    AS model_id,
                 MAX(agent_name)  AS agent_name,
                 MAX(user_id)     AS user_id,
@@ -292,12 +307,12 @@ def _record_deletes(*, user: bool, pg: bool) -> dict[str, str]:
 _ITERATION_AGGREGATE_COLUMNS = f"""
                 iteration,
                 COUNT(*)                      AS call_count,
-                SUM(CASE WHEN cost_usd IS NULL AND COALESCE(error_detail, '') NOT LIKE 'blocked:%'
-                      THEN 1 ELSE 0 END) AS unpriced_calls,
+                {_UNPRICED_SQL} AS unpriced_calls,
                 COUNT(DISTINCT session_id)    AS session_count,
                 MIN(timestamp)                AS started_at,
                 MAX(timestamp)                AS last_call_at,
-                SUM(COALESCE(cost_usd, 0))    AS cost_usd,
+                {_SPEND_SQL} AS cost_usd,
+                {_ESTIMATED_SQL} AS estimated_cost_usd,
                 SUM(COALESCE(tokens_in, 0))   AS tokens_in,
                 SUM(COALESCE(tokens_out, 0))  AS tokens_out,
                 SUM(COALESCE(cache_read_tokens, 0)) AS cache_read_tokens,
@@ -395,8 +410,8 @@ def _report_sessions_sql(*, pg: bool, totals: bool, scoped: bool, projects=None)
     # A scoped export resolves the same filing keys but has no projects table.
     extra = f"""
         , COUNT(*) AS call_count,
-          SUM(CASE WHEN cost_usd IS NULL AND COALESCE(error_detail, '') NOT LIKE 'blocked:%'
-                      THEN 1 ELSE 0 END) AS unpriced_calls, SUM(COALESCE(cost_usd, 0)) AS cost_usd,
+          {_UNPRICED_SQL} AS unpriced_calls, {_SPEND_SQL} AS cost_usd,
+          {_ESTIMATED_SQL} AS estimated_cost_usd,
           {_ERROR_COUNT_SQL} AS error_count,
           SUM(CASE WHEN error_detail LIKE 'blocked:%' OR error_detail = 'output withheld by gateway' THEN 1 ELSE 0 END) AS blocked_count
     """ if totals else ""
@@ -424,10 +439,10 @@ def _report_queries(*, pg: bool, scoped: bool, tz_offset_minutes: int, models_on
         day = f"date(timestamp + {int(tz_offset_minutes) * 60}, 'unixepoch')"
         latency = "report_latency(latency_ms)"
     latency += " FILTER (WHERE status_code = 200 AND latency_ms IS NOT NULL) AS latency"
-    counts = """
-        SUM(CASE WHEN cost_usd IS NULL AND COALESCE(error_detail, '') NOT LIKE 'blocked:%'
-                      THEN 1 ELSE 0 END) AS unpriced_calls,
-        COUNT(*) AS call_count, SUM(COALESCE(cost_usd, 0)) AS cost_usd"""
+    counts = f"""
+        {_UNPRICED_SQL} AS unpriced_calls,
+        COUNT(*) AS call_count, {_SPEND_SQL} AS cost_usd,
+        {_ESTIMATED_SQL} AS estimated_cost_usd"""
     tokens = """
         SUM(COALESCE(tokens_in, 0)) AS tokens_in,
         SUM(COALESCE(tokens_out, 0)) AS tokens_out,
@@ -664,6 +679,7 @@ class Store(ABC):
         iteration: Optional[int] = None,
         loop_flags: Optional[str] = None,
         team: Optional[str] = None,
+        budget_estimate_usd: Optional[float] = None,
     ) -> None: ...
 
     @abstractmethod
@@ -917,6 +933,14 @@ class Store(ABC):
 
     @abstractmethod
     async def get_period_cost(self, since_ts: float) -> float: ...
+
+    @abstractmethod
+    async def get_estimated_cost(self, since_ts: float, kind: Optional[str] = None,
+                                 ref: Optional[str] = None) -> float:
+        """The part of spend since `since_ts` that is an estimate (calls whose
+        provider reported no usage). `kind` narrows it to one session, agent,
+        user, team or run; None covers the whole ledger."""
+        ...
 
     @abstractmethod
     async def get_report_aggregates(self, since_ts: float,
@@ -1347,7 +1371,7 @@ class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatase
                    status_code=200, error_detail=None, framework=None,
                    thread_id=None, step_index=None, turn_index=None,
                    prev_action_id=None, run_id=None, iteration=None,
-                   loop_flags=None, team=None, billing=None) -> None:
+                   loop_flags=None, team=None, billing=None, budget_estimate_usd=None) -> None:
         args = (
             """
             INSERT INTO llm_calls
@@ -1360,8 +1384,8 @@ class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatase
                  status_code, error_detail,
                  cache_read_tokens, cache_write_tokens, thinking, framework,
                  thread_id, step_index, turn_index, prev_action_id,
-                 run_id, iteration, loop_flags, team, cache_write_1h_tokens, reasoning_tokens, pricing_evidence)
-            VALUES (?,?,?,?,?, ?,?,?,?,?, ?,?,?, ?,?,?,?,?, ?,?,?, ?,?,?,?, ?,?, ?,?,?,?, ?,?,?,?, ?,?,?,?, ?,?,?)
+                 run_id, iteration, loop_flags, team, cache_write_1h_tokens, reasoning_tokens, pricing_evidence, budget_estimate_usd)
+            VALUES (?,?,?,?,?, ?,?,?,?,?, ?,?,?, ?,?,?,?,?, ?,?,?, ?,?,?,?, ?,?, ?,?,?,?, ?,?,?,?, ?,?,?,?, ?,?,?,?)
             """,
             (
                 action_id, session_id, req.timestamp, req.model_id, req.provider,
@@ -1380,7 +1404,7 @@ class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatase
                 thread_id, step_index, turn_index, prev_action_id,
                 run_id, iteration, loop_flags, team,
                 resp.cache_write_1h_tokens, resp.reasoning_tokens,
-                json.dumps(price_evidence(req, resp), separators=(",", ":")),
+                json.dumps(price_evidence(req, resp), separators=(",", ":")), budget_estimate_usd,
             ),
         )
         if billing:
@@ -1551,7 +1575,7 @@ class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatase
 
     async def get_session_cost(self, session_id: str) -> float:
         async with self._db.execute(
-            "SELECT COALESCE(SUM(cost_usd), 0) FROM llm_calls WHERE session_id = ? AND status_code = 200",
+            f"SELECT COALESCE(SUM({BUDGET_COST}), 0) FROM llm_calls WHERE session_id = ? AND status_code = 200",
             (session_id,),
         ) as cur:
             row = await cur.fetchone()
@@ -1559,7 +1583,7 @@ class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatase
 
     async def get_agent_cost(self, agent_name: str, since_ts: float) -> float:
         async with self._db.execute(
-            "SELECT COALESCE(SUM(cost_usd), 0) FROM llm_calls WHERE agent_name = ? AND timestamp >= ? AND status_code = 200",
+            f"SELECT COALESCE(SUM({BUDGET_COST}), 0) FROM llm_calls WHERE agent_name = ? AND timestamp >= ? AND status_code = 200",
             (agent_name, since_ts),
         ) as cur:
             row = await cur.fetchone()
@@ -1567,7 +1591,7 @@ class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatase
 
     async def get_user_cost(self, user_id: str, since_ts: float) -> float:
         async with self._db.execute(
-            "SELECT COALESCE(SUM(cost_usd), 0) FROM llm_calls WHERE user_id = ? AND timestamp >= ? AND status_code = 200",
+            f"SELECT COALESCE(SUM({BUDGET_COST}), 0) FROM llm_calls WHERE user_id = ? AND timestamp >= ? AND status_code = 200",
             (user_id, since_ts),
         ) as cur:
             row = await cur.fetchone()
@@ -1575,7 +1599,7 @@ class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatase
 
     async def get_team_cost(self, team: str, since_ts: float) -> float:
         async with self._db.execute(
-            "SELECT COALESCE(SUM(cost_usd), 0) FROM llm_calls WHERE team = ? AND timestamp >= ? AND status_code = 200",
+            f"SELECT COALESCE(SUM({BUDGET_COST}), 0) FROM llm_calls WHERE team = ? AND timestamp >= ? AND status_code = 200",
             (team, since_ts),
         ) as cur:
             row = await cur.fetchone()
@@ -1592,7 +1616,7 @@ class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatase
 
     async def get_team_costs(self, teams: list[str], since_ts: float) -> dict[str, float]:
         async with self._db.execute(
-            "SELECT team, SUM(cost_usd) AS spent FROM llm_calls "
+            f"SELECT team, SUM({BUDGET_COST}) AS spent FROM llm_calls "
             "WHERE timestamp >= ? AND status_code = 200 "
             "AND team IN (SELECT value FROM json_each(?)) GROUP BY team",
             (since_ts, json.dumps(teams)),
@@ -1832,7 +1856,7 @@ class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatase
 
     async def get_run_recent_cost(self, run_id: str, since_ts: float) -> float:
         async with self._db.execute(
-            "SELECT COALESCE(SUM(cost_usd), 0) FROM llm_calls "
+            f"SELECT COALESCE(SUM({BUDGET_COST}), 0) FROM llm_calls "
             "WHERE run_id = ? AND timestamp >= ?",
             (run_id, since_ts),
         ) as cur:
@@ -1850,8 +1874,21 @@ class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatase
 
     async def get_period_cost(self, since_ts: float) -> float:
         async with self._db.execute(
-            "SELECT COALESCE(SUM(cost_usd), 0) FROM llm_calls WHERE timestamp >= ? AND status_code = 200",
+            f"SELECT COALESCE(SUM({BUDGET_COST}), 0) FROM llm_calls WHERE timestamp >= ? AND status_code = 200",
             (since_ts,),
+        ) as cur:
+            row = await cur.fetchone()
+        return float(row[0]) if row else 0.0
+
+    async def get_estimated_cost(self, since_ts: float, kind: Optional[str] = None,
+                                 ref: Optional[str] = None) -> float:
+        where, args = "", [since_ts]
+        if kind is not None:
+            where = f" AND {governance_store._COLUMNS[kind]} = ?"
+            args.append(ref)
+        async with self._db.execute(
+            "SELECT COALESCE(SUM(budget_estimate_usd), 0) FROM llm_calls "
+            f"WHERE cost_usd IS NULL AND status_code = 200 AND timestamp >= ?{where}", args,
         ) as cur:
             row = await cur.fetchone()
         return float(row[0]) if row else 0.0
@@ -2500,7 +2537,7 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
                    status_code=200, error_detail=None, framework=None,
                    thread_id=None, step_index=None, turn_index=None,
                    prev_action_id=None, run_id=None, iteration=None,
-                   loop_flags=None, team=None, checkpoint=None, billing=None) -> None:
+                   loop_flags=None, team=None, checkpoint=None, billing=None, budget_estimate_usd=None) -> None:
         async with self._pool.acquire() as conn, (
             conn.transaction() if checkpoint or billing else contextlib.nullcontext()
         ):
@@ -2516,7 +2553,7 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
                      status_code, error_detail,
                      cache_read_tokens, cache_write_tokens, thinking, framework,
                      thread_id, step_index, turn_index, prev_action_id,
-                     run_id, iteration, loop_flags, team, cache_write_1h_tokens, reasoning_tokens, pricing_evidence)
+                     run_id, iteration, loop_flags, team, cache_write_1h_tokens, reasoning_tokens, pricing_evidence, budget_estimate_usd)
                 VALUES
                     ($1,$2,to_timestamp($3),$4,$5,
                      $6::jsonb,$7::jsonb,$8,$9::jsonb,$10,
@@ -2527,7 +2564,7 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
                      $26,$27,
                      $28,$29,$30,$31,
                      $32,$33,$34,$35,
-                     $36,$37,$38,$39,$40,$41,$42)
+                     $36,$37,$38,$39,$40,$41,$42,$43)
                 """,
                 action_id,
                 session_id,
@@ -2547,7 +2584,7 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
                 thread_id, step_index, turn_index, prev_action_id,
                 run_id, iteration, loop_flags, team,
                 resp.cache_write_1h_tokens, resp.reasoning_tokens,
-                json.dumps(price_evidence(req, resp), separators=(",", ":")),
+                json.dumps(price_evidence(req, resp), separators=(",", ":")), budget_estimate_usd,
             )
             if billing:
                 await conn.execute(dataset_store._sql(platform_admin.METER), *billing)
@@ -2716,7 +2753,7 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
     async def get_session_cost(self, session_id: str) -> float:
         async with self._pool.acquire() as conn:
             val = await conn.fetchval(
-                "SELECT COALESCE(SUM(cost_usd), 0) FROM llm_calls WHERE session_id = $1 AND status_code = 200",
+                f"SELECT COALESCE(SUM({BUDGET_COST}), 0) FROM llm_calls WHERE session_id = $1 AND status_code = 200",
                 session_id,
             )
         return float(val or 0)
@@ -2726,7 +2763,7 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
         since = _dt.datetime.fromtimestamp(since_ts, tz=_dt.timezone.utc)
         async with self._pool.acquire() as conn:
             val = await conn.fetchval(
-                "SELECT COALESCE(SUM(cost_usd), 0) FROM llm_calls WHERE agent_name = $1 AND timestamp >= $2 AND status_code = 200",
+                f"SELECT COALESCE(SUM({BUDGET_COST}), 0) FROM llm_calls WHERE agent_name = $1 AND timestamp >= $2 AND status_code = 200",
                 agent_name, since,
             )
         return float(val or 0)
@@ -2736,7 +2773,7 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
         since = _dt.datetime.fromtimestamp(since_ts, tz=_dt.timezone.utc)
         async with self._pool.acquire() as conn:
             val = await conn.fetchval(
-                "SELECT COALESCE(SUM(cost_usd), 0) FROM llm_calls WHERE user_id = $1 AND timestamp >= $2 AND status_code = 200",
+                f"SELECT COALESCE(SUM({BUDGET_COST}), 0) FROM llm_calls WHERE user_id = $1 AND timestamp >= $2 AND status_code = 200",
                 user_id, since,
             )
         return float(val or 0)
@@ -2746,7 +2783,7 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
         since = _dt.datetime.fromtimestamp(since_ts, tz=_dt.timezone.utc)
         async with self._pool.acquire() as conn:
             val = await conn.fetchval(
-                "SELECT COALESCE(SUM(cost_usd), 0) FROM llm_calls WHERE team = $1 AND timestamp >= $2 AND status_code = 200",
+                f"SELECT COALESCE(SUM({BUDGET_COST}), 0) FROM llm_calls WHERE team = $1 AND timestamp >= $2 AND status_code = 200",
                 team, since,
             )
         return float(val or 0)
@@ -2764,7 +2801,7 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
         since = _dt.datetime.fromtimestamp(since_ts, tz=_dt.timezone.utc)
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
-                "SELECT team, SUM(cost_usd) AS spent FROM llm_calls "
+                f"SELECT team, SUM({BUDGET_COST}) AS spent FROM llm_calls "
                 "WHERE timestamp >= $1 AND status_code = 200 "
                 "AND team = ANY($2::text[]) GROUP BY team", since, teams)
         return {r["team"]: float(r["spent"] or 0) for r in rows}
@@ -2990,7 +3027,7 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
         since = _dt.datetime.fromtimestamp(since_ts, tz=_dt.timezone.utc)
         async with self._pool.acquire() as conn:
             val = await conn.fetchval(
-                "SELECT COALESCE(SUM(cost_usd), 0) FROM llm_calls "
+                f"SELECT COALESCE(SUM({BUDGET_COST}), 0) FROM llm_calls "
                 "WHERE run_id = $1 AND timestamp >= $2",
                 run_id, since)
         return float(val or 0)
@@ -3010,9 +3047,22 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
         since = _dt.datetime.fromtimestamp(since_ts, tz=_dt.timezone.utc)
         async with self._pool.acquire() as conn:
             val = await conn.fetchval(
-                "SELECT COALESCE(SUM(cost_usd), 0) FROM llm_calls WHERE timestamp >= $1 AND status_code = 200",
+                f"SELECT COALESCE(SUM({BUDGET_COST}), 0) FROM llm_calls WHERE timestamp >= $1 AND status_code = 200",
                 since,
             )
+        return float(val or 0)
+
+    async def get_estimated_cost(self, since_ts: float, kind: Optional[str] = None,
+                                 ref: Optional[str] = None) -> float:
+        import datetime as _dt
+        where, args = "", [_dt.datetime.fromtimestamp(since_ts, tz=_dt.timezone.utc)]
+        if kind is not None:
+            where = f" AND {governance_store._COLUMNS[kind]} = $2"
+            args.append(ref)
+        async with self._pool.acquire() as conn:
+            val = await conn.fetchval(
+                "SELECT COALESCE(SUM(budget_estimate_usd), 0) FROM llm_calls "
+                f"WHERE cost_usd IS NULL AND status_code = 200 AND timestamp >= $1{where}", *args)
         return float(val or 0)
 
     async def get_report_aggregates(self, since_ts: float,

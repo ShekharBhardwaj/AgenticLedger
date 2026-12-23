@@ -29,8 +29,14 @@ inference is free; the rest of the ledger is unaffected. If you want to
 assign a nominal rate anyway (e.g. to compare against cloud pricing):
 
 ```bash
-AGENTICLEDGER_PRICING='{"qwen": [0.0, 0.0], "llama": [0.0, 0.0]}'
+AGENTICLEDGER_PRICING='{"qwen2.5-coder-7b-instruct": [0.0, 0.0], "llama3.2": [0.0, 0.0]}'
 ```
+
+Use the model's name as LM Studio reports it. A rate you set covers that
+name, a publisher prefix in front of it (`lmstudio-community/...`), dated
+or `latest` endings, and a tag after a colon (`llama3.2` also prices
+`llama3.2:3b`). It does not cover a longer name such as `llama3.2-vision`,
+which needs its own entry.
 
 ## Free replay - including your captured Claude calls
 
@@ -59,9 +65,17 @@ history - sessions, costs, loop status - entirely offline:
   "mcpServers": {
     "agenticledger": {
       "command": "agenticledger",
-      "args": ["mcp"],
-      "env": { "AGENTICLEDGER_DSN": "sqlite:///path/to/agenticledger.db" }
+      "args": ["mcp"]
     }
   }
 }
 ```
+
+`agenticledger mcp` opens the database the proxy uses: `AGENTICLEDGER_DSN`
+if set, else the `db` in your config file, else
+`~/.agenticledger/agenticledger.db`. If you start the proxy with
+`AGENTICLEDGER_DSN` set only in its shell, add the same value to this
+entry in an `"env"` block, as an absolute path such as
+`sqlite:////absolute/path/to/agenticledger.db`. The proxy prints the
+database it opened on its startup line, so you can copy the path from
+there.

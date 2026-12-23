@@ -48,8 +48,8 @@ trail). The ledger has no data subjects of its own.
 ## Storage and location
 
 Wherever you run it. The store is a SQLite file (default
-`agenticledger.db` in the working directory, or the service state
-directory) or a Postgres database you name in `AGENTICLEDGER_DSN`. No
+`~/.agenticledger/agenticledger.db` for native commands and
+`/data/agenticledger.db` in Docker) or a Postgres database you name in `AGENTICLEDGER_DSN`. No
 copy exists anywhere else unless you configure an export destination
 (see [data flow](data-flow.md)). The software makes no cross-border
 transfer; your LLM providers may, under your agreements with them.

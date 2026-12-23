@@ -27,6 +27,7 @@ import asyncio
 import json
 import os
 from typing import Any, Callable, Optional
+from urllib.parse import urljoin
 
 import httpx2 as httpx
 import pytest
@@ -127,9 +128,23 @@ class MockUpstream:
 # ── Proxy factory fixture ─────────────────────────────────────────────────────
 
 class ProxyClient(TestClient):
-    """A TestClient with a handle to its mock upstream."""
+    """A TestClient that calls the way a real local caller does (loopback
+    peer, loopback Host), with a handle to its mock upstream. The keyless
+    dashboard trusts exactly that caller and nothing looser, so tests go
+    through the same door a person at the machine does."""
 
     upstream: MockUpstream
+
+    def __init__(self, app: Any, **kwargs: Any) -> None:
+        kwargs.setdefault("base_url", "http://localhost")
+        kwargs.setdefault("client", ("127.0.0.1", 50000))
+        super().__init__(app, **kwargs)
+
+    def websocket_connect(self, url: str, *args: Any, **kwargs: Any) -> Any:
+        # Starlette joins a socket path onto ws://testserver whatever the
+        # client's base URL is; a local caller's socket carries the same
+        # loopback Host as its requests.
+        return super().websocket_connect(urljoin("ws://localhost", url), *args, **kwargs)
 
 
 @pytest.fixture
@@ -157,7 +172,7 @@ def proxy() -> Callable[..., ProxyClient]:
         app_kwargs.setdefault("upstream_url", UPSTREAM_URL)
         dsn = app_kwargs.pop("dsn", None) or _default_test_dsn()
         app = create_app(dsn=dsn, **app_kwargs)
-        tc: ProxyClient = TestClient(app)  # type: ignore[assignment]
+        tc = ProxyClient(app)
         tc.__enter__()  # runs lifespan → sets app.state.store and app.state.client
         # Replace the real upstream client with one backed by the mock transport.
         app.state.client = httpx.AsyncClient(

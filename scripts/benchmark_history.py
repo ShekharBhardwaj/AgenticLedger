@@ -90,7 +90,7 @@ async def history(count, repeats):
                    "repeats": repeats, "mib": round((size or path.stat().st_size) / 2**20, 1)}
         timings = {}
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://ledger.test"
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost"
         ) as client, app.router.lifespan_context(app):
             for name, url in (
                 ("sessions", "/api/sessions"),

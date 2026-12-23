@@ -78,3 +78,15 @@ agenticledger run nightly-digest --project acme -- claude -p "..."
 
 Without credentials of its own, the ledger refuses Bedrock calls with
 that instruction instead of forwarding an unsignable request.
+
+Because the ledger signs with its own AWS identity, it does so without a
+key only for a caller on its own machine, reached as `localhost` or
+`127.0.0.1`. Any other caller sends an ingest key or team card in
+`x-agenticledger-ingest-key`. That includes agents on another machine and
+agents calling a ledger that runs in Docker, and an agent in a container
+calling a ledger on the host. A caller without one gets a 403 that says so.
+The published Docker image does not include the AWS signing library
+(`agentic-ledger[bedrock]`), so a ledger in that image cannot sign Bedrock
+calls itself. There, set `AGENTICLEDGER_BEDROCK_GATEWAY_URL`, or build your
+own image with the `bedrock` extra. See
+[who counts as the local machine](../deployment.md#who-counts-as-the-local-machine).

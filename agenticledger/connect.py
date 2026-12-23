@@ -17,6 +17,8 @@ import shutil
 from pathlib import Path
 from typing import Optional
 
+from .config import OPEN_TO_NETWORK
+
 FRAMEWORKS = ("claude-code", "bmad", "openclaw")
 
 
@@ -138,6 +140,16 @@ def _connect_claude_hooks(port: str, remove: bool = False) -> int:
     return 0
 
 
+# For an agent in a container, when the ledger listens on this machine only.
+CONTAINER_NOTE = (
+    "The ledger is listening on this machine only. With Docker on Linux a container "
+    "reaches this machine over the Docker network, where the ledger is not listening, "
+    "so its calls are refused and nothing is recorded. To open the ledger to it, run "
+    f"`{OPEN_TO_NETWORK}` and restart the ledger. Docker Desktop on macOS "
+    "passes host.docker.internal to this machine and needs no change "
+    "(Docker Desktop on Windows was not tested).")
+
+
 def _connect_openclaw(port: str) -> int:
     """OpenClaw: override the native anthropic provider in
     ~/.openclaw/openclaw.json. Two traps this encodes so nobody has to
@@ -188,6 +200,13 @@ def _connect_openclaw(port: str) -> int:
     if dockerized:
         print("  (Docker install detected — using host.docker.internal, since "
               "localhost inside a container means the container.)")
+        from . import service
+        try:
+            local_only = bool((service._health(int(port)) or {}).get("local_only"))
+        except ValueError:
+            local_only = False
+        if local_only:
+            print(f"  {CONTAINER_NOTE}")
     print("Restart OpenClaw to apply (docker restart <container>, or however "
           "you run it). Traffic lands under run 'openclaw-main'.")
     return 0

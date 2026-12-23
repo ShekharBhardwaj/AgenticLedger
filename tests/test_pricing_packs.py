@@ -12,7 +12,7 @@ from importlib import resources
 
 import pytest
 
-from agenticledger.proxy.pricing import _PRICES, compute_cost
+from agenticledger.proxy.pricing import _PRICES, _pattern, compute_cost, lookup_rates
 
 ALLOWED_KEYS = {"input", "output", "cache_read", "cache_write", "note"}
 
@@ -91,3 +91,194 @@ def test_gateway_ids_resolve_to_the_same_rate():
 def test_longest_pattern_wins():
     mini = compute_cost("gpt-4o-mini", 1_000_000, 0, provider="openai")
     assert mini == 0.15  # not the 2.50 of the shorter "gpt-4o" pattern
+
+
+@pytest.mark.parametrize("model,total", [
+    ("gpt-5-pro", 135), ("gpt-5.2-pro", 189), ("gpt-5.4-pro", 210),
+    ("gpt-5.5-pro", 210), ("o1-pro", 750), ("o3-pro", 100),
+])
+def test_pro_rates_win_over_base_in_gateway_snapshots(model, total):
+    assert compute_cost(f"openai/{model}-2026-01-01", 1_000_000, 1_000_000,
+                        provider="openai") == total
+
+
+def test_unknown_pro_does_not_fall_back_to_base():
+    assert compute_cost("openai/gpt-5.99-pro", 100, 10) is None
+
+
+# ── The matching rule ────────────────────────────────────────────────────────
+# After a known name only a snapshot or version stamp may follow. Any other
+# ending is a different tier, modality or minor version: it needs its own
+# entry, and until it has one the cost is unknown, never the base price.
+
+SAME_PRICE = [
+    # (model id as it arrives, the entry it must match)
+    ("gpt-5-2025-08-07", "gpt-5"),
+    ("gpt-5-pro-2025-10-06", "gpt-5-pro"),
+    ("gpt-4-0613", "gpt-4"),
+    ("gpt-3.5-turbo-0125", "gpt-3.5-turbo"),
+    ("gpt-4o-latest", "gpt-4o"),
+    ("openai/gpt-4o-mini-2024-07-18", "gpt-4o-mini"),
+    ("azure/gpt-4.1", "gpt-4.1"),
+    ("claude-sonnet-4-5-20250929", "claude-sonnet-4-5"),
+    ("claude-sonnet-4-5@20250929", "claude-sonnet-4-5"),
+    ("vertex_ai/claude-sonnet-4-5@20250929", "claude-sonnet-4-5"),
+    ("claude-3-5-sonnet-v2@20241022", "claude-3-5-sonnet"),
+    ("claude-3-5-sonnet-latest", "claude-3-5-sonnet"),
+    ("anthropic.claude-sonnet-4-5-20250929-v1:0", "claude-sonnet-4-5"),
+    ("us.anthropic.claude-3-5-sonnet-20241022-v2:0", "claude-3-5-sonnet"),
+    ("bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0", "claude-3-5-sonnet"),
+    ("anthropic/claude-3.7-sonnet", "claude-3-7-sonnet"),
+    ("claude-opus-4-20250514", "claude-opus-4"),
+    ("claude-opus-4-1-20250805", "claude-opus-4-1"),
+    ("gemini-1.5-pro-001", "gemini-1.5-pro"),
+    ("models/gemini-2.5-flash", "gemini-2.5-flash"),
+    ("typesafe/jev-latest", "jev"),
+    ("typesafe/jev-1.13", "jev-1.13"),
+    ("typesafe/jev-1.14", "jev-1.14"),
+    ("gemini-1.5-pro@001", "gemini-1.5-pro"),
+    ("gpt-4@0613", "gpt-4"),
+    ("claude-3-5-sonnet@latest", "claude-3-5-sonnet"),
+    ("gpt-4o:latest", "gpt-4o"),
+]
+
+
+@pytest.mark.parametrize("model,entry", SAME_PRICE)
+def test_snapshots_and_gateway_ids_keep_the_listed_price(model, entry):
+    assert _pattern(model) == entry
+
+
+UNPRICED = [
+    # a different tier or modality after a known name
+    "o3-ultra", "o4-mini-pro", "gpt-5-ultra", "gpt-5-max", "gpt-5_pro",
+    "gpt-5-mini-pro", "gpt-5.4-mini-pro", "gpt-4o-pro", "gpt-6-sol-pro",
+    "gpt-6-luna-pro", "gpt-5-codex-mini", "gpt-5.4-codex", "gpt-5-search-api",
+    "gpt-4o:free", "anthropic/claude-3.5-sonnet:beta", "gpt-5.5-chat-latest",
+    "gpt-5-image", "gpt-4o-realtime-preview", "gpt-4o-audio-preview",
+    "gpt-4o-transcribe", "gpt-4o-mini-tts", "gpt-4-32k", "gpt-4-1106-preview",
+    "gpt-3.5-turbo-instruct", "o1-preview", "gemini-2.0-flash-lite",
+    "gemini-1.5-flash-8b", "claude-opus-5-fast", "claude-3-opus-extended",
+    "ft:gpt-4o-mini-2024-07-18:acme::abc123", "typesafe/jev-turbo",
+    # a minor version must not fall back to its major
+    "gpt-5.3", "gpt-5.5-ultra", "gpt-6.4-sol", "gpt-6.1-astra", "o3.5", "claude-opus-5-7",
+    "claude-sonnet-4.9", "gemini-2.5.1-pro", "typesafe/jev-1.15",
+    # a stamp does not rescue an unknown ending
+    "gpt-5-ultra-2026-01-01", "openai/gpt-5.3-2026-01-01",
+]
+
+
+@pytest.mark.parametrize("model", UNPRICED)
+def test_unknown_ending_is_unpriced_not_the_base_price(model):
+    assert _pattern(model) is None
+    assert lookup_rates(model, "openai") is None
+    assert compute_cost(model, 1_000_000, 1_000_000, provider="openai") is None
+
+
+# Variants that used to be billed at the base rate and now have their own
+# entry, checked against the provider's page: (model, in + out for 1M each).
+OWN_ENTRY = [
+    ("gpt-5.5", 35.00), ("gpt-5.1", 11.25), ("gpt-5-codex", 11.25),
+    ("gpt-5.1-codex-max", 11.25), ("gpt-5.3-codex", 15.75),
+    ("gpt-5-chat-latest", 11.25), ("o3-deep-research", 50.00),
+    ("o4-mini-deep-research", 10.00), ("o4-mini-deep-research-2025-06-26", 10.00),
+    ("claude-opus-5-6", 24.00), ("claude-sonnet-5-6", 12.00),
+    ("claude-opus-4-1", 90.00), ("claude-sonnet-4-6", 18.00),
+    # Real ids that took the right price from a shorter name before the rule.
+    ("gpt-5.1-codex", 11.25), ("gpt-5.1-codex-mini", 2.25), ("gpt-5.2-codex", 15.75),
+    ("gpt-5.1-chat-latest", 11.25), ("gpt-5.2-chat-latest", 15.75),
+    ("claude-opus-4-0", 90.00), ("claude-sonnet-4-0", 18.00),
+    # The ids current agent CLIs send, read from the provider pages.
+    ("claude-haiku-5-5", 0.60), ("anthropic.claude-haiku-5-5", 0.60),
+    ("global.anthropic.claude-haiku-5-5-v1:0", 0.60),
+    ("anthropic/claude-haiku-5.5", 0.60),
+    ("gpt-6.3-astra", 48.00), ("gpt-6.2-astra", 48.00), ("gpt-6.2-sol", 12.00),
+    ("gpt-6.1-sol", 12.00), ("gpt-6.1-terra", 6.00), ("opencode/gpt-6.1-sol", 12.00),
+    ("gpt-6-sol", 12.00), ("gpt-6-luna", 0.60),
+    ("gpt-5.6-sol", 35.00), ("gpt-5.6-terra", 14.00), ("gpt-5.6-luna", 1.40),
+    ("gpt-5.3-chat-latest", 15.75),
+    ("gemini-3.8-flash", 9.00), ("gemini-3.6-flash", 9.00),
+    ("gemini-3.5-flash-lite", 2.80), ("gemini-3.1-flash-lite", 1.75),
+    ("gemini-3.1-pro-preview", 14.00), ("gemini-3.1-pro-preview-customtools", 14.00),
+    ("gemini-3-flash-preview", 3.50),
+]
+
+# Cache writes on the OpenAI rows that list one (30-minute write, per 1M).
+OWN_CACHE_WRITE = [
+    ("gpt-6-sol", 2.50), ("gpt-6-luna", 0.125), ("gpt-6.1-sol", 2.50),
+    ("gpt-6.1-terra", 1.25), ("gpt-6.2-sol", 2.50), ("gpt-6.2-astra", 10.00),
+    ("gpt-6.3-astra", 10.00), ("gpt-5.6-sol", 6.25), ("gpt-5.6-terra", 2.50),
+    ("gpt-5.6-luna", 0.25),
+]
+
+# The cached-input rate of each entry added with the rule, per 1M tokens.
+OWN_CACHE_READ = [
+    ("gpt-5.5", 0.50), ("gpt-5.1", 0.125), ("gpt-5-codex", 0.125),
+    ("gpt-5.1-codex-max", 0.125), ("gpt-5.3-codex", 0.175), ("gpt-5-chat-latest", 0.125),
+    ("o3-deep-research", 2.50), ("o4-mini-deep-research", 0.50),
+    ("gpt-5.1-codex", 0.125), ("gpt-5.1-codex-mini", 0.025), ("gpt-5.2-codex", 0.175),
+    ("gpt-5.1-chat-latest", 0.125), ("gpt-5.2-chat-latest", 0.175),
+    ("claude-opus-5-6", 0.20), ("claude-sonnet-5-6", 0.10),
+    ("claude-opus-4-0", 1.50), ("claude-sonnet-4-0", 0.30),
+    ("claude-haiku-5-5", 0.01), ("gpt-6-sol", 0.20), ("gpt-6-luna", 0.01),
+    ("gpt-6.1-sol", 0.10), ("gpt-6.1-terra", 0.05), ("gpt-6.2-sol", 0.10),
+    ("gpt-6.2-astra", 0.40), ("gpt-6.3-astra", 0.40), ("gpt-5.6-sol", 0.50),
+    ("gpt-5.6-terra", 0.20), ("gpt-5.6-luna", 0.02), ("gpt-5.3-chat-latest", 0.175),
+    ("gemini-3.8-flash", 0.15), ("gemini-3.5-flash-lite", 0.03),
+    ("gemini-3.1-flash-lite", 0.025), ("gemini-3.1-pro-preview", 0.20),
+    ("gemini-3-flash-preview", 0.05),
+]
+
+
+@pytest.mark.parametrize("model,rate", OWN_CACHE_WRITE)
+def test_cache_write_rate_of_each_added_entry(model, rate):
+    assert lookup_rates(model, "openai")["cache_write"] == pytest.approx(rate)
+
+
+def test_haiku_5_5_uses_claude_cache_write_defaults():
+    rates = lookup_rates("claude-haiku-5-5", "anthropic")
+    assert rates["cache_write"] == pytest.approx(0.125)
+    assert rates["cache_write_1h"] == pytest.approx(0.20)
+
+
+@pytest.mark.parametrize("model,rate", OWN_CACHE_READ)
+def test_cached_input_rate_of_each_added_entry(model, rate):
+    assert lookup_rates(model)["cache_read"] == pytest.approx(rate)
+
+
+@pytest.mark.parametrize("model,total", OWN_ENTRY)
+def test_variants_with_their_own_entry(model, total):
+    assert compute_cost(model, 1_000_000, 1_000_000) == total
+
+
+def test_minor_version_does_not_take_the_major_price():
+    assert _pattern("gpt-5.5") == "gpt-5.5"
+    assert lookup_rates("gpt-5.5", "openai")["cache_read"] == 0.50
+    assert _pattern("claude-opus-5-6-20261101") == "claude-opus-5-6"
+    assert lookup_rates("claude-opus-5-6", "anthropic")["cache_read"] == 0.20
+
+
+def test_the_rule_applies_to_user_overrides_too(monkeypatch):
+    from agenticledger.proxy import pricing
+    monkeypatch.setitem(pricing._PRICES, "house-model", (1.0, 2.0))
+    monkeypatch.setitem(pricing._SOURCES, "house-model", "override")
+    assert _pattern("gateway/house-model-2026-01-01") == "house-model"
+    assert _pattern("house-model-large") is None
+    assert _pattern("house-model.5") is None
+
+
+def test_a_user_override_covers_the_tags_of_its_model(monkeypatch):
+    """Local runners tag their models (llama3.2:3b). An override written by
+    family name priced those before the rule and still does. A pack entry
+    does not: a gateway tag can be a different price."""
+    from agenticledger.proxy import pricing
+    monkeypatch.setenv("AGENTICLEDGER_PRICING",
+                       '{"llama3.2": [0.1, 0.2], "qwen2.5-coder": [1, 2], "my-model": [1, 2]}')
+    pricing._load_overrides()
+    for model in ("llama3.2", "llama3.2:latest", "llama3.2:3b", "ollama/llama3.2:3b",
+                  "llama3.2:3b-instruct-q4_K_M"):
+        assert compute_cost(model, 1_000_000, 1_000_000) == pytest.approx(0.3), model
+    assert compute_cost("qwen2.5-coder:7b", 1_000_000, 1_000_000) == 3.0
+    assert compute_cost("my-model:free", 1_000_000, 1_000_000) == 3.0
+    for model in ("llama3.2-vision", "llama3.21", "my-model-eu", "my-model:a:b"):
+        assert _pattern(model) is None, model
+    assert _pattern("gpt-4o:mini") is None

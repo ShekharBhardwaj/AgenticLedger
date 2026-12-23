@@ -1,4 +1,4 @@
-import { costLabel, recordedCost } from "../cost";
+import { costLabel, countedCost, isEstimate } from "../cost";
 import { plural, Call } from "../api";
 
 const PALETTE = ["#4ea1ff", "#a371f7", "#3fb950", "#d29922", "#f778ba", "#39c5bb", "#e3b341", "#7ee787"];
@@ -15,6 +15,7 @@ interface Node {
   calls: number;
   cost: number;
   unpriced: number;
+  estimated: number;
   latency: number;
   layer: number;
   slot: number;
@@ -37,16 +38,17 @@ export default function FlowView({ calls }: { calls: Call[] }) {
 
   for (const c of calls) {
     const name = c.agent_name ?? "unattributed";
-    const node = nodes.get(name) ?? { name, calls: 0, cost: 0, unpriced: 0, latency: 0, layer: 0, slot: 0 };
+    const node = nodes.get(name) ?? { name, calls: 0, cost: 0, unpriced: 0, estimated: 0, latency: 0, layer: 0, slot: 0 };
     node.calls += 1;
-    const price = recordedCost(c);
+    const price = countedCost(c);
     if (price == null) node.unpriced++;
     else node.cost += price;
+    if (isEstimate(c)) node.estimated += price ?? 0;
     node.latency += c.latency_ms ?? 0;
     nodes.set(name, node);
     if (c.handoff_from && c.handoff_to && c.handoff_from !== c.handoff_to) {
       for (const end of [c.handoff_from, c.handoff_to]) {
-        if (!nodes.has(end)) nodes.set(end, { name: end, calls: 0, cost: 0, unpriced: 0, latency: 0, layer: 0, slot: 0 });
+        if (!nodes.has(end)) nodes.set(end, { name: end, calls: 0, cost: 0, unpriced: 0, estimated: 0, latency: 0, layer: 0, slot: 0 });
       }
       const key = `${c.handoff_from}→${c.handoff_to}`;
       edgeCount.set(key, (edgeCount.get(key) ?? 0) + 1);
@@ -202,6 +204,7 @@ export default function FlowView({ calls }: { calls: Call[] }) {
             <text x={px(n) + 14} y={py(n) + 40} fill="var(--text-dim)" fontSize="10" fontFamily="var(--mono)">
               {plural(n.calls, "call")}{n.calls > 0 && ` · ${costLabel({
                 cost_usd: n.cost, call_count: n.calls, unpriced_calls: n.unpriced,
+                estimated_cost_usd: n.estimated,
               })}`}
             </text>
             <text x={px(n) + 14} y={py(n) + 52} fill="var(--text-dim)" fontSize="10" fontFamily="var(--mono)">

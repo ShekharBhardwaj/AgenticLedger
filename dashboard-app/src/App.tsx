@@ -40,7 +40,7 @@ function describeKey(w: WhoAmI): { text: string; tone: "ok" | "warn" } {
     }
     return {
       text: "You are on the ledger's own machine, so no key is needed "
-            + "here — the dashboard works with or without one. Keys only "
+            + "here. The dashboard works with or without one. Keys only "
             + "matter when opening this dashboard from another device: "
             + "run `agenticledger share` in a terminal for the pairing "
             + "link.",
@@ -143,7 +143,10 @@ function KeyPanel() {
       .then(async (info) => {
         const kind = info.tunnel_url ? "tunnel" : "wifi";
         const url = info.tunnel_url ?? info.wifi_url;
-        if (!url) { setPairErr("No network address found — is this machine online?"); return; }
+        if (!url) {
+          setPairErr(info.local_only ?? "No network address found. Is this machine online?");
+          return;
+        }
         setPair({ svg: await shareQr(kind as "wifi" | "tunnel"), url, kind });
       })
       .catch(() => setPairErr("Pairing needs dashboard access on this server."));
@@ -204,8 +207,8 @@ function KeyPanel() {
               <div className="pair-qr" dangerouslySetInnerHTML={{ __html: pair.svg }} />
               <div className="pair-note">
                 {pair.kind === "tunnel"
-                  ? "Scan with your phone's camera — works from anywhere, over https."
-                  : "Scan with your phone's camera — same wifi only. For anywhere-access over https, run `agenticledger share` in a terminal first, then press Pair again."}
+                  ? "Scan with your phone's camera. It works from anywhere, over https."
+                  : "Scan with your phone's camera. Same wifi only. For anywhere-access over https, run `agenticledger share` in a terminal first, then press Pair again."}
                 {" "}The code carries the access key: show it only to your own devices.
               </div>
             </div>
@@ -398,7 +401,7 @@ export default function App() {
         </button>
         {instance && (
           <span className="instance-chip"
-                title={`This is the "${instance}" instance — a separate ledger with its own database, not your everyday one.`}>
+                title={`This is the "${instance}" instance: a separate ledger with its own database, not your everyday one.`}>
             {instance}
           </span>
         )}

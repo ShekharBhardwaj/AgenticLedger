@@ -212,7 +212,7 @@ async def test_two_workers_compete_for_budget_and_chain(tmp_path, store):
             await app.state.client.aclose()
             app.state.client = httpx.AsyncClient(transport=httpx.MockTransport(hold), base_url=UPSTREAM_URL)
             clients.append(await stack.enter_async_context(
-                httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver")))
+                httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost")))
         tasks = [asyncio.create_task(clients[i % 2].post(CHAT, json=BODY)) for i in range(8)]
         try:
             await asyncio.wait_for(entered.wait(), 5)
@@ -243,7 +243,7 @@ async def test_one_approval_cannot_authorize_two_workers(tmp_path, store):
             await app.state.client.aclose()
             app.state.client = httpx.AsyncClient(transport=httpx.MockTransport(_ok), base_url=UPSTREAM_URL)
             clients.append(await stack.enter_async_context(
-                httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver")))
+                httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost")))
         first = await clients[0].post(CHAT, json=BODY)
         ref = first.headers[HEADER]
         decisions = await asyncio.gather(*(c.post(DECISIONS + ref, json=DECISION) for c in clients))

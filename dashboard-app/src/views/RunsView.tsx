@@ -1,4 +1,4 @@
-import { amount, costLabel, recordedCost } from "../cost";
+import { amount, callCostText, costLabel, ESTIMATE_LABEL } from "../cost";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { plural,
   del as apiDel,
@@ -575,14 +575,15 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange, de
               return (
                 <div className="metric-strip">
                   <div className="metric">
-                    <div className="metric-label">Recorded spend</div>
+                    <div className="metric-label">Spend</div>
                     <div className="metric-primary mono">{fmtUsd(spent)}</div>
                     {!!detail.unpriced_calls && <div className="metric-sub">
                       {plural(detail.unpriced_calls, "unpriced call")}{spent != null && " excluded"}
                     </div>}
+                    {spent != null && !!detail.estimated_cost_usd && <div className="metric-sub">{ESTIMATE_LABEL}</div>}
                     {liveNow && burn > 0 && projected != null && (
                       <div className="metric-sub"
-                           title="the last hour's recorded spend projected forward unchanged; not a predicted invoice">
+                           title="the last hour's spend projected forward unchanged; not a predicted invoice">
                         At the recent pace: {fmtUsd(projected)} by{" "}
                         {morning.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}
                       </div>
@@ -594,7 +595,7 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange, de
                       <>
                         <div className="metric-secondary mono">{fmtUsd(ceiling)}</div>
                         {spent != null && <span className={`meter-track ${frac >= 1 ? "at" : frac >= 0.8 ? "near" : ""}`}
-                              title={`recorded spend over the configured ceiling; an accounting display, not proof of remaining admission`}>
+                              title={`spend over the configured ceiling; an accounting display, not proof of remaining admission`}>
                           <span className="meter-fill" style={{ width: `${frac * 100}%` }} />
                         </span>}
                         <div className="metric-sub">
@@ -636,7 +637,7 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange, de
                     )}
                     {ceiling !== null && spent != null && ceiling < spent && (
                       <div className="metric-sub" style={{ color: "var(--amber)" }}>
-                        below recorded spend: future requests may be refused
+                        below spend so far: future requests may be refused
                       </div>
                     )}
                   </div>
@@ -740,7 +741,7 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange, de
                         </span>
                         <span className="mono live-num">{fmtNum(ev.tokens_in)} / {fmtNum(ev.tokens_out)} tok</span>
                         <span className="mono live-num">{ev.latency_ms ? `${Math.round(ev.latency_ms)} ms` : ""}</span>
-                        <span className="mono live-num">{fmtUsd(recordedCost(ev))}</span>
+                        <span className="mono live-num">{callCostText(ev)}</span>
                         <span className="live-verdict">
                           {ev.blocked ? <span className="badge blocked">blocked</span>
                             : ev.error ? <span className="badge error">error</span>
@@ -765,7 +766,7 @@ export default function RunsView({ onOpenSession, focusRun, onSelectedChange, de
                 <div className="run-overview-grid">
                   <CostChart title="Cost per iteration" unit="Iteration" points={iterations.map((it) => ({
                     id: String(it.iteration), label: it.iteration == null ? "—" : String(it.iteration),
-                    cost: amount(it), unpriced: it.unpriced_calls, detail: `${plural(it.call_count, "call")}${it.session_count > 1 ? ` · ${plural(it.session_count, "session")}` : ""}`,
+                    cost: amount(it), unpriced: it.unpriced_calls, estimated: it.estimated_cost_usd, detail: `${plural(it.call_count, "call")}${it.session_count > 1 ? ` · ${plural(it.session_count, "session")}` : ""}`,
                     tone: it.error_calls ? "errored" : it.blocked_calls ? "blocked" : it.flagged_calls ? "flagged" : undefined,
                     onOpen: it.session_id && it.session_count <= 1 ? () => onOpenSession(it.session_id!) : undefined,
                   }))} />

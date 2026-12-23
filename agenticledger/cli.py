@@ -69,6 +69,23 @@ def _fetch_status(proxy: str, run_id: str, api_key: Optional[str]) -> Optional[d
     return None
 
 
+def _spend_text(status: dict, digits: int = 2) -> str:
+    """A run's spend for a message. Spend counts a call with no reported
+    usage at its estimate, and the text says how much of it that is."""
+    cost = status.get("total_cost_usd") or 0
+    estimated = status.get("estimated_cost_usd") or 0
+    note = f", includes estimate ${estimated:.{digits}f}" if estimated else ""
+    return f"${cost:.{digits}f}{note}"
+
+
+def _budget_text(status: dict, budget: float) -> str:
+    """Spend against a budget, the estimate named after both figures."""
+    cost = status.get("total_cost_usd") or 0
+    estimated = status.get("estimated_cost_usd") or 0
+    note = f", includes estimate ${estimated:.2f}" if estimated else ""
+    return f"${cost:.2f} of ${budget:.2f}{note}"
+
+
 def _decide_stop(
     status: Optional[dict],
     iteration: int,
@@ -81,7 +98,7 @@ def _decide_stop(
             return "completion promise detected"
         cost = status.get("total_cost_usd") or 0
         if budget is not None and cost >= budget:
-            return f"budget reached (${cost:.2f} of ${budget:.2f})"
+            return f"budget reached ({_budget_text(status, budget)})"
     if iteration >= max_iterations:
         return f"max iterations reached ({max_iterations})"
     return None
@@ -246,8 +263,7 @@ def _print_summary(run_id: str, iterations: int, status: Optional[dict], reason:
     print(f"  iterations: {iterations}", file=sys.stderr)
     print(f"  stopped:    {reason}", file=sys.stderr)
     if status:
-        cost = status.get("total_cost_usd") or 0
-        print(f"  cost:       ${cost:.4f}", file=sys.stderr)
+        print(f"  cost:       {_spend_text(status, 4)}", file=sys.stderr)
         print(
             f"  tokens:     {status.get('total_tokens_in') or 0} in / "
             f"{status.get('total_tokens_out') or 0} out",
@@ -306,7 +322,7 @@ def run_command(args: argparse.Namespace) -> int:
             return 1
         cost = prior.get("total_cost_usd", 0)
         if cost >= args.budget:
-            print(f"agenticledger: budget reached (${cost:.2f} of ${args.budget:.2f}). "
+            print(f"agenticledger: budget reached ({_budget_text(prior, args.budget)}). "
                   "No command launched.", file=sys.stderr)
             return 0
     single = args.max_iterations == 1 and args.budget is None
@@ -541,11 +557,15 @@ def main(argv: Optional[list] = None) -> int:
     run_p.add_argument("command", nargs=argparse.REMAINDER,
                        help="Command to loop, after --")
 
-    sub.add_parser(
+    mcp_p = sub.add_parser(
         "mcp",
         help="Serve the MCP server over stdio (for Claude Desktop-style "
-             "subprocess configs; reads the ledger DB via AGENTICLEDGER_DSN).",
+             "subprocess configs). Opens the database the proxy uses: "
+             "AGENTICLEDGER_DSN, else the db in your config file, else "
+             "~/.agenticledger/agenticledger.db.",
     )
+    mcp_p.add_argument("--name", default=None,
+                       help="Open a named instance's database instead of the everyday ledger's.")
 
     conn_p = sub.add_parser(
         "connect",
@@ -654,7 +674,7 @@ def main(argv: Optional[list] = None) -> int:
                        help="add or replace a fake person (repeatable)")
     stop_p = sub.add_parser("stop", help="Stop the background proxy.")
     stop_p.add_argument("--name", default=None, help="Stop a named instance.")
-    status_p = sub.add_parser("status", help="Is the proxy up, what version, is the store healthy?")
+    status_p = sub.add_parser("status", help="Is the proxy up, what version, is the database healthy?")
     status_p.add_argument("--name", default=None, help="Status of a named instance.")
     logs_p = sub.add_parser("logs", help="Show the background proxy's log.")
     logs_p.add_argument("--name", default=None, help="Logs of a named instance.")
@@ -673,7 +693,7 @@ def main(argv: Optional[list] = None) -> int:
         return regression_cli.run(args)
     if args.subcommand == "mcp":
         from agenticledger.mcp_stdio import main as mcp_main
-        return mcp_main()
+        return mcp_main(args.name)
     if args.subcommand == "connect":
         from agenticledger.connect import connect as connect_fw
         return connect_fw(args.framework, port=args.port, app_id=args.app_id,

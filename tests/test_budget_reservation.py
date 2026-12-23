@@ -50,7 +50,7 @@ async def _burst(app, upstream, n: int, headers=None):
     async with app.router.lifespan_context(app):
         app.state.client = httpx.AsyncClient(
             transport=httpx.MockTransport(upstream), base_url=UPSTREAM_URL)
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost") as c:
             results = await asyncio.gather(*(
                 c.post("/v1/chat/completions", json=BODY,
                        headers={**(headers or {}), "x-agenticledger-session-id": f"s{i}"})
@@ -131,7 +131,7 @@ async def test_concurrent_burst_respects_a_run_ceiling(tmp_path):
     async with app.router.lifespan_context(app):
         app.state.client = httpx.AsyncClient(
             transport=httpx.MockTransport(upstream), base_url=UPSTREAM_URL)
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost") as c:
             put = await c.put("/api/labels/run/r-burst", json={"budget_usd": 3 * est})
             assert put.status_code == 200, put.text
             results = await asyncio.gather(*(
@@ -167,7 +167,7 @@ async def test_unreachable_upstream_releases_the_reservation(tmp_path):
     async with app.router.lifespan_context(app):
         app.state.client = httpx.AsyncClient(
             transport=httpx.MockTransport(upstream), base_url=UPSTREAM_URL)
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost") as c:
             first = await c.post("/v1/chat/completions", json=BODY,
                                  headers={"x-agenticledger-session-id": "s1"})
             assert first.status_code == 502

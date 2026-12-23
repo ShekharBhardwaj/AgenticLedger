@@ -1,6 +1,6 @@
 import { eligible } from "../datasets";
 import PricingEvidence from "../PricingEvidence";
-import { costLabel, promptTokens, recordedCost } from "../cost";
+import { callCostText, costLabel, countedCost, isEstimate, promptTokens } from "../cost";
 import { useRef, useCallback, useEffect, useMemo, useState } from "react";
 import {
   Call, del, flagBadgeClass, flagInfo, fmtAgo, fmtNum, fmtTime, fmtUsd, get,
@@ -172,7 +172,10 @@ function WiringGuide() {
           <b>The agent runs in Docker.</b> Inside a container,{" "}
           <span className="mono">localhost</span> means the container itself;
           use <span className="mono">http://host.docker.internal:{port}</span>
-          {" "}instead.
+          {" "}instead. With Docker on Linux the ledger must also be open to
+          the network: run{" "}
+          <span className="mono">agenticledger config set proxy.host 0.0.0.0</span>
+          {" "}and restart it.
         </li>
         <li>
           <b>The upstream doesn't match the agent.</b> An Anthropic agent needs{" "}
@@ -301,7 +304,7 @@ function CallCard({ call, num, onOpenSession, focused, onFocus }: {
   const [replaying, setReplaying] = useState(false);
   // Inspector opens on the response (or the relevant error, shown first).
   const [itab, setItab] = useState<"response" | "tools" | "prompt" | "pricing" | "raw">("response");
-  const cost = recordedCost(call);
+  const cost = countedCost(call);
   const withheld = call.error_detail === "output withheld by gateway";
   const blocked = call.error_detail?.startsWith("blocked:") ?? false;
   const transient = call.error_detail?.startsWith("transient:") ?? false;
@@ -358,7 +361,7 @@ function CallCard({ call, num, onOpenSession, focused, onFocus }: {
         <span className="call-cost mono" title={cost == null
           ? "No cost was recorded. Open Pricing for usage and available rates."
           : "Open Pricing for recorded usage and rates."}>
-          {cost == null ? "Unknown" : fmtUsd(cost)}
+          {cost == null ? "Unknown" : callCostText(call)}
         </span>
       </div>
       {open && (
@@ -651,7 +654,7 @@ export default function SessionsView({ focusSession, focusCall, onOpenRun, onSel
             {deleting === s.session_id && (
               <div className="label-edit" onClick={(e) => e.stopPropagation()}>
                 <div className="muted" style={{ fontSize: 12.5 }}>
-                  Delete this session and its {s.call_count} calls, permanently?
+                  Delete this session and its {plural(s.call_count, "call")}, permanently?
                 </div>
                 <div className="key-actions">
                   <button
@@ -692,8 +695,8 @@ export default function SessionsView({ focusSession, focusCall, onOpenRun, onSel
             )}
             <div className="card-meta-row">
               <span className="dim">{fmtAgo(s.last_call_at ?? s.started_at)}</span>
-              <span className="dim">{s.call_count === 0 && s.event_count ? plural(s.event_count, "event") : `${s.call_count} calls`}</span>
-              <span className="card-cost">{costLabel(s)}</span>
+              <span className="dim">{s.call_count === 0 && s.event_count ? plural(s.event_count, "event") : plural(s.call_count, "call")}</span>
+              <span className={`card-cost${costLabel(s).includes("(") || costLabel(s).includes("+") ? " noted" : ""}`}>{costLabel(s)}</span>
             </div>
             <div className="card-sub">
               {s.session_id.startsWith("replay-") && (
@@ -780,7 +783,8 @@ export default function SessionsView({ focusSession, focusCall, onOpenRun, onSel
         {results === null && selected && mode === "overview" && calls.length > 0 && (
           <>
             <CostChart title="Cost per call" unit="Call" points={calls.map((c, i) => ({
-              id: c.action_id, label: String(i + 1), cost: recordedCost(c),
+              id: c.action_id, label: String(i + 1), cost: countedCost(c),
+              estimated: isEstimate(c) ? c.budget_estimate_usd : 0,
               detail: c.model_id, onOpen: () => onCallFocused?.(selected, c.action_id),
               tone: c.error_detail?.startsWith("blocked:") || c.error_detail === "output withheld by gateway" ? "blocked" : undefined,
             }))} />

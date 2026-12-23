@@ -1,6 +1,6 @@
-import { costText, recordedCost, summarizeCost } from "../cost";
+import { callCostText, costText, summarizeCost } from "../cost";
 import { useMemo, useState } from "react";
-import { Step, StepSummary, fmtNum, fmtUsd, plural } from "../api";
+import { Step, StepSummary, fmtNum, plural } from "../api";
 import ProviderMark from "./ProviderMark";
 
 /** One timeline for a trace: every step the ledger holds for the session,
@@ -87,7 +87,7 @@ export default function TimelineView({ steps, summary, sessionId, rootName, onOp
 
   const k = summary.kinds;
   const total = summarizeCost(steps.filter((s) => s.kind === "call"));
-  const totalLabel = costText(total.cost, total.unpriced);
+  const totalLabel = costText(total.cost, total.unpriced, total.estimated);
   const parts = [
     k.call ? plural(k.call, "model call") : null,
     k.tool ? plural(k.tool, "tool run") : null,
@@ -136,7 +136,7 @@ export default function TimelineView({ steps, summary, sessionId, rootName, onOp
           const wire = !isRoot && s.kind === "tool" && s.source === "proxy";
           const tokens = s.kind === "call" || isRoot
             ? (s.tokens_in ?? 0) + (s.tokens_out ?? 0) : null;
-          const price = isRoot && k.call ? totalLabel : s.kind === "call" ? fmtUsd(recordedCost(s)) : "";
+          const price = isRoot && k.call ? totalLabel : s.kind === "call" ? callCostText(s) : "";
           const start = s.started_at ? +new Date(s.started_at) - t0 : 0;
           const left = Math.min(Math.max(start / span, 0), 1) * 100;
           const width = Math.max(Math.min((s.duration_ms || 0) / span, 1 - left / 100) * 100, 0.25);

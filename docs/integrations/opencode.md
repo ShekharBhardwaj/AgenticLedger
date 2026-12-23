@@ -28,7 +28,7 @@ also [set the proxy upstream](../../README.md#how-it-works) before sending reque
 
 ## What you get
 
-- Captured calls in the dashboard at `http://localhost:8000` with tokens, estimated cost,
+- Captured calls in the dashboard at `http://localhost:8000` with tokens, cost,
   latency, tool calls, and thread stitching (step numbers, parent links).
 - Budgets: `AGENTICLEDGER_BUDGET_DAILY=10.00` hard-stops spend at the proxy.
 - Loop runs: wrap repeated opencode invocations with

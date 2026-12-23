@@ -7,6 +7,184 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking: a native ledger now listens on this machine only
+
+- `agenticledger start`, `agenticledger serve` and `python -m agenticledger.proxy`
+  listen on `127.0.0.1` by default. Earlier versions listened on every network
+  interface. After upgrading, agents on another machine, containers that reach
+  the host over the Docker network (Docker on Linux) and a phone on the same
+  wifi get "connection refused". The one upgrade step, if you need them back:
+
+  ```bash
+  agenticledger config set proxy.host 0.0.0.0
+  agenticledger stop && agenticledger start
+  ```
+
+  `AGENTICLEDGER_HOST=0.0.0.0` does the same for one launch. The Docker image
+  is unchanged. The startup line and `agenticledger start` say where the ledger
+  is listening. See [where the ledger listens](docs/deployment.md#where-the-ledger-listens).
+  This is a security hardening and ships without a deprecation period.
+- `agenticledger share --wifi`, `GET /api/share` and the **Pair a device**
+  button give no same-network link while the ledger listens on this machine
+  only. They say so and show the command above. `agenticledger share` (the
+  https tunnel) works as before. `/health` reports `local_only`.
+
+### Database
+
+- The config file is chosen as before: `AGENTICLEDGER_CONFIG`, then
+  `./agenticledger.toml`, then `~/.agenticledger/config.toml`. New: when that
+  file sets no `db`, the `db` in `~/.agenticledger/config.toml` is used, so
+  starting from a project folder no longer moves you to an empty database. A
+  `db` in the project file or `AGENTICLEDGER_DSN` in the shell still wins.
+- A relative SQLite path in a config file now belongs to that file's folder.
+  A relative path in `AGENTICLEDGER_DSN` means the folder you run the command
+  in. An existing database is never swapped without a word: if a database with
+  that relative name already exists in the folder you start from, it stays in
+  use and one note prints the `agenticledger config set proxy.db ...` command
+  that makes the choice permanent. `agenticledger start` remembers the file it
+  settled on in `~/.agenticledger/proxy.database`, so later commands from any
+  folder open the same one.
+- `agenticledger serve`, `python -m agenticledger.proxy` and `agenticledger mcp`
+  with no database configured now default to `~/.agenticledger/agenticledger.db`,
+  the file `agenticledger start` already used. They keep an existing
+  `agenticledger.db` in the current folder when the home one does not exist
+  yet or holds no records, and say so.
+- After `agenticledger start` has settled on a file, a command run in a
+  folder that holds another database of the same relative name says that
+  this one is not in use, and prints the command for each choice.
+- `agenticledger mcp` follows the same rules as the proxy and accepts
+  `--name <instance>`. `agenticledger start` prints one `database:` line, and
+  `start`, `status`, `mcp` and the startup line all use the word "database".
+- See [installation and storage](docs/deployment.md#installation-and-storage)
+  before restarting an installation that used a relative path.
+
+### Streamed usage and estimates
+
+- A streamed chat completion reports token counts only when asked. When the
+  client does not say either way, the ledger now asks for them
+  (`stream_options.include_usage`) and keeps the extra usage event out of the
+  client's stream. A client that sets `include_usage` itself gets its request
+  sent exactly as written.
+- If an upstream or company gateway turns the option down (HTTP 400, 404, 415,
+  422 or 501), the ledger sends the client's own request once and stops asking
+  that upstream for that model until restart. No gateway change is needed.
+- New setting `AGENTICLEDGER_STREAM_USAGE` or `[proxy] stream_usage`: `on`
+  (default), `keep` (ask, and relay the usage event too) or `off` (send every
+  request as written).
+- When a successful call reports no usage and a budget or run ceiling applies,
+  the ledger stores an estimate from the request and the text that came back,
+  never more than the amount reserved for the call. It is kept apart from the
+  recorded cost (`budget_estimate_usd`; `cost_usd` stays empty) and is always
+  labelled as an estimate.
+- Spend totals now mean recorded cost plus these estimates everywhere:
+  budgets, run ceilings, the daily spend alert, reports, the dashboard, CSV,
+  exports and MCP. Totals carry `estimated_cost_usd`, team rows carry
+  `spent_today_estimated_usd`, `/api/reports.csv` has a new last column
+  `estimated_cost_usd`, and `unpriced_calls` counts only calls with neither a
+  cost nor an estimate. Messages that quote spend name the estimated part.
+- An image, audio clip or file sent as base64 inside a request counts as 1,000
+  tokens in the pre-call reservation and in the estimate, not by its length.
+- Details in [pricing](docs/pricing.md#streamed-calls-and-usage).
+
+### Pricing
+
+- A model name takes a listed price only when what follows the listed name is
+  a dated snapshot, a version stamp or `latest`. Any other ending (a new tier,
+  a modality, a minor version) is recorded as unpriced instead of borrowing
+  the shorter name's price. Examples that were priced before and are not now:
+  `gpt-4o-audio-preview`, `o1-preview`, `gpt-4-32k`, a deployment name such as
+  `gpt-4o-prod`, and OpenRouter variants such as `:free`. Give such a model a
+  rate with `AGENTICLEDGER_PRICING`. See
+  [how matching works](docs/pricing.md#how-matching-works).
+- Many more names lose their price this way than the examples above. The
+  common families: GPT-4 Turbo previews (`gpt-4-turbo-preview`,
+  `gpt-4-0125-preview`), `gpt-3.5-turbo-16k`, Gemini preview and lite names
+  (`gemini-2.5-pro-preview-05-06`, `gemini-2.0-flash-lite`,
+  `gemini-1.5-flash-8b`), search, audio and transcribe variants, fine-tuned
+  ids (`ft:gpt-4o-mini-...`), OpenRouter tags (`:beta`, `:thinking`, `:nitro`,
+  `:extended`), a `[1m]` suffix, and Azure deployment names. Some of these
+  had the right price before and now have none.
+- While a budget applies, a call on a model with no price is not counted and
+  is let through, unless you set `[budgets] unpriced = "refuse"`. A budget
+  that used to stop these calls no longer does until you give the model a
+  rate.
+- The same rule applies to your own overrides: `my-model` no longer prices
+  `my-model-large`. An override still covers a tag after a colon, such as
+  `llama3.2:3b`.
+- Corrected: `gpt-5.5` is $5 in and $30 out per million tokens (it was billed
+  at the `gpt-5` rate), and `claude-opus-5-6` is $4 in and $20 out (it was
+  billed at the `claude-opus-5` rate). `claude-sonnet-5-6` cache reads are
+  $0.10.
+- New entries: six Pro models (`gpt-5-pro`, `gpt-5.2-pro`, `gpt-5.4-pro`,
+  `gpt-5.5-pro`, `o1-pro`, `o3-pro`), `gpt-5.1`, `gpt-5-codex`,
+  `gpt-5.1-codex`, `gpt-5.1-codex-mini`, `gpt-5.1-codex-max`, `gpt-5.2-codex`,
+  `gpt-5.3-codex`, `gpt-5-chat-latest`, `gpt-5.1-chat-latest`,
+  `gpt-5.2-chat-latest`, `o3-deep-research`, `o4-mini-deep-research`,
+  `claude-opus-4-0`, `claude-opus-4-1`, `claude-sonnet-4-0` and
+  `claude-sonnet-4-6`.
+- New entries for the models current agent tools send: `claude-haiku-5-5`
+  (priced for prompts up to 100,000 tokens; larger prompts bill at 5 times
+  that rate and are under-counted), `gpt-6.1-sol`, `gpt-6.1-terra`,
+  `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.3-astra`, `gpt-5.6-sol`,
+  `gpt-5.6-terra`, `gpt-5.6-luna`, `gpt-5.3-chat-latest`, `gemini-3.8-flash`,
+  `gemini-3.6-flash`, `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`,
+  `gemini-3.1-pro-preview` and `gemini-3-flash-preview`. The two Gemini Flash
+  rows use the rate Google lists from January 1, 2027, which is twice what it
+  bills until December 31, 2026.
+- Corrected: `gpt-6-sol` cached input is $0.20 and `gpt-6-luna` cached input
+  is $0.01 per million tokens (both were billed five times higher), and both
+  now price cache writes.
+- Still unpriced because we found no rate on a provider page:
+  `gemini-3-pro-preview`, `gemini-3.5-flash`, `gemini-2.0-flash-lite`,
+  `gemini-1.5-flash-8b`, `gpt-5.3-codex-spark` and `gpt-5-codex-mini`.
+- Also unpriced, as in 0.16.0, and not added in this release:
+  `gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen` and `gemini-helium`.
+- Calls recorded before this release with no cost stay that way until you
+  run `agenticledger pricing reprice`.
+- A Claude model reached through an OpenAI-compatible gateway now uses Claude
+  cache rates.
+- Calls already recorded keep their stored cost.
+
+### Local access and reverse proxies
+
+- With no API key set, the dashboard is open only to a caller on the ledger's
+  own machine that reaches it as `localhost`, a name ending in `.localhost`,
+  a `127.x` address or `[::1]`, with no forwarding header. Anything else needs
+  the pairing key. That now includes the same machine under another name
+  (such as `mymac.local:8000`) and visitors relayed by a reverse proxy on the
+  same machine that passes `Host` through or adds a forwarding header.
+- Upgrade step for nginx: replace an earlier copy of our nginx block with the
+  [current one](docs/deployment.md#reverse-proxy) before upgrading. The
+  earlier block sent no `X-Forwarded-For`, and without it a visitor who sends
+  `Host: localhost` is treated as a program on the ledger's own machine and
+  gets the open dashboard. The block now uses `Host $http_host`: with
+  `$host`, a dashboard on a public port other than 443 or 80 refuses every
+  browser request. Setting `AGENTICLEDGER_API_KEY` closes the first, and
+  `AGENTICLEDGER_PUBLIC_URL` with the port fixes the second.
+- Now refused, and allowed before: a link on another site that points straight
+  at a ledger page other than the dashboard (such as an export report), a
+  keyless relay call from a desktop app page loaded from `file://` or an
+  `http://` origin, and a browser at `http://0.0.0.0:8000` without the pairing
+  key. See [who counts as the local machine](docs/deployment.md#who-counts-as-the-local-machine).
+- A web page on another site is refused: it cannot read the dashboard, open
+  the live socket, or write hook, telemetry or model-call records without a
+  key. Programs that are not web pages (SDKs, hooks, curl, browser extensions
+  and desktop webviews) can still write.
+- The dashboard, live updates and paired devices work behind an HTTPS reverse
+  proxy or tunnel. The proxy should pass `Host` through and send
+  `X-Forwarded-For` and `X-Forwarded-Proto`. `AGENTICLEDGER_PUBLIC_URL` is
+  also accepted as the dashboard's address, with or without sign-in. The
+  [nginx example](docs/deployment.md#reverse-proxy) has the extra lines.
+- Bedrock, direct capture: because the ledger signs with its own AWS
+  credentials, a caller that is not local by the rule above needs an ingest
+  key or team card. That includes agents calling a ledger in Docker, and an
+  agent in a container calling a ledger on the host. The
+  refusal is a 403 in the relay's `{"error": {...}}` shape.
+- Bedrock, gateway mode: the ledger lends nothing, so this rule does not
+  apply and callers in Docker or on the network need no key unless you set
+  `AGENTICLEDGER_INGEST_KEY`. A call bound for the gateway is never signed,
+  so the caller's own `Authorization` header reaches the gateway.
+
 ### Gateway
 - [Preview and publish routing changes](docs/intelligent-gateway.md) from the
   dashboard. Adjust traffic shares and ordered fallbacks, then restore a

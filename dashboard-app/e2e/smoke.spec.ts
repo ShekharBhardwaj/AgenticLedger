@@ -422,6 +422,70 @@ test("the run timeline distinguishes unpriced calls, subtotals, and real zeroes"
   await expect(strip.locator(".kind-call").nth(2)).toContainText("$0.0000");
 });
 
+test("an estimate and an unpriced call are labelled without breaking the layout", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.route("**/api/runs/smoke-loop/calls", async (route) => {
+    const response = await route.fetch();
+    const calls = await response.json();
+    calls[0].cost_usd = null;
+    calls[1].cost_usd = null;
+    calls[1].budget_estimate_usd = 0.001;
+    await route.fulfill({ response, json: calls });
+  });
+  await page.goto("/app#/runs/smoke-loop");
+  const strip = page.locator(".runstrip");
+  await expect(strip.locator(".timeline-summary")).toContainText("1 unpriced call excluded · includes estimate");
+  const root = strip.locator(".kind-root");
+  await expect(root).toContainText("(includes estimate) + 1 unpriced");
+  await expect(strip.locator(".kind-call").nth(1)).toContainText("(estimate)");
+  // The longer total sits on its own line: the run name keeps its room and
+  // nothing spills over the timeline lane.
+  const label = (await root.locator(".timeline-label").boundingBox())!;
+  const name = (await root.locator(".timeline-text").boundingBox())!;
+  const stat = (await root.locator(".timeline-stat").boundingBox())!;
+  expect(name.width).toBeGreaterThan(60);
+  expect(await root.locator(".timeline-text").evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+  if (process.env.SMOKE_SHOTS) await page.screenshot({ path: `${process.env.SMOKE_SHOTS}/run-mixed.png` });
+  expect(stat.x + stat.width).toBeLessThanOrEqual(label.x + label.width + 1);
+  // And it is shown whole, not cut off.
+  expect(await root.locator(".timeline-stat").evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+});
+
+test("spend notes on the run overview and the trace cards stay readable", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  // Run overview: the two notes under Spend are one line with a separator.
+  await page.route("**/api/runs?*", (route) => route.fulfill({ json: [
+    { ...historyRow("runs", 2), call_count: 3, unpriced_calls: 2, total_cost_usd: 0.007, estimated_cost_usd: 0.001 },
+  ] }));
+  await page.goto("/app#/runs");
+  await expect(page.locator(".ls-metric").first().locator("small")).toHaveText("2 unpriced calls · includes estimate");
+  if (process.env.SMOKE_SHOTS) await page.screenshot({ path: `${process.env.SMOKE_SHOTS}/runs-overview.png` });
+
+  // Traces sidebar: a cost with a note takes its own line, and one call is "1 call".
+  await page.route("**/api/sessions?*", (route) => route.fulfill({ json: [
+    { ...historyRow("sessions", 2), call_count: 3, unpriced_calls: 1, total_cost_usd: 0.007, estimated_cost_usd: 0.001 },
+    { ...historyRow("sessions", 1), total_cost_usd: 0.002 },
+  ] }));
+  await page.goto("/app#/traces");
+  const cards = page.locator(".sidebar .card-meta-row");
+  await expect(cards.nth(0).locator(".card-cost")).toHaveText("$0.0070 (includes estimate) + 1 unpriced");
+  await expect(cards.nth(1)).toContainText("1 call");
+  await expect(cards.nth(1)).not.toContainText("1 calls");
+  if (process.env.SMOKE_SHOTS) await page.screenshot({ path: `${process.env.SMOKE_SHOTS}/traces-cards.png` });
+  const age = (await cards.nth(0).locator(".dim").first().boundingBox())!;
+  const cost = (await cards.nth(0).locator(".card-cost").boundingBox())!;
+  expect(cost.y).toBeGreaterThanOrEqual(age.y + age.height - 1);
+});
+
+test("pairing on a ledger that listens on this machine only says how to open it", async ({ page }) => {
+  await page.goto("/app");
+  await page.getByRole("button", { name: "Dashboard access key" }).click();
+  await page.getByRole("button", { name: "Pair a device" }).click();
+  const note = page.locator(".key-status.warn");
+  await expect(note).toContainText("agenticledger config set proxy.host 0.0.0.0");
+  await expect(page.locator(".pair-box")).toHaveCount(0);
+});
+
 test("a run with no prices has no dollar total on the timeline", async ({ page }) => {
   await page.route("**/api/runs/smoke-loop/calls", async (route) => {
     const response = await route.fetch();

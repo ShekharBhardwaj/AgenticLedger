@@ -97,3 +97,97 @@ def test_main_returns_zero_on_keyboard_interrupt(monkeypatch):
 
     monkeypatch.setattr(mcp_stdio.asyncio, "run", lambda coro: (coro.close(), boom()))
     assert mcp_stdio.main() == 0
+
+
+def _run_mcp(home, cwd, *args, **env):
+    from pathlib import Path
+
+    return subprocess.run(
+        [sys.executable, "-m", "agenticledger.cli", "mcp", *args], cwd=cwd,
+        input="", capture_output=True, text=True, timeout=30,
+        env={"HOME": str(home), "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+             "PATH": "/usr/bin:/bin", **env})
+
+
+def test_cli_mcp_uses_the_home_database_from_a_project_folder(tmp_path):
+    """`agenticledger mcp` ignored the config and opened ./agenticledger.db.
+    It opens the home config's db, also from a folder whose own config
+    file names no database."""
+    state = tmp_path / ".agenticledger"
+    state.mkdir()
+    (state / "config.toml").write_text('[proxy]\ndb = "sqlite:///shared.db"\n')
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "agenticledger.toml").write_text('[proxy]\nport = 8010\n')
+    proc = _run_mcp(tmp_path, project)
+    assert proc.returncode == 0, proc.stderr
+    assert not proc.stdout
+    assert f"database: sqlite:///{(state / 'shared.db').resolve()}" in proc.stderr
+    assert proc.stderr.count("\n") == 1   # the one line that names the database
+    assert (state / "shared.db").is_file()
+    assert not list(project.glob("*.db"))
+
+
+def test_cli_mcp_honours_a_project_database_and_the_shell(tmp_path):
+    state = tmp_path / ".agenticledger"
+    state.mkdir()
+    (state / "config.toml").write_text('[proxy]\ndb = "sqlite:///shared.db"\n')
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "agenticledger.toml").write_text('[proxy]\ndb = "sqlite:///own.db"\n')
+    assert _run_mcp(tmp_path, project).returncode == 0
+    assert (project / "own.db").is_file()
+    # A relative path in the shell means the current folder.
+    assert _run_mcp(tmp_path, project, AGENTICLEDGER_DSN="sqlite:///shell.db").returncode == 0
+    assert (project / "shell.db").is_file()
+    assert not list(state.glob("*.db"))
+
+
+def test_cli_mcp_follows_a_named_instance(tmp_path):
+    state = tmp_path / ".agenticledger"
+    demo = state / "instances" / "demo"
+    demo.mkdir(parents=True)
+    (state / "config.toml").write_text('[proxy]\ndb = "sqlite:///shared.db"\n')
+    proc = _run_mcp(tmp_path, tmp_path, "--name", "demo")
+    assert proc.returncode == 0, proc.stderr
+    assert (demo / "agenticledger.db").is_file()
+    assert not (state / "shared.db").exists()
+
+    missing = _run_mcp(tmp_path, tmp_path, "--name", "nope")
+    assert missing.returncode != 0
+    assert "No instance named 'nope'" in missing.stderr
+    assert not (state / "instances" / "nope").exists()
+
+
+def test_cli_mcp_named_instance_yields_to_a_shell_database(tmp_path):
+    """Like `start --name`: a database set for this one command wins over
+    the instance's own."""
+    state = tmp_path / ".agenticledger"
+    demo = state / "instances" / "demo"
+    demo.mkdir(parents=True)
+    proc = _run_mcp(tmp_path, tmp_path, "--name", "demo", AGENTICLEDGER_DSN="sqlite:///shell.db")
+    assert proc.returncode == 0, proc.stderr
+    assert (tmp_path / "shell.db").is_file()
+    assert not (demo / "agenticledger.db").exists()
+
+
+def test_mcp_never_prints_database_credentials(monkeypatch, capsys):
+    import asyncio
+    import io
+
+    from agenticledger import mcp_stdio
+
+    class _Store:
+        async def close(self):
+            pass
+
+    async def connect(dsn):
+        return _Store()
+
+    monkeypatch.setenv("AGENTICLEDGER_DSN", "postgresql://ledger:hunter2@db.internal/ledger")
+    monkeypatch.setattr(mcp_stdio.Store, "connect", connect)
+    monkeypatch.setattr(mcp_stdio.sys, "stdin", io.StringIO(""))
+    asyncio.run(mcp_stdio.serve())
+    err = capsys.readouterr().err
+    assert "database: PostgreSQL" in err
+    assert "hunter2" not in err and "db.internal" not in err

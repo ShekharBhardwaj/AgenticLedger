@@ -14,7 +14,7 @@ own agreement. For your subprocessor register, they are:
 
 | Destination | Turned on by | Receives |
 |---|---|---|
-| Your LLM providers (OpenAI, Anthropic, Azure OpenAI, AWS Bedrock, or a local model server) | Pointing agents at the proxy; the proxy forwards to `AGENTICLEDGER_UPSTREAM_URL` or by wire format | Every forwarded call, exactly as the agent sent it. The same data these providers received before the ledger existed. |
+| Your LLM providers (OpenAI, Anthropic, Azure OpenAI, AWS Bedrock, or a local model server) | Pointing agents at the proxy; the proxy forwards to `AGENTICLEDGER_UPSTREAM_URL` or by wire format | Every forwarded call, as the agent sent it (by default a streamed chat completion may also carry `stream_options.include_usage`, which adds no content). The same data these providers received before the ledger existed. |
 | An alert webhook (Slack, PagerDuty, your own relay) | `AGENTICLEDGER_ALERT_WEBHOOK_URL` | Alert payloads and daily digests: thresholds, values, ids, totals. No prompt content. |
 | An OpenTelemetry collector or vendor | `AGENTICLEDGER_OTEL_ENDPOINT` | Spans carrying call metadata only (model, tokens, cost, ids), never prompt or response content, and audit rows as logs. |
 | Replay targets | `AGENTICLEDGER_REPLAY_API_KEY` or `AGENTICLEDGER_REPLAY_*` | A captured prompt, when an operator replays it there. |

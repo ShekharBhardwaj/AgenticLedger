@@ -32,7 +32,7 @@ terminal that a closed window would kill:
 ```bash
 pip install -U agentic-ledger
 agenticledger start        # survives the terminal closing
-agenticledger status       # is it up, and is the store healthy?
+agenticledger status       # is it up, and is the database healthy?
 ```
 
 No upstream config needed: since 0.8.1 the proxy routes each call to the
@@ -94,6 +94,13 @@ does not):
 > ```json5
 > baseUrl: "http://host.docker.internal:8000"
 > ```
+>
+> By default the ledger listens on this machine only. Docker Desktop on
+> macOS passes `host.docker.internal` to this machine, so nothing changes
+> there (Docker Desktop on Windows was not tested). With Docker on Linux the container arrives over
+> the Docker network, where the ledger is not listening: open it with
+> `agenticledger config set proxy.host 0.0.0.0` and restart the ledger.
+> `agenticledger connect openclaw` says so when it applies.
 >
 > The failure mode of getting this wrong is silence - OpenClaw runs
 > normally, the ledger just never sees a call. The dashboard's empty state

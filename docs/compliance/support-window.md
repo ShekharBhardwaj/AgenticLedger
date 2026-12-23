@@ -35,7 +35,8 @@ A fix is a tag. Tagging triggers the release pipeline
 the wheel is published to PyPI through trusted publishing, the container
 image is built for linux/amd64 and linux/arm64, signed with Sigstore
 cosign, and published with an SBOM and provenance attestation, and a
-GitHub release is cut with the changelog entry. There is no manual step
+GitHub release is cut with notes generated from the commits since the
+previous tag. There is no manual step
 between the tag and the artifacts, so a security fix is available to
 `pip install --upgrade agentic-ledger` and `docker pull` the same hour.
 

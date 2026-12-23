@@ -28,7 +28,7 @@ workflow under `.github/workflows/`.
 | Credential lifecycle | CC6.2, CC6.3 | A.5.16, A.5.18 | Tokens can expire (`expires_in_days`) and be revoked (`DELETE /api/tokens/{id}`); revocation is immediate and audited. | `tests/test_token_auth.py`, `tests/test_teams.py` |
 | Credentials never in URLs | CC6.1, CC6.7 | A.5.17, A.8.24 | Keys are accepted in headers only; a key in a query string is refused. The pairing link carries its key in the URL fragment; the live socket uses a one-minute single-use ticket. | `tests/test_token_auth.py`, `tests/test_remote_guard.py` |
 | Agents authenticate to the proxy | CC6.1, CC6.6 | A.8.20 | `AGENTICLEDGER_INGEST_KEY` closes the open relay; team cards are per-team credentials with their own budget and lists. A revoked card gets a final 403. | `tests/test_ingest_auth.py`, `tests/test_teams.py` |
-| Network boundary | CC6.6 | A.8.20, A.8.22 | `AGENTICLEDGER_HOST=127.0.0.1` behind a TLS terminator; the container runs as a non-root user, and the deployment guide runs it with a read-only filesystem. | `Dockerfile`, `docs/deployment.md` |
+| Network boundary | CC6.6 | A.8.20, A.8.22 | A native ledger listens on `127.0.0.1` by default (`AGENTICLEDGER_HOST` changes it); run it behind a TLS terminator. A caller is treated as local only when it connects from the ledger's own machine, carries no forwarding header and uses a loopback `Host`; the container runs as a non-root user, and the deployment guide runs it with a read-only filesystem. | `Dockerfile`, `docs/deployment.md`, `tests/test_remote_guard.py` |
 
 ## Change and operations
 
@@ -65,7 +65,7 @@ workflow under `.github/workflows/`.
 
 | Control | SOC 2 | ISO 27001 | How the ledger supports it | Evidence |
 |---|---|---|---|---|
-| Calls are never altered | PI1.1, PI1.3 | A.8.26 | The proxy forwards each call as sent; every control refuses or records, never rewrites. Wire-format parity is tested request by request. | `tests/test_wire_parity.py`, `tests/test_proxy.py` |
+| Calls are never altered | PI1.1, PI1.3 | A.8.26 | The proxy forwards each call as sent; every control refuses or records, never rewrites. One default exception, which `AGENTICLEDGER_STREAM_USAGE=off` removes: a streamed chat completion that does not say whether it wants token usage is sent with `stream_options.include_usage` added, and the extra usage event is kept out of the client's stream. Wire-format parity is tested request by request. | `tests/test_wire_parity.py`, `tests/test_proxy.py`, `tests/test_stream_usage.py` |
 | Refusals are recorded and explained | PI1.3 | A.8.15 | Every refusal (stop, lists, rate limit, loop guard, kill switch, ceiling, budget) is a recorded row with the reason, counted by reason in `/metrics`. | `tests/test_fleet_controls.py`, `tests/test_kill_switch.py` |
 | Spend limits hold under load | PI1.3 | A.8.6 | Budgets and run ceilings reserve an estimate per admitted call, so concurrent callers see each other; overshoot is bounded to one call. | `tests/test_budget_reservation.py` |
 | Observability never blocks the agent | A1.2 | A.8.6, A.8.14 | Capture failures are counted and logged, never returned to the agent; a store outage fails open on the proxy path. Async capture with a bounded queue. | `tests/test_async_capture.py`, `tests/test_observability.py` |

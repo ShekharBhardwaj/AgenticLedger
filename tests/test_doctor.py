@@ -154,7 +154,7 @@ def test_named_instance_ignores_the_config_files_db(tmp_path, monkeypatch):
     # snapshots at import (_EXPLICIT_DSN).
     monkeypatch.setenv("AGENTICLEDGER_DSN", "sqlite:///deliberate.db")
     monkeypatch.setattr(service, "_EXPLICIT_DSN", "sqlite:///deliberate.db")
-    assert service._child_env()["AGENTICLEDGER_DSN"] == "sqlite:///deliberate.db"
+    assert service._child_env()["AGENTICLEDGER_DSN"].endswith("/deliberate.db")
 
 
 def test_pick_keeper_prefers_the_highest_version():

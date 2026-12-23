@@ -11,10 +11,10 @@ Run it with:
 
     agenticledger mcp
 
-It reads the same database the proxy writes. Point it at the proxy's
-database with AGENTICLEDGER_DSN (default: sqlite:///agenticledger.db in the
-current directory). SQLite handles the concurrent reader alongside a
-running proxy.
+It opens the database the proxy uses: AGENTICLEDGER_DSN if set, else the db in
+your config file, else ~/.agenticledger/agenticledger.db. `agenticledger mcp
+--name demo` opens the named instance's database instead. SQLite supports
+concurrent readers.
 
 Protocol discipline: stdout carries ONLY JSON-RPC responses — anything
 else corrupts the stream. Diagnostics go to stderr.
@@ -25,15 +25,34 @@ import contextlib
 import json
 import os
 import sys
+from typing import Optional
 
+from .config import apply_config, database_dsn, database_label
 from .proxy.mcp import dispatch_message
 from .proxy.store import Store
 
 
-async def serve() -> None:
-    dsn = os.environ.get("AGENTICLEDGER_DSN", "sqlite:///agenticledger.db")
+def _dsn(instance: Optional[str]) -> str:
+    """The same database `agenticledger start [--name ...]` would use."""
+    if not instance:
+        apply_config()
+        return database_dsn()
+    from . import service
+    service.use_instance(instance)
+    if instance not in service.instances():
+        raise SystemExit(f"No instance named {instance!r}. Start it first: "
+                         f"agenticledger start --name {instance} --port <port>")
+    # Like `start --name`: only a DSN set for this command overrides the
+    # instance's own database; the config file's db is the everyday ledger's.
+    if os.environ.get("AGENTICLEDGER_DSN"):
+        return database_dsn()
+    return f"sqlite:///{service.PID_FILE.parent / 'agenticledger.db'}"
+
+
+async def serve(instance: Optional[str] = None) -> None:
+    dsn = _dsn(instance)
     store = await Store.connect(dsn)
-    print(f"agenticledger mcp: serving stdio (store: {dsn})", file=sys.stderr)
+    print(f"agenticledger mcp: serving stdio (database: {database_label(dsn)})", file=sys.stderr)
     loop = asyncio.get_running_loop()
     try:
         while True:
@@ -64,9 +83,9 @@ async def serve() -> None:
         await store.close()
 
 
-def main() -> int:
+def main(instance: Optional[str] = None) -> int:
     with contextlib.suppress(KeyboardInterrupt):
-        asyncio.run(serve())
+        asyncio.run(serve(instance))
     return 0
 
 

@@ -10,11 +10,10 @@ import httpx2 as httpx
 import pytest
 import uvicorn
 import yaml
-from starlette.testclient import TestClient
 
 from agenticledger import config
 
-from .conftest import anthropic_response, openai_response
+from .conftest import ProxyClient, anthropic_response, openai_response
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -55,7 +54,7 @@ def test_container_entrypoint_routes_and_records_both_formats(monkeypatch, tmp_p
         transport=httpx.MockTransport(respond), **kwargs))
     runpy.run_module("agenticledger.proxy.__main__")
     app = uvicorn.run.call_args.args[0]
-    with TestClient(app) as client:
+    with ProxyClient(app) as client:
         headers = {"x-agenticledger-session-id": "docker-test"}
         for path, model in [("/v1/chat/completions", "gpt-4o"), ("/v1/messages", "claude-3-5-sonnet")]:
             response = client.post(path, headers=headers, json={

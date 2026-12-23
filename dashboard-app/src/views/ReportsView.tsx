@@ -1,4 +1,4 @@
-import { amount, costLabel, CostGroup } from "../cost";
+import { amount, costLabel, CostGroup, ESTIMATE_LABEL } from "../cost";
 import React from "react";
 import { useEffect, useState } from "react";
 import { downloadReportsCsv, fmtNum, fmtUsd, get, listProjects, liveUpdates, Run } from "../api";
@@ -9,6 +9,7 @@ interface DailyRow {
   day: string;
   call_count: number;
   cost_usd: number | null;
+  estimated_cost_usd?: number | null;
   unpriced_calls?: number;
   tokens_in: number;
   tokens_out: number;
@@ -23,6 +24,7 @@ interface ModelRow {
   provider: string | null;
   call_count: number;
   cost_usd: number | null;
+  estimated_cost_usd?: number | null;
   unpriced_calls?: number;
   tokens_in: number;
   tokens_out: number;
@@ -40,12 +42,14 @@ interface TeamRow {
   team: string;
   call_count: number;
   cost_usd: number | null;
+  estimated_cost_usd?: number | null;
   unpriced_calls?: number;
   session_count: number;
   error_count: number;
   blocked_count: number;
   budget_daily?: number;
   spent_today?: number;
+  spent_today_estimated_usd?: number;
   over_budget?: boolean;
 }
 
@@ -54,6 +58,7 @@ interface ProjectRow {
   call_count: number;
   session_count: number;
   cost_usd: number | null;
+  estimated_cost_usd?: number | null;
   unpriced_calls?: number;
   error_count: number;
   blocked_count: number;
@@ -63,6 +68,7 @@ interface AgentRow {
   agent_name: string;
   call_count: number;
   cost_usd: number | null;
+  estimated_cost_usd?: number | null;
   unpriced_calls?: number;
   session_count: number;
   error_calls: number;
@@ -102,6 +108,7 @@ interface Report {
   days: number;
   totals: {
     total_cost_usd: number | null;
+    estimated_cost_usd?: number | null;
     unpriced_calls?: number;
     call_count: number;
     error_calls: number;
@@ -212,6 +219,7 @@ export default function ReportsView() {
         bucket.cost_usd = (amount(bucket) ?? 0) + (amount(d) ?? 0);
         bucket.call_count += d.call_count;
         bucket.unpriced_calls = (bucket.unpriced_calls ?? 0) + (d.unpriced_calls ?? 0);
+        bucket.estimated_cost_usd = (bucket.estimated_cost_usd ?? 0) + (d.estimated_cost_usd ?? 0);
         bucket.error_calls += d.error_calls; bucket.span = `${bucket.span!.split(" – ")[0]} – ${d.day}`;
       } else {
         weeks.push({ ...d, day: wk, span: `${d.day} – ${d.day}` });
@@ -256,6 +264,7 @@ export default function ReportsView() {
         <div className="stat">
           <div className="v">{fmtUsd(amount(t))}</div>
           <div className="l">spend · {report.days}d
+            {t.estimated_cost_usd ? ` · ${ESTIMATE_LABEL}` : ""}
             {t.unpriced_calls ? ` · ${t.unpriced_calls} unpriced` : ""}</div>
         </div>
         <div className="stat">
@@ -289,9 +298,11 @@ export default function ReportsView() {
         )}
       </div>
 
-      <p className="muted">Spend sums recorded call costs. Open a trace and select Pricing on a call to check its usage and rates.
+      <p className="muted">{t.estimated_cost_usd
+        ? "Spend sums recorded call costs, plus the ledger's estimate for each call that reported no usage, the same figure budgets use."
+        : "Spend sums recorded call costs."} Open a trace and select Pricing on a call to check its usage and rates.
         {!!t.unpriced_calls && " Unpriced calls are excluded from the totals."}{" "}
-        <a href="#/evaluations?view=savings">Cost optimization across datasets →</a></p>
+        <a href="#/evaluations?view=savings" style={{ color: "var(--accent)" }}>Cost optimization across datasets →</a></p>
       {report.daily.length > 0 && (
         <>
           <div className="section-title"
@@ -300,7 +311,7 @@ export default function ReportsView() {
           </div>
           <div className="ribbon-scale">tallest bar = {scale}{weekly ? "/week" : "/day"}</div>
           <div className="ribbon" role="img"
-               aria-label={`${weekly ? "Weekly" : "Daily"} recorded spend, tallest ${scale}`}>
+               aria-label={`${weekly ? "Weekly" : "Daily"} spend, tallest ${scale}`}>
             {chartBuckets.map((d) => (
               <div
                 key={d.day}
@@ -349,8 +360,8 @@ export default function ReportsView() {
             <thead>
               <tr>
                 <th>model</th>
-                <th className="num">recorded spend</th>
-                <th className="num" title="share of this report's recorded spend">share</th>
+                <th className="num">spend</th>
+                <th className="num" title="share of this report's spend">share</th>
                 <th className="num">failures</th>
                 <th className="num" title="refused by the ledger on purpose (budget walls), not failures">refusals</th>
                 <th aria-label="details" />
@@ -410,7 +421,7 @@ export default function ReportsView() {
               <tr>
                 <th>team</th><th>calls</th><th>errors</th>
                 <th title="refused by the ledger on purpose (budget walls), not failures">blocked</th>
-                <th>sessions</th><th>cost</th>
+                <th>sessions</th><th>spend</th>
                 <th title="today's spend against the team card's daily allowance">allowance</th>
               </tr>
             </thead>
@@ -427,6 +438,7 @@ export default function ReportsView() {
                     {t2.budget_daily == null ? "—" : (
                       <span style={{ color: t2.over_budget ? "var(--amber)" : undefined }}>
                         {fmtUsd(t2.spent_today)} / {fmtUsd(t2.budget_daily)} today
+                        {t2.spent_today_estimated_usd ? ` (${ESTIMATE_LABEL})` : ""}
                         {t2.over_budget ? " · blocked" : ""}
                       </span>
                     )}
@@ -446,7 +458,7 @@ export default function ReportsView() {
               <tr>
                 <th>project</th><th>calls</th><th>errors</th>
                 <th title="refused by the ledger on purpose (budget walls), not failures">blocked</th>
-                <th>sessions</th><th>cost</th>
+                <th>sessions</th><th>spend</th>
               </tr>
             </thead>
             <tbody>
@@ -471,7 +483,7 @@ export default function ReportsView() {
           <tr>
             <th>agent</th><th>calls</th><th>errors</th>
             <th title="refused by the ledger on purpose (budget walls), not failures">blocked</th>
-            <th>latency p50/p95/p99</th><th>sessions</th><th>cost</th>
+            <th>latency p50/p95/p99</th><th>sessions</th><th>spend</th>
           </tr>
         </thead>
         <tbody>

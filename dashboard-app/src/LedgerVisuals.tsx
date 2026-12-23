@@ -1,4 +1,4 @@
-import { costText, promptTokens, summarizeCost } from "./cost";
+import { costText, ESTIMATE_LABEL, promptTokens, summarizeCost } from "./cost";
 import { Call, FlaggedCall, flagInfo, fmtNum, fmtTime, fmtUsd, plural, Run } from "./api";
 import { LabelMark } from "./LabelMarks";
 
@@ -36,6 +36,7 @@ export function Breadcrumb({ area, project, name, icon, color }: {
 export interface CostPoint {
   id: string; label: string; cost: number | null; detail: string;
   unpriced?: number;
+  estimated?: number | null;
   tone?: "flagged" | "blocked" | "errored"; onOpen?: () => void;
 }
 
@@ -44,10 +45,10 @@ export interface CostPoint {
 export function CostChart({ title, points, unit }: { title: string; points: CostPoint[]; unit: string }) {
   const max = points.reduce((highest, point) => Math.max(highest, point.cost ?? 0), 0);
   const priced = points.some((p) => p.cost != null);
-  const price = (p: CostPoint) => costText(p.cost, p.unpriced);
+  const price = (p: CostPoint) => costText(p.cost, p.unpriced, p.estimated);
   const labelEvery = Math.max(1, Math.ceil(points.length / 12));
   return <section className="cost-chart" aria-label={title}>
-    <div className="panel-heading"><h3>{title}</h3><span className="chart-legend"><i /> Recorded cost</span></div>
+    <div className="panel-heading"><h3>{title}</h3><span className="chart-legend"><i /> Cost</span></div>
     <div className="cost-plot">
       <div className="cost-axis" aria-hidden="true">{priced && <>
         <span>{fmtUsd(max)}</span><span>{fmtUsd(max / 2)}</span><span>$0</span>
@@ -70,13 +71,14 @@ export function CostChart({ title, points, unit }: { title: string; points: Cost
 }
 
 export function SessionMetrics({ calls }: { calls: Call[] }) {
-  const { cost, unpriced } = summarizeCost(calls);
+  const { cost, unpriced, estimated } = summarizeCost(calls);
   const tokIn = calls.reduce((sum, c) => sum + (promptTokens(c) ?? 0), 0);
   const tokOut = calls.reduce((sum, c) => sum + (c.tokens_out ?? 0), 0);
   return <div className="metric-strip session-metrics">
-    <div className="metric"><div className="metric-label">Recorded cost</div>
+    <div className="metric"><div className="metric-label">Cost</div>
       <div className="metric-primary">{fmtUsd(cost)}</div>
-      <div className="metric-sub">{unpriced ? `${plural(unpriced, "unpriced call")}${cost == null ? "" : " excluded"}` : "Open a call for pricing"}</div></div>
+      <div className="metric-sub">{unpriced ? `${plural(unpriced, "unpriced call")}${cost == null ? "" : " excluded"}` : "Open a call for pricing"}</div>
+      {estimated > 0 && <div className="metric-sub">{ESTIMATE_LABEL}</div>}</div>
     <div className="metric"><div className="metric-label">Captured calls</div>
       <div className="metric-primary">{fmtNum(calls.length)}</div>
       <div className="metric-sub">Prompts, responses &amp; tool calls</div></div>

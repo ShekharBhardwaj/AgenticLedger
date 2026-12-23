@@ -25,8 +25,12 @@ whole question. Three settings change the answer:
 | `AGENTICLEDGER_REDACT=all` and `AGENTICLEDGER_REDACT_PATTERNS` | Content is stored with identifiers scrubbed (email, national id, card, IP, API key) plus your own patterns (medical record number formats, patient name lists). Pattern-based redaction is a reduction, not a guarantee: free text can still identify a person. |
 | `AGENTICLEDGER_RETENTION_DAYS` | Bounds how long any stored content lives. |
 
-In transit, the ledger forwards the call to your LLM provider exactly as
-the agent sent it. Your agreement with that provider (its BAA, if any)
+In transit, the ledger forwards the call to your LLM provider as the agent
+sent it, with one default exception: on a streamed chat completion that
+does not say whether it wants token usage, the ledger adds the usage option
+to the request and keeps the extra usage event out of the agent's stream
+(see Integrity below). `AGENTICLEDGER_STREAM_USAGE=off` removes the
+exception. Your agreement with that provider (its BAA, if any)
 governs that hop, as it did before the ledger was in the path.
 
 ## Safeguards the ledger provides
@@ -50,7 +54,12 @@ and the client address. Rows are hash-chained; with
 forwarded off the box as JSON lines or OTLP logs. `GET /api/audit/verify`
 names the first break.
 
-**Integrity (164.312(c)).** The ledger never modifies a call. Exports
+**Integrity (164.312(c)).** The ledger forwards each call as the agent sent it,
+with one default exception: on a streamed chat completion where the client
+does not say whether it wants token usage, the ledger adds
+`stream_options.include_usage` to the request and keeps the extra usage
+event out of the client's stream. `AGENTICLEDGER_STREAM_USAGE=off` turns
+that off, and every request then goes out as written. Exports
 carry an integrity tag, keyed under `AGENTICLEDGER_EXPORT_HMAC_KEY`.
 
 **Transmission security (164.312(e)).** Terminate TLS in front of the

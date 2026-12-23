@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Call, fmtUsd, get } from "./api";
-import { recordedCost } from "./cost";
+import { countedCost, isEstimate } from "./cost";
 
 type Category = "input" | "output" | "cache_read" | "cache_write" | "cache_write_1h";
 type Quantities = Record<Category, number | null>;
@@ -40,7 +40,7 @@ export default function PricingEvidence({ actionId }: { actionId: string }) {
     <button className="link-btn" onClick={() => setRetry((n) => n + 1)}>Retry</button></p>;
   if (!call || call.action_id !== actionId) return <p role="status">Loading recorded pricing…</p>;
   const evidence = call.pricing_evidence;
-  const cost = recordedCost(call);
+  const cost = countedCost(call);
   const refused = call.error_detail?.startsWith("blocked:");
   const anthropic = evidence?.convention === "anthropic";
   const usage = evidence?.usage ?? {
@@ -60,7 +60,7 @@ export default function PricingEvidence({ actionId }: { actionId: string }) {
   return <section className="pricing-evidence" aria-label="Recorded usage and pricing">
     <div className="section-heading">
       <strong>{evidence?.model_id || call.model_id || "Unknown model"}</strong>
-      <span>Recorded cost <b className="mono">{cost == null ? fmtUsd(cost) : `$${exact(cost)}`}</b></span>
+      <span>{isEstimate(call) ? "Estimate" : "Recorded cost"} <b className="mono">{cost == null ? fmtUsd(cost) : `$${exact(cost)}`}</b></span>
     </div>
     <div className="muted">Call <code>{actionId}</code>{call.provider && ` · ${call.provider}`}</div>
     {refused ? <p>The ledger refused this call before forwarding it. No provider usage was billed.</p> : <>
@@ -72,7 +72,9 @@ export default function PricingEvidence({ actionId }: { actionId: string }) {
       {evidence?.source === "provider_reported" && <p>The provider supplied this amount directly.</p>}
       {evidence?.source === "missing_usage" && <p>Token usage was unavailable.</p>}
       {evidence?.source === "unpriced" && <p>No matching price was recorded for this model.</p>}
-      {cost == null && <p>Unpriced calls are excluded from recorded spend.</p>}
+      {isEstimate(call) && <p>No cost was recorded. Budgets and spend totals count this call at the estimate,
+        based on the request and the text that came back.</p>}
+      {cost == null && <p>Unpriced calls are not counted in spend.</p>}
       <table className="grid">
         <thead><tr><th>Usage</th><th>Tokens</th><th>USD per 1M</th></tr></thead>
         <tbody>{categories.map(([key, label]) => <tr key={key}>
@@ -80,7 +82,7 @@ export default function PricingEvidence({ actionId }: { actionId: string }) {
           <td>{exact(quantities[key])}</td><td>{exact(evidence?.rates?.[key])}</td>
         </tr>)}</tbody>
       </table>
-      <p className="muted">Recorded input {exact(usage.input)} tokens. {rates && (anthropic
+      <p className="muted">{usage.input == null ? "No input tokens were recorded." : `Recorded input ${exact(usage.input)} tokens.`} {rates && (anthropic
         ? "Cache reads and writes are separate from input."
         : "New input excludes cached reads and separately charged writes.")}
         {usage.cache_write_1h != null && ` The ${exact(usage.cache_write)} cache writes include ${exact(usage.cache_write_1h)} one-hour writes.`}

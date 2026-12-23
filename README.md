@@ -11,13 +11,13 @@
 [![MCP server on Glama](https://glama.ai/mcp/servers/ShekharBhardwaj/AgenticLedger/badges/score.svg)](https://glama.ai/mcp/servers/ShekharBhardwaj/AgenticLedger)
 [![BYOAIK status](https://qhfc1deef2.execute-api.us-east-1.amazonaws.com/tools/agentic-ledger/badge.svg)](https://www.byoaik.com/tools/agentic-ledger/)
 
-Trace AI agent calls, inspect tool use and estimate spend from recorded token usage. The dashboard and API read from your own SQLite or Postgres database.
+Trace AI agent calls, inspect tool use and work out spend from recorded token usage. The dashboard and API read from your own SQLite or Postgres database.
 
 [Website](https://agentic-ledger.dev) · [Integrations](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/integrations/README.md) · [Deployment](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/deployment.md) · [Architecture](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/ARCHITECTURE.md)
 
-**Try the managed gateway.** [Walk through a simulated provider outage, a blocked prompt and an automatic trial rollback](docs/managed-gateway.md). The demo includes Support and Finance, separate budgets and a deliberately incorrect answer. No provider credentials are needed.
+**Try the managed gateway.** [Walk through a simulated provider outage, a blocked prompt and an automatic trial rollback](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/managed-gateway.md). The demo includes Support and Finance, separate budgets and a deliberately incorrect answer. No provider credentials are needed.
 
-**New to the dashboard?** [Try the support desk demo](docs/dashboard.md#try-the-support-desk-demo) with simulated replies, or [find a task](docs/dashboard.md#find-a-task) in your own ledger.
+**New to the dashboard?** [Try the support desk demo](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/dashboard.md#try-the-support-desk-demo) with simulated replies, or [find a task](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/dashboard.md#find-a-task) in your own ledger.
 
 ## Quick Start
 
@@ -48,7 +48,7 @@ Use `agenticledger status` and `agenticledger logs` to check the service. Leave 
 
 Choose one example and run it in your Python client environment. These requests use **your provider key and may incur charges**. By default the ledger stores prompts and replies. See [capture controls](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/deployment.md#protect-the-data-you-capture) before sending sensitive data.
 
-**[OpenAI Python SDK](https://github.com/openai/openai-python)** — Install with `python -m pip install -U openai` and set `OPENAI_API_KEY` in your environment. Include `/v1` in the base URL.
+**[OpenAI Python SDK](https://github.com/openai/openai-python)**: Install with `python -m pip install -U openai` and set `OPENAI_API_KEY` in your environment. Include `/v1` in the base URL.
 
 ```python
 from openai import OpenAI
@@ -61,7 +61,7 @@ response = client.responses.create(model="gpt-5-mini", input="Reply with the wor
 print(response.output_text)
 ```
 
-**[Anthropic Python SDK](https://github.com/anthropics/anthropic-sdk-python)** — Install with `python -m pip install -U anthropic` and set `ANTHROPIC_API_KEY` in your environment. The SDK adds `/v1` itself.
+**[Anthropic Python SDK](https://github.com/anthropics/anthropic-sdk-python)**: Install with `python -m pip install -U anthropic` and set `ANTHROPIC_API_KEY` in your environment. The SDK adds `/v1` itself.
 
 ```python
 from anthropic import Anthropic
@@ -106,7 +106,7 @@ For agent setup, try `agenticledger connect claude-code` (also `bmad` or `opencl
 
 Pick **one** way to run the proxy on port 8000.
 
-**Python 3.10+** — Use `pipx install agentic-ledger` followed by the same start command as above, or install in a virtual environment.
+**Python 3.10+**: Use `pipx install agentic-ledger` followed by the same start command as above, or install in a virtual environment.
 
 ```bash
 python3 -m venv .venv
@@ -115,7 +115,7 @@ python -m pip install -U agentic-ledger
 AGENTICLEDGER_HOST=127.0.0.1 agenticledger start
 ```
 
-**Docker** — The image includes the Postgres driver and OpenTelemetry extra. Publish only on loopback and keep SQLite in a named volume. Docker can forward requests from a bridge address, so generate a dashboard key even for local use.
+**Docker**: The image includes the Postgres driver and OpenTelemetry extra. Publish only on loopback and keep SQLite in a named volume. Docker can forward requests from a bridge address, so generate a dashboard key even for local use.
 
 ```bash
 export AGENTICLEDGER_API_KEY="$(openssl rand -hex 32)"
@@ -132,7 +132,15 @@ curl -fsS -H "x-agenticledger-api-key: $AGENTICLEDGER_API_KEY" \
   http://127.0.0.1:8000/api/sessions/ledger-demo/events
 ```
 
-**Storage and upgrades** — By default `agenticledger start` uses `~/.agenticledger/agenticledger.db`, foreground `agenticledger serve` or `python -m agenticledger.proxy` uses `./agenticledger.db`, and Docker uses `/data/agenticledger.db`. Changing the database location does not move existing history.
+**Storage and upgrades.**
+
+- The native commands `start`, `serve` and `mcp` use `~/.agenticledger/agenticledger.db` unless you name a database. Docker uses `/data/agenticledger.db`. `agenticledger start` prints the database it opened.
+- Upgrading with a relative `db` path in a config file? A database with that name that already exists in the folder you start from stays in use, and the ledger prints the command that makes the choice permanent.
+- Upgrading with an `agenticledger.db` in a working folder and no database configured? `serve` and `mcp` keep using it while `~/.agenticledger/agenticledger.db` does not exist or holds no records. When both hold records they use the home one and say that the local file is not in use.
+- To remove any doubt, set an absolute path such as `AGENTICLEDGER_DSN=sqlite:////srv/ledger/agenticledger.db`.
+- Changing the location never moves existing history.
+
+**Upgrading from a version that other machines could reach?** A native ledger now listens on this machine only (`127.0.0.1`). To open it to your network again, run `agenticledger config set proxy.host 0.0.0.0`, then `agenticledger stop && agenticledger start`. See [where the ledger listens](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/deployment.md#where-the-ledger-listens).
 
 For Postgres, install `agentic-ledger[postgres]` in the proxy environment and set `AGENTICLEDGER_DSN` before starting. See [Compose, Postgres and upgrades](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/deployment.md#installation-and-storage) for commands and backup steps.
 
@@ -144,26 +152,26 @@ Open the [dashboard](http://127.0.0.1:8000/app) on your running proxy. It update
 | --- | --- |
 | Find a slow, costly or flagged run | **Runs** → open the run → select an iteration |
 | Inspect an answer or tool call | **Traces** → choose a conversation → **Calls** |
-| See how another model answers | **Traces** → **Compare models** → [review the cost and inputs](docs/replay-evaluation.md) |
-| Test answers against known facts | **Evaluations** → [verify cases and replay a dataset](docs/evaluation-datasets.md) |
-| Find a cheaper model that passes my checks | **Savings** → [estimate a trial](docs/cost-optimization.md) |
+| See how another model answers | **Traces** → **Compare models** → [review the cost and inputs](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/replay-evaluation.md) |
+| Test answers against known facts | **Evaluations** → [verify cases and replay a dataset](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/evaluation-datasets.md) |
+| Find a cheaper model that passes my checks | **Savings** → [estimate a trial](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/cost-optimization.md) |
 | Understand recorded costs by model, project or team | **Reports** |
-| Try managed providers and a virtual key | **Overview** → [managed chat](docs/managed-gateway.md#configure-your-own-provider) |
-| Simulate a text policy and inspect interventions | **Security** → [policies and trials](docs/managed-gateway.md#policies-and-trials) |
-| Split traffic, add fallbacks or roll back a change | **Gateway** → [try the routing demo](docs/intelligent-gateway.md#try-the-simulated-support-desk) |
+| Try managed providers and a virtual key | **Overview** → [managed chat](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/managed-gateway.md#configure-your-own-provider) |
+| Simulate a text policy and inspect interventions | **Security** → [policies and trials](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/managed-gateway.md#policies-and-trials) |
+| Split traffic, add fallbacks or roll back a change | **Gateway** → [try the routing demo](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/intelligent-gateway.md#try-the-simulated-support-desk) |
 | Issue a team key and set its spending limit | **Gateway** → **Team keys** |
-| Check access, approvals or configuration | **Settings** → [choose a section](docs/dashboard.md#manage-the-ledger) |
+| Check access, approvals or configuration | **Settings** → [choose a section](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/dashboard.md#manage-the-ledger) |
 
 Press **⌘K** or **Ctrl+K** to find pages, runs, traces, agents and recorded calls. Try `approvals`, `project:demo model:sonnet timeout` or `run:nightly agent:planner`.
 
-**Start without provider charges.** The [support desk walkthrough](docs/dashboard.md#try-the-support-desk-demo) uses simulated models. On your own ledger, reading saved results and estimating costs sends no new model requests. Starting a live replay sends recorded inputs to the selected provider and can incur charges.
+**Start without provider charges.** The [support desk walkthrough](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/dashboard.md#try-the-support-desk-demo) uses simulated models. On your own ledger, reading saved results and estimating costs sends no new model requests. Starting a live replay sends recorded inputs to the selected provider and can incur charges.
 
 ### Detailed guides
 
-- [Dashboard walkthrough, controls and troubleshooting](docs/dashboard.md)
-- [Compare several models](docs/replay-evaluation.md#compare-two-models-together), [set acceptance thresholds](docs/replay-evaluation.md#set-acceptance-thresholds), [review answer quality](docs/answer-reviews.md) and [check releases in CI](docs/regression-testing.md)
-- [Configure model routing and fallbacks](docs/intelligent-gateway.md), [manage agent permissions](docs/agent-governance.md) and [review approvals and budgets](docs/enterprise-governance.md)
-- [Manage tenants and usage statements](docs/commercial-platform.md) and [deploy an active proxy and standby](docs/tenant-clusters.md)
+- [Dashboard walkthrough, controls and troubleshooting](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/dashboard.md)
+- [Compare several models](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/replay-evaluation.md#compare-two-models-together), [set acceptance thresholds](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/replay-evaluation.md#set-acceptance-thresholds), [review answer quality](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/answer-reviews.md) and [check releases in CI](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/regression-testing.md)
+- [Configure model routing and fallbacks](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/intelligent-gateway.md), [manage agent permissions](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/agent-governance.md) and [review approvals and budgets](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/enterprise-governance.md)
+- [Manage tenants and usage statements](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/commercial-platform.md) and [deploy an active proxy and standby](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/tenant-clusters.md)
 
 ---
 
@@ -190,6 +198,14 @@ session = 5.0  # per-session ceiling in USD
 
 1. The first file found wins. The ledger checks `AGENTICLEDGER_CONFIG`,
    `./agenticledger.toml` and `~/.agenticledger/config.toml` in that order.
+   Check with `agenticledger config path`. The database is the one exception:
+   if the file in use sets no `db`, the `db` in `~/.agenticledger/config.toml`
+   is used, so a project file does not move you to an empty database.
+   A relative SQLite path in a config file starts from that file's folder.
+   A relative path in `AGENTICLEDGER_DSN` starts from the folder you run the
+   command in. If a database with that relative name already exists in the
+   folder you start from, it stays in use and the ledger prints the command
+   that pins it. [Details](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/deployment.md#installation-and-storage).
 2. Environment variables override individual settings. For example,
    `AGENTICLEDGER_PORT=9000 agenticledger start` uses port 9000 for that run.
 3. Restart after changes. Use `agenticledger stop` followed by
@@ -236,7 +252,11 @@ service before sending its credentials. Make one call and check
    ```
    boto3: `boto3.client("bedrock-runtime", endpoint_url="http://localhost:8000")`.
 4. Make a call; it appears with an orange B mark. The ledger strips the
-   caller's identity and re-signs with its own credentials. Full guide:
+   caller's identity and re-signs with its own credentials. It does that
+   without a key only for a caller on its own machine, reached as
+   `localhost` or `127.0.0.1`. Any other caller, including an agent calling
+   a ledger in Docker, sends an ingest key or team card in
+   `x-agenticledger-ingest-key`. Full guide:
    [docs/integrations/bedrock.md](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/integrations/bedrock.md).
 
 **AWS Bedrock through a company gateway**
@@ -402,9 +422,9 @@ took 75 ms on SQLite and 59 ms on local PostgreSQL 16. A run page took
 sessions and 12,500 runs. These are warm median API times on a local test
 machine. Filtering and counting still depend on history size.
 
-See the [reproducible benchmark](docs/performance.md) for the dataset,
+See the [reproducible benchmark](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/performance.md) for the dataset,
 concurrent capture rates, memory use, index cost and before-and-after results.
-See [cost accuracy](docs/accuracy.md) to check pricing against your provider.
+See [cost accuracy](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/accuracy.md) to check pricing against your provider.
 
 ## What gets captured
 
@@ -414,7 +434,7 @@ Every LLM call is stored with:
 |---|---|
 | `action_id` | UUID assigned at interception time |
 | `session_id` | Run grouping (from header) |
-| `pricing_evidence` | Effective model, rate source, token quantities and recorded charge on new calls. See [pricing](docs/pricing.md). |
+| `pricing_evidence` | Effective model, rate source, token quantities and recorded charge on new calls. See [pricing](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/pricing.md). |
 | `reasoning_tokens`, `cache_write_1h_tokens` | Optional subsets of output and cache writes. Each is billed once. |
 | `timestamp` | When the call was made |
 | `model_id` | Model used |
@@ -429,7 +449,8 @@ Every LLM call is stored with:
 | `tokens_in` / `tokens_out` | Token usage |
 | `cache_read_tokens` / `cache_write_tokens` | Prompt-cache usage - reads and writes are priced correctly per provider |
 | `thinking` | Extended-thinking output (Anthropic), captured separately from `content` |
-| `cost_usd` | Estimated cost based on model pricing |
+| `cost_usd` | Cost from the provider's reported token usage and the price table. Empty when the model has no price or no usage was reported |
+| `budget_estimate_usd` | The ledger's own estimate for a call that reported no usage, stored only while a budget or run ceiling applies |
 | `latency_ms` | End-to-end response time |
 | `status_code` | HTTP status from upstream - errors are captured too |
 | `error_detail` | Upstream error message for non-200 responses |
@@ -449,8 +470,8 @@ Beside the model calls, a session can carry the agent's own record: `agenticledg
 
 | Method | Endpoint | Description |
 |---|---|---|
-| `GET` | `/health` | Liveness - `{"status":"ok","version":"..."}`. No auth, never touches the store. |
-| `GET` | `/readyz` | Readiness checks the store. Standbys and unavailable replicas return `503`. Active replicas report `capture_dropped`. |
+| `GET` | `/health` | Liveness - `{"status":"ok","version":"..."}`. No auth, never touches the database. |
+| `GET` | `/readyz` | Readiness checks the database. Standbys and unavailable replicas return `503`. Active replicas report `capture_dropped`. |
 | `GET` | `/metrics` | Prometheus metrics (captures persisted/dropped, queue depth). |
 | `GET` | `/api/audit` | Audit trail of sensitive actions, newest first, hash-chained; filter by `action`, `actor`, `target`, `since`, `until`, page with `before_seq` (admin). |
 | `GET` | `/api/audit/verify` | Walk the audit hash chain and name the first break, if any (admin). |
@@ -478,16 +499,16 @@ Beside the model calls, a session can carry the agent's own record: `agenticledg
 | `POST` | `/api/ws/ticket` | A one-minute, single-use ticket for the live `/ws` socket, minted with a key sent in a header (viewer) |
 | `GET` | `/api/whoami` | What is the key I'm holding? Name, role, and team (for team cards) - the dashboard's ⚿ panel uses this |
 | `GET` | `/api/replay/preview` | Check eligible inputs, destination and estimated cost before running a comparison |
-| `POST` | `/api/replay/batch` | Replay a run, session or [pinned dataset version](docs/evaluation-datasets.md#replay-a-dataset) on another model |
-| `GET` | `/api/replay/jobs/{job_id}/reviews?action_id=ID` | [Review a verified answer](docs/answer-reviews.md#api), costs and human agreement |
+| `POST` | `/api/replay/batch` | Replay a run, session or [pinned dataset version](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/evaluation-datasets.md#replay-a-dataset) on another model |
+| `GET` | `/api/replay/jobs/{job_id}/reviews?action_id=ID` | [Review a verified answer](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/answer-reviews.md#api), costs and human agreement |
 | `POST` | `/api/replay/jobs/{job_id}/reviews/{operation}` | Record a human decision or preview and confirm an optional model request |
-| `GET` | `/api/replay/opportunities` | [Rank trial candidates](docs/cost-optimization.md) on the latest visible dataset versions without making model calls |
-| `POST` | `/api/replay/regression` | [Check a release](docs/regression-testing.md#http-api) against pinned expectations and a previous result |
+| `GET` | `/api/replay/opportunities` | [Rank trial candidates](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/cost-optimization.md) on the latest visible dataset versions without making model calls |
+| `POST` | `/api/replay/regression` | [Check a release](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/regression-testing.md#http-api) against pinned expectations and a previous result |
 | `POST` | `/api/replay/compare/preview` | Review destinations, requests and combined cost for two to four models |
-| `POST` | `/api/replay/compare` | Start a [reviewed comparison](docs/evaluation-datasets.md#compare-multiple-models) with one job per model |
+| `POST` | `/api/replay/compare` | Start a [reviewed comparison](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/evaluation-datasets.md#compare-multiple-models) with one job per model |
 | `POST` | `/api/replay/compare/results` | Compare selected jobs from one dataset version without calling providers |
 | `POST` | `/api/replay/jobs/{job_id}/cancel` | Cancel unsent requests in a dataset replay |
-| `POST` | `/api/replay/jobs/{job_id}/evaluate` | Check retained response pairs against expected outcomes and compare quality, tool choices and cost. [Example](docs/replay-evaluation.md) |
+| `POST` | `/api/replay/jobs/{job_id}/evaluate` | Check retained response pairs against expected outcomes and compare quality, tool choices and cost. [Example](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/replay-evaluation.md) |
 | `GET` | `/api/replay/jobs/{job_id}` | Batch progress and report card. Each new batch keeps a distinct job ID across restarts, including retries and cancelled steps. |
 | `PUT` | `/api/labels/{scope}/{ref_id}` | Name, pin, or file a session/run under a project; mark it with an `icon` and a `color` from the picker's fixed lists (`""` clears either) |
 | `GET` | `/api/projects` | Project names in use |
@@ -495,7 +516,7 @@ Beside the model calls, a session can carry the agent's own record: `agenticledg
 | `POST` | `/api/governance/approvals/{id}` | Approve one retry or reject with a reason |
 | `GET` | `/api/governance/report` | Audit event counts by role and action over 1–90 days |
 | `GET` | `/api/gateway` | Active version, model rules, fleet policy, attempts and worker cache statistics for fleet administrators |
-| `POST` | `/api/gateway/preview` | [Validate a draft or restoration](docs/intelligent-gateway.md#routing-api) without dispatching model requests |
+| `POST` | `/api/gateway/preview` | [Validate a draft or restoration](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/intelligent-gateway.md#routing-api) without dispatching model requests |
 | `POST` | `/api/gateway/publish` | Publish an audited routing revision to the active proxy |
 | `GET` | `/api/gateway/history` | Read the 50 most recent routing revisions |
 | `DELETE` | `/api/gateway/cache` | Clear this worker's semantic cache as a fleet administrator |
@@ -538,7 +559,7 @@ open http://localhost:8000/export/run-1/report
 
 ## MCP server
 
-For agents that need to **execute external tools**, configure the [agent gateway](docs/agent-governance.md) and use a dedicated agent token at `/agents/mcp/{server}`. Tool execution is opt-in.
+For agents that need to **execute external tools**, configure the [agent gateway](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/agent-governance.md) and use a dedicated agent token at `/agents/mcp/{server}`. Tool execution is opt-in.
 
 Agentic Ledger exposes its captured data as an MCP (Model Context Protocol) tool server at `POST /mcp`. Point Claude Desktop, Cursor, or any MCP-compatible client at it to query traces directly from your AI assistant.
 
@@ -565,18 +586,23 @@ Agentic Ledger exposes its captured data as an MCP (Model Context Protocol) tool
 ```
 
 **Or as a stdio subprocess** - for clients that launch servers as commands
-(no running proxy required; reads the same database):
+(no running proxy required). It opens the database the proxy uses:
+`AGENTICLEDGER_DSN` if set, else the `db` in your config file, else
+`~/.agenticledger/agenticledger.db`. Add `"--name", "demo"` to the args for a
+named instance.
 ```json
 {
   "mcpServers": {
     "agenticledger": {
       "command": "agenticledger",
-      "args": ["mcp"],
-      "env": { "AGENTICLEDGER_DSN": "sqlite:////absolute/path/to/agenticledger.db" }
+      "args": ["mcp"]
     }
   }
 }
 ```
+If you start the proxy with `AGENTICLEDGER_DSN` or `AGENTICLEDGER_CONFIG` set
+only in its shell, give the MCP entry the same variable in an `"env"` block,
+with an absolute path.
 
 If `AGENTICLEDGER_API_KEY` is set, pass it as a header:
 ```json
@@ -611,21 +637,21 @@ env-always-wins rule.
 |---|---|---|---|
 | `AGENTICLEDGER_TELEMETRY_CALLS` | No | _(off)_ | Record Claude Code's own `api_request` telemetry (sent to `/v1/logs`) as calls: model, tokens, cache, cost, latency, no prompt. For machines where a managed setting keeps the proxy out of the request path; see the [Claude Code guide](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/integrations/claude-code.md). Leave off when the proxy is in the path. |
 | `AGENTICLEDGER_BEDROCK_GATEWAY_URL` | No | _(none)_ | Your company's Bedrock gateway. Bedrock-shaped calls are forwarded there exactly as the agent sent them, headers included; the ledger signs nothing and needs no AWS credentials. |
-| `AGENTICLEDGER_TENANT` | No | Unset | [Tenant cluster](docs/tenant-clusters.md) slug. Requires dedicated PostgreSQL storage and separate API, ingest and audit HMAC keys. |
-| `AGENTICLEDGER_AGENTS` | No | Off | [Agent identities, tool servers and handoff permissions](docs/agent-governance.md) as JSON. Overrides the agents table in TOML. |
-| `AGENTICLEDGER_GOVERNANCE` | No | Off | [Shared budgets and approval rules](docs/enterprise-governance.md) as JSON. Overrides the governance table in TOML. |
-| `AGENTICLEDGER_GATEWAY` | No | Off | [Routing and cache rules](docs/intelligent-gateway.md) as JSON. Overrides the gateway table in TOML. |
+| `AGENTICLEDGER_TENANT` | No | Unset | [Tenant cluster](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/tenant-clusters.md) slug. Requires dedicated PostgreSQL storage and separate API, ingest and audit HMAC keys. |
+| `AGENTICLEDGER_AGENTS` | No | Off | [Agent identities, tool servers and handoff permissions](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/agent-governance.md) as JSON. Overrides the agents table in TOML. |
+| `AGENTICLEDGER_GOVERNANCE` | No | Off | [Shared budgets and approval rules](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/enterprise-governance.md) as JSON. Overrides the governance table in TOML. |
+| `AGENTICLEDGER_GATEWAY` | No | Off | [Routing and cache rules](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/intelligent-gateway.md) as JSON. Overrides the gateway table in TOML. |
 | `AGENTICLEDGER_UPSTREAM_URL` | No | Automatic | Omit for direct OpenAI and Anthropic routing. Set an explicit provider or gateway root to pin requests to that server. Azure OpenAI requires a resource URL. Bedrock uses separate settings. |
 | `AGENTICLEDGER_TLS` | No | _(off)_ | `1` adds a dashboard-only https listener with a self-generated certificate (the phone warns once). The agent port stays plain http. |
 | `AGENTICLEDGER_TLS_PORT` | No | `8443` | Port for the https dashboard listener. |
-| `AGENTICLEDGER_DSN` | No | SQLite | Defaults to `~/.agenticledger/agenticledger.db` with `start`, `./agenticledger.db` in the foreground or `/data/agenticledger.db` in Docker. Accepts a SQLite DSN or Postgres URI. |
-| `AGENTICLEDGER_HOST` | No | `0.0.0.0` | Host to bind to. Use `127.0.0.1` to restrict to localhost only. |
+| `AGENTICLEDGER_DSN` | No | SQLite | Defaults to `~/.agenticledger/agenticledger.db` for native commands or `/data/agenticledger.db` in Docker. Accepts a SQLite DSN or Postgres URI. |
+| `AGENTICLEDGER_HOST` | No | `127.0.0.1` | A native ledger listens on this machine only. Earlier versions listened on every interface. Set `0.0.0.0` (or `agenticledger config set proxy.host 0.0.0.0`) to let other machines connect. Docker listens on all container interfaces, so publish to host loopback. |
 | `AGENTICLEDGER_PORT` | No | `8000` | Port to run on. |
 | `AGENTICLEDGER_API_KEY` | No | _(none)_ | Master admin key. When set, the dashboard, read, and management endpoints require authentication; the key grants the `admin` role and bootstraps API tokens (below). Skip for local dev; set when the proxy is on a server - you choose the value. |
 | `AGENTICLEDGER_OIDC_ISSUER` / `_CLIENT_ID` / `_CLIENT_SECRET` | No | _(none)_ | Sign in with an identity provider (OpenID Connect, code flow with PKCE). `_ROLE_MAP` (`group=role,...`) decides roles; unmapped people are refused. `_GROUPS_CLAIM` (`groups`), `_SCOPES`, `_PROVIDER_NAME` optional. The redirect uses `AGENTICLEDGER_PUBLIC_URL`. |
 | `AGENTICLEDGER_OIDC_SCOPE_MAP` | No | _(none)_ | `group=project,...` (a group may repeat): people in a mapped group see only those projects, everywhere the ledger reads; unfiled work is invisible to them. People in no mapped group are unscoped. |
 | `AGENTICLEDGER_SESSION_IDLE_HOURS` / `_MAX_HOURS` | No | `12` / `168` | How long a sign-in lives: idle limit, and the absolute limit. |
-| `AGENTICLEDGER_INGEST_KEY` | No | _(none)_ | When set, the proxy forwards a request only if it carries a matching `x-agenticledger-ingest-key` header - closing the open relay. Off by default; a loud startup warning fires when unset. |
+| `AGENTICLEDGER_INGEST_KEY` | No | _(none)_ | When set, the proxy forwards a request only if it carries a matching `x-agenticledger-ingest-key` header - closing the open relay. Off by default, so set a key before other machines can reach the ledger. One case needs a key even when this is unset: a Bedrock call the ledger signs with its own AWS credentials, from a caller that is not on the ledger's own machine, needs an ingest key or team card. |
 | `AGENTICLEDGER_REPLAY_API_KEY` | No | _(none)_ | Key for same-provider replay through the proxy's own upstream - the proxy never stores agent credentials, so re-execution needs its own. |
 | `AGENTICLEDGER_REPLAY_OPENAI_KEY` / `_URL` | No | _(none)_ / provider API | Cross-provider replay target: replay **any** capture on OpenAI-format models. Point `_URL` at LM Studio (`http://localhost:1234`, any key) and replaying your captured Claude calls on a local model is **free**. |
 | `AGENTICLEDGER_REPLAY_ANTHROPIC_KEY` / `_URL` | No | _(none)_ / provider API | Cross-provider replay target for Claude models. |
@@ -634,6 +660,7 @@ env-always-wins rule.
 | `AGENTICLEDGER_EXTRA_PATHS` | No | _(none)_ | Comma-separated additional request paths to capture, e.g. `v1/responses,v1/custom`. Built-in paths (`v1/chat/completions`, `v1/messages`, `v1/responses`, plus `v1/messages/count_tokens` recorded as a free call) are always captured. |
 | `AGENTICLEDGER_ASYNC_CAPTURE` | No | `off` | Persist captures on a background worker so storage never adds latency to the agent's call. Trade-off: reads become **eventually consistent** (a just-captured call may not be queryable for a brief moment). Recommended for high throughput. |
 | `AGENTICLEDGER_CAPTURE_QUEUE_MAX` | No | `10000` | Max captures buffered in async mode before load is shed (drops are counted in `/metrics`). |
+| `AGENTICLEDGER_STREAM_USAGE` | No | `on` | A streamed chat completion reports token counts only when asked. `on`: when the client does not say either way, the ledger asks (`stream_options.include_usage`) and keeps the extra usage event out of the client's stream. If the upstream turns the request down, the client's own request is sent once and that upstream is not asked again until restart. `keep`: ask, and relay the usage event too. `off`: send every request exactly as written. |
 | `AGENTICLEDGER_CAPTURE_LEVEL` | No | `full` | `full` stores everything; `metadata` stores only metrics/metadata (model, tokens, cost, latency, agent, status) and drops prompts, responses, and tools. |
 | `AGENTICLEDGER_REDACT` | No | _(off)_ | Redact PII/secrets in stored data: `all`, or a comma list of `email,ssn,credit_card,ip,api_key`. Replaces matches with `[REDACTED:<label>]`. Only the stored copy is affected - the agent's response is untouched. |
 | `AGENTICLEDGER_REDACT_PATTERNS` | No | _(none)_ | Extra redaction regexes as JSON: `{"label": "regex", ...}` or `["regex", ...]`. |
@@ -655,7 +682,9 @@ env-always-wins rule.
 | `AGENTICLEDGER_BUDGET_ACTION` | `block` | What happens when a budget is exceeded: `block` returns HTTP 429 (call never reaches the LLM), `warn` lets the call through and fires a webhook alert, `both` blocks and fires the webhook. |
 | `AGENTICLEDGER_BUDGET_UNPRICED` | `allow` | A model with no price in the packs cannot be counted. `allow` records it with cost unknown (never $0), lets it through uncounted, and names it in the log; `refuse` turns it away while any budget applies. |
 
-Budgets and run ceilings hold under concurrency. Each admitted call reserves an estimate (its text at four chars per token plus its `max_tokens`, priced like any call) until its real cost is recorded, so a burst of parallel calls cannot each pass the same remaining room. The single call that crosses the line still goes through, as one caller always did, so overshoot is bounded to one call's cost. A reservation is released the moment the call is recorded, fails, is dropped, or is refused.
+Budgets and run ceilings hold under concurrency. Each admitted call holds a reservation (its text at four chars per token plus its `max_tokens`, priced like any call) until its real cost is recorded, so a burst of parallel calls cannot each pass the same remaining room. The single call that crosses the line still goes through, as one caller always did, so overshoot is bounded to one call's cost. A reservation is released the moment the call is recorded, fails, is dropped, or is refused. An image, audio clip or file sent as base64 inside the request counts as 1,000 tokens.
+
+When a successful call reports no token usage, its recorded cost stays unknown. While a budget or run ceiling applies, the ledger stores an estimate instead (the request plus the text that came back, never more than the reservation) and counts it. Spend totals are recorded cost plus these estimates, the estimated part is reported as `estimated_cost_usd`, and the dashboard marks such a total "includes estimate". See [when no usage comes back](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/pricing.md#when-no-usage-comes-back).
 
 **Allow and deny lists** - refuse a model or provider before any quota is spent (returns HTTP 403 with the rule named, so agents stop rather than retry). Patterns are shell globs, matched case-insensitively. Deny wins over allow; an allow list that exists admits only what it names. Team cards can carry the same four lists (see [Team cards](#team-cards---one-proxy-many-teams)); the fleet lists always apply and a card can only narrow them.
 
@@ -715,6 +744,8 @@ Budgets and run ceilings hold under concurrency. Each admitted call reserves an 
 | `AGENTICLEDGER_PRICING` | _(none)_ | Inline JSON map of model → `[input_per_million, output_per_million]` USD. E.g. `'{"gpt-4o": [2.50, 10.00], "my-model": [1.00, 2.00]}'`. |
 | `AGENTICLEDGER_PRICING_FILE` | _(none)_ | Path to a JSON file with the same format. Applied after `AGENTICLEDGER_PRICING`. |
 
+A model takes a listed price only when its name is the listed name plus a gateway prefix in front (`openai/`, `us.anthropic.`) or a dated snapshot, version stamp or `latest` behind. Any other ending, such as a new tier or a deployment suffix like `gpt-4o-prod`, is recorded as unpriced rather than given the shorter name's price. Add a rate for it here. Your own entries also cover a tag after a colon (`llama3.2` prices `llama3.2:3b`). See [how matching works](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/pricing.md#how-matching-works).
+
 ---
 
 ### Common startup examples
@@ -745,6 +776,8 @@ For a protected endpoint, include the dashboard key header in the request.
 ```bash
 curl -H "x-agenticledger-api-key: $AGENTICLEDGER_API_KEY" http://127.0.0.1:8000/session/hello-openai
 ```
+
+With no `AGENTICLEDGER_API_KEY` set, the dashboard and its APIs are open only to a caller on the ledger's own machine that reaches it as `localhost` or `127.0.0.1` (a name ending in `.localhost`, any `127.x` address and `[::1]` also count). Every other caller needs the pairing key, including the same machine under another name and visitors that arrive through a reverse proxy that sends `X-Forwarded-For`. A reverse proxy that does not send it can let a visitor pass as local, so set `AGENTICLEDGER_API_KEY` behind any proxy. A web page on another site is refused. See [who counts as the local machine](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/deployment.md#who-counts-as-the-local-machine) and the [reverse proxy](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/deployment.md#reverse-proxy) notes.
 
 Keys travel in headers only. A key in a query string (`?api_key=`, `?token=`) is refused with a 401 that says why: URLs end up in access logs, proxy logs, browser history and Referer headers. In a browser, paste the key into the dashboard's ⚿ panel, or open the pairing link from `agenticledger share`, which carries the key after the `#` (the URL fragment, which a browser never sends to any server).
 
@@ -1044,7 +1077,7 @@ uv run python -m agenticledger.proxy
 | `agenticledger.session_id` | Run grouping |
 | `agenticledger.agent_name` | From header |
 | `agenticledger.user_id` | From header |
-| `agenticledger.cost_usd` | Estimated cost |
+| `agenticledger.cost_usd` | Recorded cost |
 | `agenticledger.latency_ms` | End-to-end latency |
 | `agenticledger.environment` | From header |
 | `agenticledger.handoff_from` / `agenticledger.handoff_to` | Agent handoffs |

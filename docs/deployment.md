@@ -29,7 +29,9 @@ links to each administration section.
   default 33,554,432 bytes (32 MiB) is too small. The relay rejects larger
   request bodies with HTTP 413. Streaming replies continue to the client
   when the capture exceeds this limit. The stored record is partial and
-  unpriced, and usage billing excludes it. Alert on increases in
+  unpriced, and usage billing excludes it. When a budget or run ceiling
+  applies, such a call counts for its full reservation as an estimate
+  (see [pricing](pricing.md#when-no-usage-comes-back)). Alert on increases in
   `agenticledger_capture_truncated_total` and capture drops. Configure
   separate body, response, concurrency and timeout limits at ingress and
   upstream. This limit covers the relay request and retained stream buffer.
@@ -41,14 +43,68 @@ links to each administration section.
 | Launch method | Default SQLite database |
 |---|---|
 | `agenticledger start` | `~/.agenticledger/agenticledger.db` |
-| `agenticledger serve` or `python -m agenticledger.proxy` | `agenticledger.db` in the working directory |
+| `agenticledger serve`, `python -m agenticledger.proxy` or `agenticledger mcp` | `~/.agenticledger/agenticledger.db` |
 | Docker | `/data/agenticledger.db` in the mounted directory or volume |
 | Compose | `./data/agenticledger.db` on the host |
 
-An explicit `AGENTICLEDGER_DSN` overrides `db` in the TOML `[proxy]` section.
-For an existing file, use an absolute DSN like `sqlite:////srv/ledger/agenticledger.db`.
-Changing a path, volume or DSN selects a different database. It does not
-copy the old history.
+#### Which database is used
+
+The ledger picks the database in this order:
+
+1. `AGENTICLEDGER_DSN` set in the shell. A relative SQLite path there starts
+   from the folder you run the command in.
+2. `db` in the `[proxy]` section of the active config file. Run
+   `agenticledger config path` to see which file that is:
+   `AGENTICLEDGER_CONFIG` comes first, then `./agenticledger.toml` in the
+   folder you run from, then `~/.agenticledger/config.toml`.
+3. `db` in `~/.agenticledger/config.toml`, when the active file is a project
+   file that sets none. Every other setting still comes from the project
+   file. This keeps a project file that only sets an upstream writing to your
+   usual ledger. Set `db` in the project file to give that project its own
+   database.
+4. The default in the table above.
+
+A named instance (`agenticledger start --name demo`) keeps its own database
+and ignores `db` in the config file. `agenticledger mcp` follows the same
+rules, and `agenticledger mcp --name demo` opens a named instance's database.
+`agenticledger start` prints the database it opened.
+
+#### Relative paths and existing databases
+
+A relative SQLite path in a config file starts from that file's folder.
+Older versions started it from the folder the ledger was launched in, so the
+ledger does not leave an existing database behind:
+
+- If a database with that relative name already exists in the folder you
+  start from, it stays in use. One note says so and prints the
+  `agenticledger config set proxy.db sqlite:///<absolute path>` command that
+  makes the choice permanent. This applies to the active config file. A `db`
+  borrowed from `~/.agenticledger/config.toml` by a project folder starts
+  from `~/.agenticledger/`.
+- `agenticledger start` remembers the file it settled on in
+  `~/.agenticledger/proxy.database`. After that, `mcp`, `serve` and a later
+  `start` from any folder open the same file, until you pin the path or
+  change the setting.
+- Before the first `agenticledger start` on the new version, a command run
+  from a different folder (for example an MCP client launching
+  `agenticledger mcp`) opens the file beside the config file. Run
+  `agenticledger start` from your usual folder once, or pin the path.
+- If that first `agenticledger start` runs from a different folder, it
+  settles on the file beside the config file, and later commands follow it.
+  A command run in your usual folder then says that the database there is
+  not in use and prints the command that switches to it.
+
+With no database configured anywhere, `serve` and `mcp` keep using an
+`agenticledger.db` in the current folder while
+`~/.agenticledger/agenticledger.db` does not exist or holds no records (a
+command that only reads, such as `mcp`, can create it empty). When both hold
+records they use the home one and say that the local file is not in use. If the home folder
+cannot be used at all, they use `agenticledger.db` in the current folder and
+say so.
+
+To avoid any doubt, use an absolute DSN like
+`sqlite:////srv/ledger/agenticledger.db`. Changing a path, volume or DSN
+selects a different database. It does not copy the old history.
 
 ### Python and Postgres
 
@@ -117,12 +173,12 @@ container itself.
    Postgres with `pg_dump`. For SQLite, stop the writer and back up the
    database directory, or run `sqlite3 "$HOME/.agenticledger/agenticledger.db" ".backup ledger-backup.db"`
    on the host for the default background service.
-2. **Python** — Upgrade using the same installation method and database. For the
+2. **Python**: Upgrade using the same installation method and database. For the
    [quick start](../README.md#quick-start) service, run
    `agenticledger stop` if still running, then `agenticledger upgrade` and
    `AGENTICLEDGER_HOST=127.0.0.1 agenticledger start`. Reapply any environment
    overrides, including the DSN, when you start it.
-3. **Containers** — Pull the desired image and recreate the container with the
+3. **Containers**: Pull the desired image and recreate the container with the
    same volume and environment. For Compose, rebuild with
    `docker compose build --pull --no-cache agenticledger` and run
    `docker compose up -d`, using the same `-f` files and volume settings
@@ -252,6 +308,127 @@ workers. The optional LAN listener serves dashboard paths, authenticated
 management APIs and health checks. It refuses model relay, telemetry ingest
 and agent execution. The primary HTTP port still serves the full application.
 
+#### Where the ledger listens
+
+A native ledger (`agenticledger start`, `agenticledger serve`,
+`python -m agenticledger.proxy`) listens on `127.0.0.1` unless you say
+otherwise. Only programs on the same machine can connect. On Docker Desktop
+for Mac, containers count as programs on the same machine: a container
+reaches the ledger at `host.docker.internal` and its connection arrives
+from `127.0.0.1`. Treat containers there as local programs, and set
+`AGENTICLEDGER_API_KEY` if you run containers you do not trust. (Docker
+Desktop for Windows was not tested.) Earlier versions
+listened on every network interface, so after an upgrade agents on another
+machine, containers that reach the host over the network, and a phone on the
+same wifi get "connection refused" until you open the ledger again:
+
+```bash
+agenticledger config set proxy.host 0.0.0.0
+agenticledger stop && agenticledger start
+```
+
+`AGENTICLEDGER_HOST=0.0.0.0` does the same for one launch. The startup line
+and `agenticledger start` both say where the ledger is listening. The Docker
+image is unchanged: it listens on every interface inside the container, and
+you choose the exposure when you publish the port.
+
+Once other machines can connect:
+
+- The dashboard and its APIs ask every other machine for a key. With no
+  `AGENTICLEDGER_API_KEY` set, that is the pairing key the ledger generated
+  for itself (see [Pairing another device](#pairing-another-device)).
+- The model relay and the hook and telemetry endpoints stay open to anyone
+  who can connect until you set `AGENTICLEDGER_INGEST_KEY`. Set it before
+  you open the ledger on a network you do not fully trust.
+
+#### Who counts as the local machine
+
+With no API key set, the dashboard is open to a caller on the ledger's own
+machine. A caller counts as local only when all three hold: the connection
+comes from this machine, no forwarding header (`X-Forwarded-For`,
+`X-Real-IP`, `CF-Connecting-IP`, `Forwarded`, `X-Forwarded-Host`) says the
+real caller is elsewhere, and the request's `Host` names this machine as
+`localhost`, a name ending in `.localhost`, `127.0.0.1` (or any `127.x`
+address) or `[::1]`. `curl`, SDKs, hooks and MCP clients pointed at
+`http://localhost:8000` or `http://127.0.0.1:8000` are local. Everything
+else needs the key. That includes a web page that points its own name at
+`127.0.0.1`, a browser opened at `http://0.0.0.0:8000`, and a visitor
+relayed by a reverse proxy on the same machine when that proxy passes
+`Host` through or adds a forwarding header.
+
+This rule has one gap you must close yourself. A reverse proxy on the same
+machine that adds no forwarding header looks exactly like a local program
+whenever the `Host` it hands over is a loopback name. That happens when the
+proxy rewrites `Host` (a bare `proxy_pass http://127.0.0.1:8000;` does), and
+it also happens when the proxy passes `Host` through and a visitor simply
+sends `Host: localhost`. Either way that visitor gets the open dashboard as
+an admin. The ledger cannot tell the two apart. Make the proxy send
+`X-Forwarded-For`, or set `AGENTICLEDGER_API_KEY`. See
+[Reverse proxy](#reverse-proxy).
+
+With no API key set, a web page on another site is refused outright: it
+cannot read the dashboard, open the live socket, or write hook, telemetry or
+model-call records into the ledger. A browser extension or a desktop app's
+built-in page (an origin such as `chrome-extension://` or
+`vscode-webview://`) is not a web page: it can call the relay and the ingest
+endpoints like any other program, and still cannot use the dashboard without
+a key. With `AGENTICLEDGER_API_KEY` set, the key decides: a request that
+carries the key is answered whatever page sent it. The ledger sends no
+cross-origin (CORS) headers, and in our Chromium test that kept a page on
+another site from attaching the key at all.
+
+Programs are told from web pages by the headers only a browser page sends
+(`Origin`, `Referer`, `Sec-Fetch-Site`). An agent written in Node, in a
+container or not, is a program and keeps working under any `Host`.
+
+What this rule refuses that earlier versions allowed:
+
+- A link on another site that points straight at a ledger page other than
+  the dashboard itself, such as an export report. Open the dashboard and go
+  from there, or paste the address.
+- A keyless call to the relay from a desktop app whose page is loaded from
+  `file://` (its origin is `null`) or from an `http://` origin such as
+  Tauri's `http://tauri.localhost` on Windows. Give the app a provider key
+  to send, or set `AGENTICLEDGER_INGEST_KEY` and send it.
+- A browser at `http://0.0.0.0:8000`. Use `http://localhost:8000`.
+
+One known limit: the relay tells a hostile page from a program by those
+browser headers, not by `Host`. A page that has pointed its own name at
+`127.0.0.1` can send a plain `GET` through the relay without them (for
+example the model list of a local model server that needs no key). The
+ledger adds no credential to such a request, and writes (`POST`) from such
+a page are refused. We read this from the browser fetch rules and did not
+reproduce it in a live browser.
+
+The same rule guards the one credential the ledger holds for callers. In
+direct Bedrock capture the ledger signs with its own AWS credentials, so a
+caller that is not local needs an ingest key or team card
+(`x-agenticledger-ingest-key`). That includes agents calling a ledger in
+Docker, where the host arrives over the container network, and an agent in
+a container calling a ledger on the host as `host.docker.internal`. A
+dashboard pairing key does not authorize Bedrock calls. The published Docker
+image does not include the AWS signing library, so a ledger in that image
+cannot sign Bedrock calls itself: use `AGENTICLEDGER_BEDROCK_GATEWAY_URL`
+there, or build an image with the `bedrock` extra. With
+`AGENTICLEDGER_BEDROCK_GATEWAY_URL` set the ledger signs nothing and
+forwards each call with the caller's own headers, so no ledger key is
+needed unless you set `AGENTICLEDGER_INGEST_KEY`. A ledger with no AWS credentials and no gateway has nothing to
+lend: every caller gets the same message, which names both ways to set
+Bedrock up.
+
+#### Pairing another device
+
+`agenticledger share` opens a private https tunnel from this machine and
+prints a pairing link and QR code. It works with the default
+this-machine-only setting, because the tunnel connects from the same
+machine.
+
+`agenticledger share --wifi` and the dashboard's **Pair a device** button
+give a same-network link instead. They only do so when the ledger is open to
+the network. While it listens on this machine only they print no link, say
+so, and show the two commands above. The pairing link carries the pairing
+key after the `#`, which a browser never sends to a server.
+
 For LAN convenience there is also an optional built-in, dashboard-only
 HTTPS listener. Set `AGENTICLEDGER_TLS=1` (also accepts `true` or `auto`)
 to serve the dashboard over HTTPS on `AGENTICLEDGER_TLS_PORT` (default
@@ -260,7 +437,33 @@ generated once under `~/.agenticledger/tls` and reused across restarts, so
 a phone warns only once. It secures dashboard traffic on the LAN but is
 not a substitute for a public CA.
 
-Caddy (automatic certificates):
+#### Reverse proxy
+
+The proxy must tell the ledger three things about each visitor, or the
+ledger cannot tell a visitor from a program on its own machine:
+
+| Header | Why |
+|---|---|
+| `Host` (the public name and port, unchanged) | The dashboard checks that a browser request comes from its own pages, by comparing the page's address, port included, with `Host`. A proxy that rewrites `Host` to `127.0.0.1:8000` breaks that check and also makes every visitor look local. If yours must rewrite it, send `X-Forwarded-Host` with the public name. `AGENTICLEDGER_PUBLIC_URL` only tells the ledger its public address so the dashboard works: it does not mark anyone as remote, so with it you still need `X-Forwarded-For` or an API key. |
+| `X-Forwarded-For` | Marks the visitor as remote, so the dashboard asks for a key. Without it, a visitor who sends `Host: localhost` is treated as a program on the ledger's own machine. |
+| `X-Forwarded-Proto` | Says the visitor used https. |
+
+Set `AGENTICLEDGER_API_KEY` and `AGENTICLEDGER_INGEST_KEY` for any ledger
+behind a proxy. Without an API key, visitors need the pairing key.
+
+If the dashboard's views show "Refused: this request came from a web page
+on another site" and nothing updates, the proxy is hiding the public name
+or its port. The ledger's log then has a line that starts with "Live
+updates refused" and names the page address and the `Host` it saw. Pass
+`Host` through with its port, or set `AGENTICLEDGER_PUBLIC_URL` to the
+dashboard's address, port included. With `AGENTICLEDGER_API_KEY` set and no
+sign-in provider, the dashboard and its live updates kept working in our
+test even through a proxy that rewrites `Host`, because the dashboard opens
+them with a one-time ticket it gets with the key. We did not test a sign-in
+provider behind a proxy.
+
+Caddy (automatic certificates). `reverse_proxy` keeps `Host` and adds the
+two forwarding headers by default, and passes WebSockets through:
 
 ```text
 ledger.internal.example.com {
@@ -278,7 +481,13 @@ server {
     ssl_certificate_key /etc/ssl/ledger.key;
     location / {
         proxy_pass http://127.0.0.1:8000;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        # the dashboard's live updates use a WebSocket at /ws
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
         # streaming responses (SSE) pass through untouched
         proxy_buffering off;
         proxy_read_timeout 3600s;
@@ -289,6 +498,26 @@ server {
 `proxy_buffering off` matters: agents stream, and buffering breaks
 token-by-token passthrough.
 
+`Host $http_host` keeps the port. nginx's `$host` drops it, and on any
+public port other than 443 or 80 the dashboard then refuses every browser
+request, because the page's address no longer matches `Host`.
+
+If you used an earlier version of this nginx block, replace it with the
+whole block above before you upgrade. The earlier block set only `Host`,
+and that is not safe with this release:
+
+- Without `X-Forwarded-For` the ledger cannot see that a visitor is remote.
+  A visitor who sends `Host: localhost` is then treated as a program on the
+  ledger's own machine and gets the open dashboard as an admin. This is so
+  whenever the block answers names other than its own, which a single-site
+  nginx does by default. Add the two `X-Forwarded` lines, or set
+  `AGENTICLEDGER_API_KEY`.
+- It used `Host $host`. On a public port other than 443 or 80, switch to
+  `$http_host` or set `AGENTICLEDGER_PUBLIC_URL` with the port.
+- It had no WebSocket lines (`proxy_http_version`, `Upgrade`,
+  `Connection`), so live updates never connected through it. Adding only
+  the `X-Forwarded` lines does not change that.
+
 ### Lock the doors
 
 Every deployment that leaves localhost should set:
@@ -297,7 +526,7 @@ Every deployment that leaves localhost should set:
 |---|---|
 | `AGENTICLEDGER_API_KEY` | Dashboard, read, and management endpoints require the admin key; scoped tokens can then be minted for narrower roles. |
 | `AGENTICLEDGER_INGEST_KEY` | The proxy forwards traffic only when the caller presents the matching `x-agenticledger-ingest-key` header - closes the open-relay hole where anyone who can reach the proxy can spend your LLM credits. |
-| `AGENTICLEDGER_HOST=127.0.0.1` | Bind a native process to loopback. In Docker, keep the container's default listener and publish with `-p 127.0.0.1:8000:8000`. |
+| `AGENTICLEDGER_HOST=127.0.0.1` | The default for a native process: listen on this machine only. In Docker, keep the container's default listener and publish with `-p 127.0.0.1:8000:8000`. |
 | `AGENTICLEDGER_EXPORT_HMAC_KEY` | Compliance exports get a keyed tamper-evident integrity tag instead of a plain hash. |
 | `AGENTICLEDGER_REPLAY_API_KEY` | Off by default. When set, `POST /api/replay` (editor role and above) can re-execute captured calls, spending real tokens on this key. Use a dedicated key with its own spend limit on your provider console, not your production agent key - replay spend then stays separately visible and separately capped. Agents' own keys are never stored, with or without this. |
 | `AGENTICLEDGER_ALLOW_MODELS` / `AGENTICLEDGER_DENY_MODELS` / `AGENTICLEDGER_ALLOW_PROVIDERS` / `AGENTICLEDGER_DENY_PROVIDERS` | Which models and providers the fleet may call at all (globs, deny wins). A call outside the lists is refused with the rule named before any quota is spent; team cards can narrow the lists per team. |

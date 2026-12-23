@@ -17,6 +17,10 @@ Semantics, decided 2026-09-26:
   audit's stated method) plus the request's max_tokens (a conservative
   default when absent), priced like any call. Over-reserving is the safe
   direction; the record corrects it the moment the real cost lands;
+* a successful call whose provider reported no usage has no real cost to
+  land. It is booked as an estimate from the request plus the text that
+  actually came back, never above its reservation, in budget_estimate_usd
+  (never in cost_usd), so the call still counts toward every wall;
 * an unpriced model reserves nothing and is not counted, as before. The
   policy is stated on the settings page, and
   AGENTICLEDGER_BUDGET_UNPRICED=refuse turns such calls away instead.
@@ -119,17 +123,109 @@ def release_reservation(reservation: Optional[Reservation]) -> None:
         reservation.release()
 
 
+# An image, audio clip or file sent inside the request as base64 counts as
+# this many tokens, whatever its size. Its characters are not prompt text:
+# counted at four per token, one picture would be booked at hundreds of
+# times its real cost.
+INLINE_ATTACHMENT_TOKENS = 1000
+_BASE64_KEYS = ("data", "file_data", "image_url", "url")
+_MIN_BASE64_CHARS = 512
+
+
+def _is_inline_attachment(key, value: str) -> bool:
+    head = value[:_MIN_BASE64_CHARS]
+    # Base64 has no spaces. Prose that merely starts like a data URL is text.
+    if value.startswith("data:") and ";base64," in value[:200]:
+        return not any(c.isspace() for c in head)
+    return (key in _BASE64_KEYS and len(value) >= _MIN_BASE64_CHARS
+            and " " not in value[:_MIN_BASE64_CHARS] and not value.startswith(("http:", "https:")))
+
+
+# A character outside ASCII counts as six, the length json.dumps gives it.
+# Such text runs near one token per character, so four characters per token
+# would reserve a quarter of its size. Six keeps the figure on the high side.
+_NON_ASCII_CHARS = 6
+
+
+def _weighted_len(text: str) -> int:
+    if text.isascii():
+        return len(text)
+    plain = len(text.encode("ascii", "ignore"))
+    return plain + (len(text) - plain) * _NON_ASCII_CHARS
+
+
+def _positive_number(value) -> bool:
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and value == value and value > 0)
+
+
+def _text_chars(value, key=None) -> tuple[int, int]:
+    """(characters of text, inline attachments) in a JSON-like value. The
+    character count matches len(json.dumps(value)) closely enough for an
+    estimate at four characters per token."""
+    if isinstance(value, str):
+        if _is_inline_attachment(key, value):
+            return 0, 1
+        return _weighted_len(value) + 2, 0
+    if isinstance(value, dict):
+        chars = attachments = 0
+        for name, item in value.items():
+            c, a = _text_chars(item, name)
+            chars += c + len(str(name)) + 4
+            attachments += a
+        return chars + 2, attachments
+    if isinstance(value, (list, tuple)):
+        chars = attachments = 0
+        for item in value:
+            c, a = _text_chars(item, key)
+            chars += c + 2
+            attachments += a
+        return chars + 2, attachments
+    return len(str(value)), 0
+
+
+def estimate_input_tokens(req) -> int:
+    """Request size at four characters per token: messages, system prompt,
+    tools. An inline base64 attachment counts INLINE_ATTACHMENT_TOKENS."""
+    chars, attachments = _text_chars(req.messages or [])
+    chars += _weighted_len(req.system_prompt or "")
+    if req.tools:
+        chars += len(json.dumps(req.tools, default=str))
+    return chars // _CHARS_PER_TOKEN + attachments * INLINE_ATTACHMENT_TOKENS
+
+
 def estimate_call_cost(req) -> Optional[float]:
     """Pre-call cost estimate for a canonical request, or None when the model
     has no price (the packs decide; an unknown model cannot be counted)."""
     try:
-        chars = len(json.dumps(req.messages or [], default=str))
-        chars += len(req.system_prompt or "")
-        if req.tools:
-            chars += len(json.dumps(req.tools, default=str))
-        tokens_in = chars // _CHARS_PER_TOKEN
-        tokens_out = req.max_tokens or DEFAULT_MAX_OUTPUT_TOKENS
-        return compute_cost(req.model_id, tokens_in, tokens_out,
+        # A max_tokens that is not a positive number (some servers take -1
+        # as "no limit") says nothing about size: use the default instead.
+        tokens_out = (req.max_tokens if _positive_number(req.max_tokens)
+                      else DEFAULT_MAX_OUTPUT_TOKENS)
+        cost = compute_cost(req.model_id, estimate_input_tokens(req), tokens_out,
                             provider=req.provider or "")
     except Exception:
         return None
+    return None if cost is None else max(cost, 0.0)
+
+
+def estimate_missing_usage_cost(req, resp, cap: float) -> Optional[float]:
+    """Budget estimate for a finished call whose provider reported no usage.
+
+    Input is the request size, the same figure the reservation used. Output
+    is the text that actually came back (answer, visible thinking and tool
+    calls) at four characters per token, rounded up. Priced with the normal
+    table and never above `cap`, the amount reserved for the call. Hidden
+    reasoning tokens are not visible here, so the real charge can be higher.
+    None when the model has no price.
+    """
+    try:
+        chars = _weighted_len(resp.content or "") + _weighted_len(resp.thinking or "")
+        if resp.tool_calls:
+            chars += len(json.dumps(resp.tool_calls, default=str))
+        tokens_out = -(-chars // _CHARS_PER_TOKEN)
+        cost = compute_cost(req.model_id, estimate_input_tokens(req), tokens_out,
+                            provider=req.provider or "")
+    except Exception:
+        return None
+    return None if cost is None else max(min(cost, cap), 0.0)

@@ -17,11 +17,10 @@ from functools import partial
 import httpx2 as httpx
 import pytest
 import uvicorn
-from starlette.testclient import TestClient
 
 from agenticledger import config
 
-from .conftest import openai_response
+from .conftest import ProxyClient, openai_response
 from .test_batch_replay import _wait_job
 from .test_upgrade_safety import PG_DSN
 
@@ -134,7 +133,7 @@ openai_key = "synthetic"
         monkeypatch.setattr(config, "applied_from_file", set())
         monkeypatch.setattr(config, "loaded_path", None)
         monkeypatch.setattr(config, "load_attempted", False)
-        return TestClient(runpy.run_module("agenticledger.proxy.__main__")["app"])
+        return ProxyClient(runpy.run_module("agenticledger.proxy.__main__")["app"])
 
     def verify(client):
         assert client.get("/readyz").is_success

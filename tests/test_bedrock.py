@@ -10,6 +10,8 @@ from agenticledger.proxy.normalize import normalize_request, normalize_response
 from agenticledger.proxy.providers import eventstream as es
 from agenticledger.proxy.stream import detect_stream_error, reconstruct_from_sse
 
+from .conftest import ProxyClient
+
 MODEL = "us.anthropic.claude-3-5-sonnet-20241022-v2:0"
 INVOKE = f"model/{MODEL.replace(':', '%3A')}/invoke"
 STREAM = f"model/{MODEL.replace(':', '%3A')}/invoke-with-response-stream"
@@ -217,3 +219,141 @@ def test_without_credentials_the_refusal_names_gateway_mode(proxy, monkeypatch):
     resp = client.post(f"/{INVOKE}", json=BODY)
     assert resp.status_code == 502
     assert "AGENTICLEDGER_BEDROCK_GATEWAY_URL" in resp.json()["error"]["message"]
+
+
+def test_local_signing_requires_trusted_caller_or_ingest_key(proxy, aws_env, monkeypatch):
+    """The ledger's AWS identity is lent to a trusted local caller or a
+    validated ingest credential, and to nobody else."""
+    client = proxy(handler=lambda r: httpx.Response(200, json=_anthropic_json()))
+    forwarded = {"x-forwarded-for": "192.0.2.1"}
+    rebound = "attacker.example:8000"
+    path = f"/r/test/1/{INVOKE}"
+    for headers in (
+        forwarded,
+        {"origin": "https://unrelated.example"},
+        # DNS rebinding, without and with the headers a browser page sends.
+        {"host": rebound},
+        {"host": rebound, "origin": f"http://{rebound}", "sec-fetch-site": "same-origin"},
+        # A reverse proxy on the ledger's own machine that forwards nothing.
+        {"host": "ledger.internal.example.com"},
+        {"x-forwarded-host": "ledger.internal.example.com"},
+    ):
+        for target in (path, f"/{STREAM}"):
+            assert client.post(target, json=BODY, headers=headers).status_code == 403, headers
+    assert not client.upstream.requests
+    # The SDK on the ledger's own machine still signs with no key.
+    for host in ("localhost:8000", "127.0.0.1:8000"):
+        local = client.post(path, json=BODY, headers={"host": host})
+        assert local.status_code == 200
+        assert "AWS4-HMAC-SHA256" in client.upstream.last_request.headers["authorization"]
+    monkeypatch.setenv("AGENTICLEDGER_INGEST_KEY", "trusted")
+    keyed = proxy(handler=lambda r: httpx.Response(200, json=_anthropic_json()))
+    headers = {**forwarded, "x-agenticledger-ingest-key": "trusted"}
+    assert keyed.post(path, json=BODY, headers=headers).status_code == 200
+    assert "AWS4-HMAC-SHA256" in keyed.upstream.last_request.headers["authorization"]
+
+
+@pytest.mark.parametrize("peer", ["172.17.0.1", "192.168.1.50", "127.0.0.1"])
+def test_gateway_mode_lends_nothing_so_any_caller_may_use_it(proxy, aws_env, peer):
+    """Gateway mode forwards the agent's own headers and signs nothing, so
+    a container bridge or LAN caller needs no ledger key. That holds even
+    when the ledger also has AWS credentials: they stay out of the call."""
+    client = proxy(handler=lambda r: httpx.Response(200, json=_anthropic_json()),
+                   bedrock_gateway_url="https://gateway.corp.test")
+    assert client.app.state.bedrock_signer is not None
+    client.app.state.client_bedrock_gateway = httpx.AsyncClient(
+        transport=httpx.MockTransport(client.upstream), base_url="https://gateway.corp.test")
+    caller = ProxyClient(client.app, client=(peer, 40000))
+    own = {"authorization": "Bearer corp-gateway-token", "host": "host.docker.internal:8000"}
+    streamed = httpx.Response(200, content=_event_stream(),
+                              headers={"content-type": "application/vnd.amazon.eventstream"})
+    for target, reply in ((f"/{INVOKE}", None), (f"/{STREAM}", streamed)):
+        if reply is not None:
+            client.upstream.set(reply)
+        resp = caller.post(target, json=BODY, headers=own)
+        assert resp.status_code == 200, resp.text
+        sent = client.upstream.last_request
+        assert sent.url.host == "gateway.corp.test"
+        assert sent.headers["authorization"] == "Bearer corp-gateway-token"
+        assert "x-amz-date" not in sent.headers and "x-amz-security-token" not in sent.headers
+
+
+def test_a_page_on_another_site_cannot_borrow_the_ledgers_aws_identity(proxy, aws_env):
+    """A page can attach any Authorization header it likes to a request to
+    localhost. That passes the relay's forged-write check, so the signing
+    check has to refuse it on its own."""
+    client = proxy(handler=lambda r: httpx.Response(200, json=_anthropic_json()))
+    for page in ({"origin": "https://evil.example"}, {"origin": "null"},
+                 {"sec-fetch-site": "cross-site"}, {"origin": "vscode-webview://abc"}):
+        resp = client.post(f"/{INVOKE}", json=BODY, headers={
+            "host": "localhost:8000", "authorization": "Bearer x", **page})
+        assert resp.status_code == 403, page
+        assert resp.json()["error"]["type"] == "permission_error"
+        assert "x-agenticledger-ingest-key" in resp.json()["error"]["message"]
+    assert not client.upstream.requests
+
+
+def test_a_remote_caller_is_not_told_the_ledger_signs_when_it_cannot(proxy, monkeypatch):
+    """With no AWS credentials and no gateway the ledger lends nothing. A
+    container or LAN caller gets the message that names the real fix, the
+    same one a local caller gets, not a request for an ingest key."""
+    for var in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+                "AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", "/nonexistent")
+    monkeypatch.setenv("AWS_CONFIG_FILE", "/nonexistent")
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    client = proxy(handler=lambda r: httpx.Response(200, json=_anthropic_json()))
+    caller = ProxyClient(client.app, client=("172.17.0.1", 40000))
+    resp = caller.post(f"/{INVOKE}", json=BODY, headers={"host": "host.docker.internal:8000"})
+    assert resp.status_code == 502
+    assert resp.json()["error"]["type"] == "upstream_not_configured"
+    assert "AGENTICLEDGER_BEDROCK_GATEWAY_URL" in resp.json()["error"]["message"]
+    assert client.upstream.requests == []
+
+
+def test_credentials_that_appear_later_are_still_lent_only_to_a_trusted_caller(proxy, monkeypatch, aws_env):
+    """The signer is retried when credentials show up after start. The
+    remote caller that triggers the retry is refused, not signed for."""
+    client = proxy(handler=lambda r: httpx.Response(200, json=_anthropic_json()))
+    client.app.state.bedrock_signer = None
+    caller = ProxyClient(client.app, client=("172.17.0.1", 40000))
+    resp = caller.post(f"/{INVOKE}", json=BODY, headers={"host": "host.docker.internal:8000"})
+    assert resp.status_code == 403
+    assert client.app.state.bedrock_signer is not None
+    assert client.upstream.requests == []
+
+
+def test_credentials_that_appear_while_the_body_arrives_are_not_lent(proxy, monkeypatch, aws_env):
+    """A remote caller with no key passes the gate while the ledger has no
+    AWS credentials, then holds its upload open until the owner signs in.
+    The request must still not be signed."""
+    from starlette.requests import Request
+
+    from agenticledger.proxy.bedrock_auth import BedrockSigner
+
+    client = proxy(handler=lambda r: httpx.Response(200, json=_anthropic_json()))
+    signer = client.app.state.bedrock_signer
+    assert signer is not None
+    client.app.state.bedrock_signer = None
+    monkeypatch.setattr(BedrockSigner, "from_environment", classmethod(lambda cls: None))
+    original = Request.stream
+
+    async def stream(self):
+        self.app.state.bedrock_signer = signer   # credentials turn up mid-upload
+        async for chunk in original(self):
+            yield chunk
+
+    monkeypatch.setattr(Request, "stream", stream)
+    caller = ProxyClient(client.app, client=("192.168.1.77", 40000))
+    for target in (f"/{INVOKE}", f"/{STREAM}"):
+        client.app.state.bedrock_signer = None
+        resp = caller.post(target, json=BODY, headers={"host": "ledger.lan:8000"})
+        assert resp.status_code == 403, target
+        assert "ingest key" in resp.json()["error"]["message"]
+    assert client.upstream.requests == []
+    # A caller on the ledger's own machine in the same moment is signed for.
+    client.app.state.bedrock_signer = None
+    local = client.post(f"/{INVOKE}", json=BODY, headers={"host": "localhost:8000"})
+    assert local.status_code == 200
+    assert "AWS4-HMAC-SHA256" in client.upstream.last_request.headers["authorization"]

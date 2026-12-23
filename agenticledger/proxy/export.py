@@ -38,8 +38,11 @@ def build_export(session_id: str, calls: list[dict[str, Any]]) -> dict[str, Any]
     calls_json = json.dumps(calls, sort_keys=True, default=str)
     integrity = _integrity_tag(calls_json)
 
-    unknown = sum(c.get("cost_usd") is None for c in calls)
-    total_cost = sum(c.get("cost_usd") or 0 for c in calls)
+    # One call counts once: its recorded cost, or its stored estimate when
+    # the provider reported no usage. The estimated part is named separately.
+    estimates = [c.get("budget_estimate_usd") or 0 for c in calls if c.get("cost_usd") is None]
+    unknown = sum(c.get("cost_usd") is None and c.get("budget_estimate_usd") is None for c in calls)
+    total_cost = sum(c.get("cost_usd") or 0 for c in calls) + sum(estimates)
     total_tokens_in = sum(c.get("tokens_in") or 0 for c in calls)
     total_tokens_out = sum(c.get("tokens_out") or 0 for c in calls)
     total_latency_ms = sum(c.get("latency_ms") or 0 for c in calls)
@@ -69,6 +72,7 @@ def build_export(session_id: str, calls: list[dict[str, Any]]) -> dict[str, Any]
             "total_latency_ms": round(total_latency_ms),
             "unpriced_calls": unknown,
             "total_cost_usd": round(total_cost, 8) if total_cost or (calls and not unknown) else None,
+            "estimated_cost_usd": round(sum(estimates), 8),
         },
         "calls": calls,
     }
@@ -95,6 +99,11 @@ def render_html_report(export: dict[str, Any]) -> str:
         if v is None:
             return "—"
         return f"${float(v):.6f}"
+
+    def fmt_call_cost(call: dict) -> str:
+        if call.get("cost_usd") is None and call.get("budget_estimate_usd") is not None:
+            return fmt_cost(call["budget_estimate_usd"]) + " (estimate)"
+        return fmt_cost(call.get("cost_usd"))
 
     def fmt_ms(v: Any) -> str:
         if v is None:
@@ -170,7 +179,7 @@ def render_html_report(export: dict[str, Any]) -> str:
             <tr><td>Environment</td><td>{esc(call.get('environment',''))}</td>
                 <td>Stop reason</td><td>{esc(call.get('stop_reason',''))}</td></tr>
             <tr><td>Tokens in / out</td><td>{esc(call.get('tokens_in',''))} / {esc(call.get('tokens_out',''))}</td>
-                <td>Cost</td><td>{fmt_cost(call.get('cost_usd'))}</td></tr>
+                <td>Cost</td><td>{fmt_call_cost(call)}</td></tr>
             <tr><td>Latency</td><td>{fmt_ms(call.get('latency_ms'))}</td>
                 <td>Temperature</td><td>{esc(call.get('temperature',''))}</td></tr>
           </table>
@@ -243,7 +252,7 @@ def render_html_report(export: dict[str, Any]) -> str:
   <div><strong>Models:</strong> {esc(', '.join(session['models']))}</div>
   <div><strong>Agents:</strong> {esc(', '.join(session['agents']) if session['agents'] else '—')}</div>
   <div><strong>Tokens in / out:</strong> {esc(session['total_tokens_in'])} / {esc(session['total_tokens_out'])}</div>
-  <div><strong>Total cost:</strong> {fmt_cost(session['total_cost_usd'])}</div>
+  <div><strong>Total cost:</strong> {fmt_cost(session['total_cost_usd'])}{f" (includes estimate {fmt_cost(session['estimated_cost_usd'])})" if session.get('estimated_cost_usd') else ""}</div>
   <div><strong>Unpriced calls</strong> {esc(session.get('unpriced_calls', 0))}</div>
   <div><strong>Total latency:</strong> {fmt_ms(session['total_latency_ms'])}</div>
 </div>

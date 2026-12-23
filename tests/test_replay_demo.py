@@ -3,17 +3,16 @@
 import runpy
 from pathlib import Path
 
-from starlette.testclient import TestClient
-
 from agenticledger.proxy import pricing
 
+from .conftest import ProxyClient
 from .test_batch_replay import _wait_job
 
 
 def test_support_demo_saved_and_new_comparisons():
     demo = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts" / "replay_demo.py"))
     pricing._apply_overrides(demo["RATES"])
-    with TestClient(demo["demo_app"]("sqlite:///:memory:", "http://127.0.0.1:8097")) as client:
+    with ProxyClient(demo["demo_app"]("sqlite:///:memory:", "http://127.0.0.1:8097")) as client:
         def check(job_id):
             job = _wait_job(client, job_id)
             assert job["report"]["replayed"] == 2

@@ -25,6 +25,10 @@ SCHEMA = (
         status TEXT NOT NULL, reviewer TEXT, reason TEXT)""",
     "CREATE INDEX IF NOT EXISTS approval_expiry ON governance_approvals(expires)",
 )
+# What one call counts for: its recorded cost (including zero), otherwise
+# the estimate stored when the provider reported no usage. Any total built
+# on this must also say how much of it is estimate.
+BUDGET_COST = "COALESCE(cost_usd, budget_estimate_usd)"
 LEASE = 900
 _COLUMNS = {"session": "session_id", "agent": "agent_name", "user": "user_id", "team": "team", "run": "run_id"}
 _HOLD = "INSERT INTO budget_holds(action_id,bucket,amount,expires) VALUES (?,?,?,?)"
@@ -69,7 +73,7 @@ def _budget_query(limits, now, pg):
             where += " AND timestamp>=?"
             args.append(datetime.datetime.fromtimestamp(midnight, datetime.timezone.utc) if pg else midnight)
         parts.append(f"""SELECT {position} AS ordinal, {ceiling} AS cap,
-            (SELECT COALESCE(SUM(cost_usd),0) FROM llm_calls WHERE {where}) AS spent,
+            (SELECT COALESCE(SUM({BUDGET_COST}),0) FROM llm_calls WHERE {where}) AS spent,
             (SELECT COALESCE(SUM(h.amount),0) FROM budget_holds h WHERE h.bucket=? AND h.expires>?
              AND NOT EXISTS (SELECT 1 FROM llm_calls c WHERE c.action_id=h.action_id)) AS held""")
         args.extend([bucket, now])

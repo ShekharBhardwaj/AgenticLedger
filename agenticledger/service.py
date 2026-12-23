@@ -90,17 +90,17 @@ def _port() -> int:
 def _child_env() -> dict:
     """Environment for the spawned proxy.
 
-    The proxy's own default DSN is relative (sqlite:///agenticledger.db),
-    so a background service inheriting the caller's cwd would put the
-    database wherever `start` happened to be run; restarting from another
-    directory then reads a fresh empty file and the old captures look
-    lost. If neither the environment nor the config file names a database,
-    pin it to an absolute path in STATE_DIR so the data lands in the same
-    place every time. Explicit AGENTICLEDGER_DSN and `serve` keep their
-    old behavior.
+    The database is settled here, once, as an absolute path: the shell's
+    AGENTICLEDGER_DSN, else the config file's db, else agenticledger.db in
+    the instance's state directory. The proxy and a later dashboard restart
+    then use the same file wherever `start` was run from. File provenance
+    travels along so a restart can pick up edits to the config file.
     """
     apply_config()  # the config file's db value, if any, is in os.environ now
     env = dict(os.environ)
+    db_note = config.take_db_note()
+    if db_note and not INSTANCE:  # an instance does not use the file's db
+        print(f"note: {db_note}", file=sys.stderr)
     # The child also reads TOML. Tell it which inherited values came from
     # that file so a dashboard restart can change or remove them.
     file_keys = config.applied_from_file.copy()
@@ -125,7 +125,7 @@ def _child_env() -> dict:
         default_db = PID_FILE.parent / "agenticledger.db"
         env["AGENTICLEDGER_DSN"] = f"sqlite:///{default_db}"
         stray = Path("agenticledger.db")
-        if stray.is_file():
+        if stray.is_file() and stray.resolve() != default_db.resolve():
             print(
                 f"note: found {stray.resolve()} but the background service no longer "
                 f"uses it; data goes to {default_db}. To keep the old file, set "
@@ -228,6 +228,8 @@ def start() -> int:
     with open(LOG_FILE, "ab") as log:
         # The child inherits the fd; closing our handle after spawn is fine.
         env = _child_env()
+        if not INSTANCE:
+            config.record_database(env["AGENTICLEDGER_DSN"])
         proc = subprocess.Popen([sys.executable, "-m", "agenticledger.proxy"],
                                 stdout=log, env=env, **kwargs)
     PID_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -257,6 +259,12 @@ def start() -> int:
             print(f"Agentic Ledger v{health.get('version', '?')} running in the background "
                   f"(pid {proc.pid})")
             print(f"  dashboard: http://localhost:{port}/app")
+            if health.get("local_only"):
+                print("  listening: this machine only. To let other machines reach it:")
+                print(f"             {config.OPEN_TO_NETWORK}, then restart")
+            elif "local_only" in health:
+                print("  listening: open to the network")
+            print(f"  database:  {config.database_label(env['AGENTICLEDGER_DSN'])}")
             print(f"  logs:      agenticledger logs   ({LOG_FILE})")
             print( "  stop:      agenticledger stop" + (f" --name {INSTANCE}" if INSTANCE else ""))
             return 0
@@ -302,6 +310,21 @@ def _lan_ip() -> Optional[str]:
 
 SHARE_PID_FILE = STATE_DIR / "share.pid"
 SHARE_LOG_FILE = STATE_DIR / "share.log"
+
+def local_only_note() -> str:
+    """What to tell someone who wants another device to reach a ledger
+    that is listening on this machine only. One wording for the terminal,
+    the pairing API and the dashboard."""
+    # The CLI knows the instance it was asked for. The proxy process only
+    # carries its own name in the environment.
+    name = INSTANCE or os.environ.get("AGENTICLEDGER_INSTANCE") or ""
+    named = f" --name {name}" if name else ""
+    return ("The ledger is listening on this machine only, so a same-network link "
+            "would not open on another device. To open the ledger to your network, "
+            f"run `{config.OPEN_TO_NETWORK}` and then "
+            f"`agenticledger stop{named} && agenticledger start{named}`. Other devices "
+            f"still need the pairing key. Or run `agenticledger share{named}` for a private "
+            "https link that works without opening the ledger to the network.")
 
 
 def _share_stop() -> int:
@@ -375,9 +398,12 @@ def share(stop: bool = False, wifi: bool = False, rotate: bool = False) -> int:
     port = effective_port()
 
     if wifi:
+        if (_health(port) or {}).get("local_only"):
+            print(local_only_note())
+            return 1
         ip = _lan_ip()
         if not ip:
-            print("No network address found — is this machine online?")
+            print("No network address found. Is this machine online?")
             return 1
         # Direct-LAN https (#118): when the running service has the https
         # listener, the pairing link uses it. Self-signed, so the phone
@@ -489,7 +515,7 @@ def status() -> int:
     except Exception:
         ready = "?"
     print(f"Running (pid {pid}) — v{health.get('version', '?')} on port {port}, "
-          f"store {ready}")
+          f"database {ready}")
     print(f"  dashboard: http://localhost:{port}/app")
     if health.get("bedrock"):
         print(f"  bedrock:   {health['bedrock']}")

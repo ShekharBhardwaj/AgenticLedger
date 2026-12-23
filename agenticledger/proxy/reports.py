@@ -79,6 +79,8 @@ def build_report(
     totals = {
         "unpriced_calls": sum(int(r.get("unpriced_calls") or 0) for r in daily),
         "total_cost_usd": sum(float(r.get("cost_usd") or 0) for r in daily),
+        # The part of the total that is estimated (calls with no reported usage).
+        "estimated_cost_usd": sum(float(r.get("estimated_cost_usd") or 0) for r in daily),
         "call_count": sum(int(r.get("call_count") or 0) for r in daily),
         "error_calls": sum(int(r.get("error_calls") or 0) for r in daily),
         "blocked_calls": sum(int(r.get("blocked_calls") or 0) for r in daily),
@@ -103,7 +105,8 @@ def digest_text(report: dict[str, Any], hours: int = 24) -> str:
         if missing and missing == row["call_count"]:
             return f"unpriced ({missing} calls)"
         cost = row.get("total_cost_usd", row.get("cost_usd")) or 0
-        return f"${cost:.2f}" + (f" + {missing} unpriced" if missing else "")
+        return (f"${cost:.2f}" + (" (includes estimate)" if row.get("estimated_cost_usd") else "")
+                + (f" + {missing} unpriced" if missing else ""))
 
     t = report["totals"]
     lines = [

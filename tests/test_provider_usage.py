@@ -158,3 +158,18 @@ def test_priced_writes_do_not_double_charge_openai_input(monkeypatch):
     pricing._load_overrides()
     assert pricing.compute_cost("write-priced", 1000, 20, 100, 200, "openai") == (
         700 + 100 * 0.1 + 200 * 1.25 + 20 * 2) / 1e6
+
+
+def test_claude_cache_on_openai_wire_uses_model_rates_and_inclusive_totals():
+    model = "gateway/anthropic/claude-sonnet-4"
+    usage = {"prompt_tokens": 5580, "completion_tokens": 55,
+             "prompt_tokens_details": {"cached_tokens": 4000, "cache_write_tokens": 1500},
+             "cache_creation": {"ephemeral_1h_input_tokens": 1000}}
+    body = {"choices": [], "model": model, "usage": usage}
+    req = normalize_request({"model": model, "messages": []}, "v1/chat/completions")
+    for resp in (normalize_response(body, 1, model), reconstruct_from_sse(_stream(body), 1, model)):
+        assert resp.cost_usd == pytest.approx(MESSAGES_COST)
+        evidence = pricing.price_evidence(req, resp)
+        assert evidence["rates"]["cache_read"] == pytest.approx(0.30)
+        assert evidence["rates"]["cache_write"] == 3.75
+        assert evidence["rates"]["cache_write_1h"] == 6

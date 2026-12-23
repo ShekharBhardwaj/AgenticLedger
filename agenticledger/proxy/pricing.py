@@ -26,6 +26,7 @@ OpenAI bills cached prompt tokens at 0.5x the input rate (reported as a
 import json
 import logging
 import os
+import re
 from typing import Optional
 
 from ..pricing_update import valid_rate, validate_pack
@@ -146,10 +147,27 @@ _unpriced_warned: set[str] = set()
 _SOURCE_PRIORITY = {"builtin": 0, "user_pack": 1, "override": 2}
 
 
-def _pattern(model_id: str) -> Optional[str]:
-    """Match complete model names within gateway IDs and dated snapshots.
+# What may follow a known name without changing its price: dated
+# snapshots and version stamps (-2025-10-06, -20250929, @20250929, -0613,
+# -001, -v2, -v1:0) and -latest, @latest or :latest. Dots are already
+# dashes when this runs.
+_STAMPS = r"(?:-\d{4}-\d{2}-\d{2}|[-@]\d{8}|[-@]\d{3,4}|-v\d+(?::\d+)?|[-@:]latest)*"
+_SAME_PRICE_TAIL = re.compile(_STAMPS)
+# A name the user priced themselves also covers its tags, the way local
+# runners write them (llama3.2:3b, qwen2.5-coder:7b-instruct): the user
+# named the family on purpose. Packs do not get this: a gateway tag such
+# as :free or :extended can be a different price.
+_OVERRIDE_TAIL = re.compile(_STAMPS + r"(?::[a-z0-9][a-z0-9_-]*)?")
 
-    Require boundaries so a deployment like foo3 is not billed as o3.
+
+def _pattern(model_id: str) -> Optional[str]:
+    """Match a known model name inside a gateway ID or dated snapshot.
+
+    A letter or digit touching the front prevents a match, so foo3 is not
+    billed as o3. After the name only a snapshot or version stamp may
+    follow: any other ending is a different tier, modality or minor
+    version (gpt-5-codex, gpt-5.5) and stays unpriced instead of
+    inheriting the base price. A user override also covers a :tag.
     Equivalent dotted/dashed spellings prefer the higher-precedence source.
     """
     model = (model_id or "").lower().replace(".", "-")
@@ -161,9 +179,9 @@ def _pattern(model_id: str) -> Optional[str]:
         alias = pattern.replace(".", "-")
         start = model.find(alias)
         while start >= 0:
-            end = start + len(alias)
+            tail = _OVERRIDE_TAIL if _SOURCES.get(pattern) == "override" else _SAME_PRICE_TAIL
             if ((start == 0 or not model[start - 1].isalnum())
-                    and (end == len(model) or not model[end].isalnum())):
+                    and tail.fullmatch(model, start + len(alias))):
                 priority = (len(pattern), _SOURCE_PRIORITY.get(_SOURCES.get(pattern), 2))
                 if priority > rank:
                     best, rank = pattern, priority
@@ -178,7 +196,9 @@ def _convention(provider: str) -> str:
 
 def _rates(pattern: str, provider: str) -> dict[str, float]:
     input_rate, output_rate = _PRICES[pattern]
-    convention = _convention(provider)
+    # A Claude model may arrive in an OpenAI envelope. The model sets
+    # prices, while _at_rates uses the wire to interpret token totals.
+    convention = "anthropic" if "claude-" in pattern else _convention(provider)
     read, write = _CACHE_PRICES.get(pattern, (None, None))
     if read is None:
         read = input_rate * _CACHE_READ_MULT[convention]

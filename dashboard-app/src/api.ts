@@ -252,6 +252,9 @@ export interface ShareInfo {
   keyed: boolean;
   wifi_url: string | null;
   tunnel_url: string | null;
+  /** Set when the ledger listens on this machine only: why there is no
+   *  same-network link, and the command that opens it to the network. */
+  local_only?: string | null;
 }
 
 export function shareInfo(): Promise<ShareInfo> {
@@ -457,6 +460,7 @@ export interface Run {
   started_at: string;
   last_call_at: string;
   total_cost_usd: number | null;
+  estimated_cost_usd?: number | null;
   unpriced_calls?: number;
   total_tokens_in: number;
   total_tokens_out: number;
@@ -500,6 +504,7 @@ export interface RunCall {
   cache_read_tokens: number | null;
   cache_write_tokens: number | null;
   cost_usd: number | null;
+  budget_estimate_usd?: number | null;
   latency_ms: number | null;
   stop_reason: string | null;
   status_code: number | null;
@@ -557,6 +562,7 @@ export interface Step {
   agent_id: string | null;
   model: string | null;
   cost_usd: number | null;
+  budget_estimate_usd?: number | null;
   tokens_in: number | null;
   tokens_out: number | null;
   input: string | null;
@@ -576,6 +582,7 @@ export interface StepSummary {
   duration_ms: number;
   placed_by_time: number;
   cost_usd: number | null;
+  estimated_cost_usd?: number | null;
   unpriced_calls?: number;
 }
 
@@ -594,6 +601,7 @@ export interface Iteration {
   started_at: string;
   last_call_at: string;
   cost_usd: number | null;
+  estimated_cost_usd?: number | null;
   unpriced_calls?: number;
   tokens_in: number;
   tokens_out: number;
@@ -616,6 +624,7 @@ export interface Session {
   total_tokens_in: number | null;
   total_tokens_out: number | null;
   total_cost_usd: number | null;
+  estimated_cost_usd?: number | null;
   unpriced_calls?: number;
   model_id: string | null;
   agent_name: string | null;
@@ -653,6 +662,7 @@ export interface Call {
   cache_write_tokens: number | null;
   latency_ms: number | null;
   cost_usd: number | null;
+  budget_estimate_usd?: number | null;
   status_code: number | null;
   error_detail: string | null;
   agent_name: string | null;
@@ -706,6 +716,7 @@ export interface LiveCall {
   model_id: string | null;
   provider: string | null;
   cost_usd: number | null;
+  budget_estimate_usd?: number | null;
   tokens_in: number | null;
   tokens_out: number | null;
   latency_ms: number;

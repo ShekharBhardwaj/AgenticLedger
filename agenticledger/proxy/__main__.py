@@ -20,11 +20,9 @@ Reads config from environment variables:
     AGENTICLEDGER_BILLING_KEY          Separate key for signing usage statements
     AGENTICLEDGER_MANAGED_GATEWAY      JSON managed provider, guardrail and trial configuration
     AGENTICLEDGER_GATEWAY              JSON routing rules and optional local semantic cache
-    AGENTICLEDGER_DSN                   Database URL (default: sqlite:///agenticledger.db,
-                                      relative to the cwd; `agenticledger start` defaults to
-                                      ~/.agenticledger/agenticledger.db instead)
+    AGENTICLEDGER_DSN                   Database URL (default: ~/.agenticledger/agenticledger.db)
     AGENTICLEDGER_TENANT                Opt into isolated PostgreSQL active/standby mode
-    AGENTICLEDGER_HOST                  Bind host (default: 0.0.0.0)
+    AGENTICLEDGER_HOST                  Bind host (default: 127.0.0.1)
     AGENTICLEDGER_PORT                  Bind port (default: 8000)
     AGENTICLEDGER_API_KEY               Master admin key; protects dashboard/API/management
                                       endpoints and bootstraps scoped API tokens (default: none)
@@ -64,6 +62,11 @@ Reads config from environment variables:
                                       latency to the call; eventually consistent (default: off)
     AGENTICLEDGER_CAPTURE_QUEUE_MAX     Max queued captures before shedding load (default: 10000)
     AGENTICLEDGER_RELAY_MAX_BYTES       Max request and stream capture size (default: 33554432)
+    AGENTICLEDGER_STREAM_USAGE          on (default) | keep | off: ask for token usage on streamed
+                                      chat calls that do not say either way. on keeps the extra
+                                      usage event out of the client's stream; keep relays it (for
+                                      an upstream that sends it whether asked or not). An upstream
+                                      that turns the request down gets the client's own request
 
   Data governance (applies to the stored copy only; the agent's response is untouched):
     AGENTICLEDGER_CAPTURE_LEVEL         full (default) | metadata (drop prompts/responses, keep metrics)
@@ -157,15 +160,16 @@ import sys
 
 import uvicorn
 
-from ..config import apply_config
+from ..config import OPEN_TO_NETWORK, apply_config, database_dsn, database_label
 from .alerts import AlertConfig
-from .auth import secret_env
+from .auth import bind_is_local, secret_env
 from .cluster import serve
 from .listeners import install_log_filters, serve_both
 from .notify import NotifyConfig
 from .oidc import OIDCConfig, parse_role_map, parse_scope_map
 from .otel import init_otel
 from .policy import Policy
+from .providers.openai import stream_usage_mode
 from .ratelimit import RateLimitConfig
 from .redact import build_redactor
 
@@ -212,8 +216,8 @@ if _otel_endpoint:
 _upstream_env = os.environ.get("AGENTICLEDGER_UPSTREAM_URL", "").strip()
 upstream_auto = not _upstream_env
 upstream_url  = _upstream_env or "https://api.openai.com"
-dsn          = os.environ.get("AGENTICLEDGER_DSN", "sqlite:///agenticledger.db")
-host         = os.environ.get("AGENTICLEDGER_HOST", "0.0.0.0")
+dsn          = database_dsn()
+host         = os.environ.get("AGENTICLEDGER_HOST", "").strip() or "127.0.0.1"
 port         = int(os.environ.get("AGENTICLEDGER_PORT", "8000"))
 
 tenant = os.environ.get("AGENTICLEDGER_TENANT")
@@ -229,6 +233,7 @@ app = serve(
     governance_config=os.environ.get("AGENTICLEDGER_GOVERNANCE") or None,
     agent_config=os.environ.get("AGENTICLEDGER_AGENTS") or None,
     billing_config=os.environ.get("AGENTICLEDGER_BILLING") or None,
+    listen_host=host,
     bedrock_gateway_url=os.environ.get("AGENTICLEDGER_BEDROCK_GATEWAY_URL") or None,
     telemetry_calls=os.environ.get("AGENTICLEDGER_TELEMETRY_CALLS", "").lower() in ("1", "true", "yes", "on"),
     budget_session=_float_env("AGENTICLEDGER_BUDGET_SESSION"),
@@ -279,6 +284,7 @@ app = serve(
     async_capture=os.environ.get("AGENTICLEDGER_ASYNC_CAPTURE", "").lower() in ("1", "true", "yes", "on"),
     capture_queue_max=int(os.environ.get("AGENTICLEDGER_CAPTURE_QUEUE_MAX", "10000")),
     relay_max_bytes=int(os.environ.get("AGENTICLEDGER_RELAY_MAX_BYTES", "33554432")),
+    stream_usage=stream_usage_mode(os.environ.get("AGENTICLEDGER_STREAM_USAGE")),
     capture_level=os.environ.get("AGENTICLEDGER_CAPTURE_LEVEL", "full"),
     redactor=build_redactor(
         os.environ.get("AGENTICLEDGER_REDACT", ""),
@@ -321,17 +327,34 @@ print(
     + ("by call format (anthropic → api.anthropic.com, openai → api.openai.com)"
        if upstream_auto else "configured upstream") + " - "
     f"dashboard: http://{'localhost' if host == '0.0.0.0' else host}:{port}"
-    + (f" - config: {_config_path}" if _config_path else ""),
+    + (f" - config: {_config_path}" if _config_path else "")
+    + f" - database: {database_label(dsn)}",
     file=sys.stderr,
     flush=True,
 )
+# Say where it is listening. The default used to be every network
+# interface; someone whose agents or phone reached the ledger from another
+# machine needs to see why they no longer can, and the fix.
+if bind_is_local(host):
+    print(
+        f"  listening on this machine only ({host}:{port}). Other machines cannot "
+        f"connect. To open it to your network: {OPEN_TO_NETWORK}, then restart.",
+        file=sys.stderr, flush=True,
+    )
+else:
+    print(
+        f"  listening on {host}:{port}, reachable from other machines. They need the "
+        "pairing key or your API key for the dashboard.",
+        file=sys.stderr, flush=True,
+    )
 
 _logger = logging.getLogger("agenticledger")
 if not secret_env("AGENTICLEDGER_INGEST_KEY"):
     _logger.warning(
-        "AGENTICLEDGER_INGEST_KEY is not set: the proxy will forward requests from "
-        "ANYONE who can reach it (open relay). Set it to require x-agenticledger-ingest-key "
-        "before exposing the proxy beyond localhost."
+        "AGENTICLEDGER_INGEST_KEY is not set. The general relay is open to anyone who can "
+        "reach it. Bedrock calls the ledger signs itself need an ingest key or team card "
+        "unless they come from this machine. Configure an ingest key before exposing the "
+        "proxy beyond localhost."
     )
 if not secret_env("AGENTICLEDGER_API_KEY"):
     _logger.info(
@@ -352,7 +375,8 @@ if os.environ.get("AGENTICLEDGER_TLS", "").lower() in ("1", "true", "auto"):
 
     tls_port = int(os.environ.get("AGENTICLEDGER_TLS_PORT", "8443"))
     cert, key = ensure_cert(_Path.home() / ".agenticledger", _lan_ip())
-    print(f"  https (dashboard, self-signed): https://localhost:{tls_port}/app",
+    print(f"  https (dashboard, self-signed): https://localhost:{tls_port}/app"
+          + (" (this machine only, like the main port)" if bind_is_local(host) else ""),
           file=sys.stderr, flush=True)
 
     asyncio.run(serve_both(app, host, port, tls_port, cert, key))

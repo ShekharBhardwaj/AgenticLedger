@@ -117,7 +117,7 @@ async def test_stream_tasks_drain_before_erase_and_shutdown(tmp_path, async_capt
         settled.append(job)
 
     async with app.router.lifespan_context(app):
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
             _spawn_capture(app, finish, "before-erase", "1")
             await client.delete("/api/users/absent")
             assert settled == ["before-erase"]

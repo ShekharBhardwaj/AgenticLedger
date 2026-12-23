@@ -48,6 +48,13 @@ holding us to it.
   `agenticledger pricing reprice` gives them a cost from the new rate. Budgets cannot count such a call either,
   so by default it passes uncounted; set `AGENTICLEDGER_BUDGET_UNPRICED=refuse`
   to turn it away while any budget applies.
+- **Calls with no usage reported.** A priced model can still answer without
+  token counts, for example a stream that ends early. The recorded cost stays
+  unknown. When a budget or run ceiling applies, the ledger stores an estimate
+  from the request and the text that came back, and counts it. Totals that
+  contain such estimates say "includes estimate" and carry the estimated
+  part as `estimated_cost_usd`. Details are in
+  [pricing](pricing.md#when-no-usage-comes-back).
 - **Introductory and negotiated rates.** Packs carry list prices, with
   dated notes where a rate is temporary. Private rates belong in
   `AGENTICLEDGER_PRICING` overrides.

@@ -81,12 +81,17 @@ from .auth import (
     ROLE_INGEST,
     ROLE_VIEWER,
     Principal,
+    bind_is_local,
+    browser_origin_allowed,
     client_is_local,
+    from_browser,
     generate_token,
     hash_token,
+    host_names_this_machine,
     load_or_create_pairing_key,
     role_satisfies,
     secret_env,
+    site_key,
     valid_role,
 )
 from .bedrock_auth import BedrockSigner
@@ -133,6 +138,7 @@ from .otlp_ingest import extract_tool_events as extract_otlp_tool_events
 from .platform_admin import Platform
 from .policy import LIST_FIELDS, Policy, check_policies, parse_list, refusal_type
 from .pricing import infer_provider
+from .providers.openai import UsageChunkFilter, stream_usage_mode, with_stream_usage
 from .ratelimit import RateLimitConfig, RateLimiter
 from .redact import (
     Redactor,
@@ -159,6 +165,7 @@ from .reservations import (
     Reservation,
     ReservationLedger,
     estimate_call_cost,
+    estimate_missing_usage_cost,
     release_reservation,
 )
 from .steps import build_steps
@@ -229,6 +236,7 @@ class _CaptureJob:
     # real cost is recorded, or on drop. None when no wall applied.
     reservation: Optional[Reservation] = None
     completed: bool = False
+    budget_estimate_usd: Optional[float] = None
 
 
 def _extract_token(carrier) -> Optional[str]:
@@ -244,6 +252,8 @@ def _extract_token(carrier) -> Optional[str]:
 # headers; the one place a browser cannot set a header, the websocket
 # handshake, uses a short-lived single-use ticket minted over a header.
 _QUERY_KEY_PARAMS = ("api_key", "token")
+# Headers a caller's own provider key travels in.
+_CALLER_KEY_HEADERS = ("authorization", "x-api-key", "api-key", "x-goog-api-key")
 _READY_TIMEOUT = 2.0
 _WS_TICKET_TTL = 60.0
 _WS_TICKET_MAX = 1000
@@ -362,7 +372,9 @@ def create_app(
     dsn: str,
     upstream_auto: bool = False,   # no upstream configured: route by wire format
     bedrock_gateway_url: Optional[str] = None,   # a company gateway that does Bedrock's auth itself
+    listen_host: Optional[str] = None,   # the address the server is bound to, when the launcher knows it
     telemetry_calls: bool = False,   # record Claude Code's api_request telemetry as calls
+    stream_usage=True,   # on | keep | off: ask for usage on streamed chat calls that do not say either way
     budget_session: Optional[float] = None,
     budget_agent: Optional[float] = None,
     budget_daily: Optional[float] = None,
@@ -680,6 +692,14 @@ def create_app(
     # silent data loss is observable instead of invisible. Surfaced via /readyz.
     app.state.capture_dropped = 0
     app.state.capture_truncated = 0
+    stream_usage = stream_usage_mode(stream_usage)
+    app.state.stream_usage = stream_usage
+    # Upstreams that turned down a request carrying the usage option and then
+    # accepted the client's own body. Later calls go to them unchanged.
+    app.state.stream_usage_refused = set()
+    # Upstreams that answered a request carrying the option with success.
+    # A later 4xx from them is about the request itself and is not resent.
+    app.state.stream_usage_accepted = set()
     app.state.capture_persisted = 0
     app.state.refusals = {}
     app.state.calls_stopped = None
@@ -740,6 +760,15 @@ def create_app(
                 and job.resp.stop_reason != "count_tokens"):
             loop_fields["billing"] = platform.meter(1)
         tool_executions = loop_fields.pop("tool_executions", [])
+        # A call that succeeded with no usage reported has no cost to record.
+        # Book an estimate from what was sent and what came back, so it still
+        # counts toward the walls it passed. Sized before the capture policy
+        # can drop the text.
+        if (job.budget_estimate_usd is None and job.status_code == 200
+                and job.resp.cost_usd is None and job.reservation is not None
+                and job.reservation.amount > 0):
+            job.budget_estimate_usd = estimate_missing_usage_cost(
+                job.req, job.resp, job.reservation.amount)
         apply_capture_policy(job.req, job.resp, _capture_level, _redactor)
         job.error_detail = captured_error(job.error_detail, _capture_level, _redactor)
         # Tool arguments are prompt-shaped content and follow the same policy
@@ -752,6 +781,7 @@ def create_app(
         await store.save(
             job.action_id, job.req, job.resp,
             status_code=job.status_code, error_detail=job.error_detail,
+            budget_estimate_usd=job.budget_estimate_usd,
             **{**job.meta, **loop_fields},
         )
         if tool_executions:
@@ -763,7 +793,7 @@ def create_app(
         # path, and say something BEFORE the wall (80%), not only at it.
         if _tick_run and _tick_run in app.state.run_ceilings:
             if seeded and app.state.run_spend.get(_tick_run) is meter:
-                meter.total += float(job.resp.cost_usd or 0)
+                meter.total += float(job.resp.cost_usd or job.budget_estimate_usd or 0)
                 spent = meter.total
             else:
                 # A seed racing the save may already include this call.
@@ -780,7 +810,8 @@ def create_app(
                         "spent_usd": round(spent, 4),
                         "ceiling_usd": ceiling,
                         "message": (f"run '{_tick_run}' has spent ${spent:.2f} "
-                                    f"of its ${ceiling:.2f} ceiling"),
+                                    f"of its ${ceiling:.2f} ceiling"
+                                    + await _estimate_note(store, 0.0, "run", _tick_run, digits=2)),
                     }, key=f"run_ceiling_approaching:{_tick_run}", dedupe_seconds=86400)
         # The real cost is recorded and the run meter ticked: the estimate
         # has done its job. Releasing only now means no instant exists in
@@ -805,6 +836,7 @@ def create_app(
                 "model_id": job.req.model_id,
                 "provider": job.req.provider,
                 "cost_usd": job.resp.cost_usd,
+                "budget_estimate_usd": job.budget_estimate_usd,
                 "tokens_in": job.resp.tokens_in,
                 "tokens_out": job.resp.tokens_out,
                 "latency_ms": round(job.resp.latency_ms or 0, 1),
@@ -922,6 +954,8 @@ def create_app(
         what it cost. The same shape for complete, ended and failed."""
         missing = run.get("unpriced_calls") or 0
         cost = f"${(run.get('total_cost_usd') or 0):.2f}"
+        if run.get("estimated_cost_usd"):
+            cost += f" (includes estimate ${run['estimated_cost_usd']:.2f})"
         if missing:
             cost = ("unpriced" if missing == run["call_count"]
                     else f"{cost} plus {missing} unpriced calls")
@@ -1064,10 +1098,12 @@ def create_app(
     # The remote guard: with no configured key, LOOPBACK callers keep the
     # zero-config open dashboard, but a caller from any other machine must
     # present the auto-generated pairing key (`agenticledger remote` prints the
-    # pairing link). The default bind is 0.0.0.0, so without this the default
-    # install is an open book to the whole network.
+    # pairing link). This applies even behind tunnels and on explicit LAN binds.
     _pairing_key = None if _auth_enabled else load_or_create_pairing_key(
         Path.home() / ".agenticledger" / "pairing.key")
+    # Bound to loopback: no other device can connect, so no same-network
+    # link is ever handed out (it would be a dead link).
+    _local_only = bool(listen_host) and bind_is_local(listen_host)
 
     def _effective_client_host(carrier) -> Optional[str]:
         """Forwarding metadata may narrow local trust, never grant it."""
@@ -1075,26 +1111,85 @@ def create_app(
         peer = client.host if client else None
         if not client_is_local(peer):
             return peer
-        for field in ("cf-connecting-ip", "x-forwarded-for"):
+        if "forwarded" in carrier.headers:
+            return "unknown"   # only a proxy adds it; the real caller is elsewhere
+        for field in ("cf-connecting-ip", "x-forwarded-for", "x-real-ip"):
             for value in carrier.headers.getlist(field):
                 for hop in value.split(","):
                     address = hop.strip()
-                    if not address or address == "testclient":
+                    if not address:
                         return "unknown"
                     if not client_is_local(address):
                         return address
         return peer
 
+    def _trusted_local(carrier) -> bool:
+        """The one definition of a trusted local caller, used wherever the
+        ledger gives something without a key (the open dashboard, its live
+        socket, pairing info) or lends a credential it holds (Bedrock
+        signing). All three must hold:
+
+        * the connection comes from this machine (loopback peer);
+        * no forwarding header says the real caller is somewhere else;
+        * the Host header names this machine by a loopback name.
+
+        The third closes DNS rebinding (a web page whose name is pointed at
+        127.0.0.1 after it loads) and a reverse proxy on this machine that
+        passes the visitor's Host through. Both arrive from loopback under a
+        name that is not this machine's, and both need a key like any
+        remote caller. curl, SDKs, hooks and MCP clients pointed at
+        localhost or 127.0.0.1 send a loopback Host and are unaffected.
+
+        Known limit: a proxy on this machine that adds no forwarding header
+        and hands over a loopback Host (it rewrites Host, or the visitor
+        sent "Host: localhost") cannot be told from a local program. Only a
+        forwarding header from the proxy or a configured API key closes
+        that; docs/deployment.md says so."""
+        peer = _effective_client_host(carrier)
+        if not peer or not client_is_local(peer):
+            return False
+        hosts = carrier.headers.getlist("host")
+        return (len(hosts) == 1
+                and all(host_names_this_machine(h)
+                        for h in hosts + carrier.headers.getlist("x-forwarded-host")))
+
+    _ws_refusals_logged: set = set()
+
+    def _own_sites(carrier) -> set:
+        """Every address a browser can have loaded this ledger's pages
+        from, derived the way sign-in derives its public address: the
+        configured public URL, what a proxy in front forwards
+        (X-Forwarded-Proto and X-Forwarded-Host), and the request itself."""
+        headers = carrier.headers
+        scheme = {"ws": "http", "wss": "https"}.get(carrier.url.scheme, carrier.url.scheme)
+        proto = (headers.get("x-forwarded-proto") or scheme).split(",")[0].strip().lower()
+        sites = {site_key(f"{proto}://{host.split(',')[0].strip()}")
+                 for host in (headers.get("x-forwarded-host"), headers.get("host")) if host}
+        for public in (oidc_config and oidc_config.public_url,
+                       notify_config and notify_config.public_url):
+            if public:
+                sites.add(site_key(public))
+        sites.discard(None)
+        return sites
+
+    def _same_site_browser(carrier) -> bool:
+        return browser_origin_allowed(carrier.headers, _own_sites(carrier))
+
     def _open_access_allowed(carrier) -> bool:
         """May this credential-less carrier use the open (no-key) dashboard?
 
-        The caller's address is the forwarded client when a proxy in front
-        says so (cloudflared, tailscale serve, nginx all deliver visitors
-        FROM loopback — without this, `agenticledger share` would hand every
-        stranger the trusted-local dashboard). Spoofing these headers can
-        only make a caller look MORE remote, never local, so it fails safe.
+        A browser page from another site is refused outright. A trusted
+        local caller is let in. Everyone else, which includes visitors that
+        cloudflared, tailscale serve or nginx deliver FROM loopback, must
+        present the pairing key.
         """
-        if client_is_local(_effective_client_host(carrier)):
+        if not _same_site_browser(carrier):
+            raise HTTPException(
+                403, "Refused: this request came from a web page on another site. "
+                     "If the dashboard sits behind a reverse proxy, the proxy must "
+                     "pass the Host header through unchanged, port included "
+                     "(nginx: $http_host, not $host).")
+        if _trusted_local(carrier):
             return True
         if _pairing_key is None:
             return False
@@ -1103,6 +1198,36 @@ def create_app(
             _extract_token(carrier),
         )
         return any(c and secrets.compare_digest(c, _pairing_key) for c in candidates)
+
+    def _forged_browser_write(request: Request, own_key: bool = False) -> bool:
+        """True when a web page other than the ledger's own is trying to
+        write a record without a key. Clients that are not browsers send no
+        browser headers and are never refused here.
+
+        Two kinds of page are refused. A page on another site: a browser
+        lets it send only a bare request, so one that carries the caller's
+        own provider key (``own_key``) is a desktop app with a page-like
+        Origin, not a hostile page, and passes. And a rebinding page, which
+        looks same-site but reaches the ledger straight over loopback under
+        a name that is not this machine's."""
+        if not from_browser(request.headers):
+            return False
+        if not _same_site_browser(request):
+            # A web page's Origin is http(s), or "null" when sandboxed, and
+            # a page cannot choose it. An extension or a desktop webview
+            # (chrome-extension://, vscode-webview://, tauri://) is a
+            # program the user installed, and a keyless local model gives
+            # it no key to send.
+            origins = request.headers.getlist("origin")
+            app_like = bool(origins) and all(
+                "://" in o and o.split("://", 1)[0].lower() not in ("http", "https") for o in origins)
+            return not (own_key or app_like)
+        peer = _effective_client_host(request)
+        return bool(peer) and client_is_local(peer) and not _trusted_local(request)
+
+    _FORGED_WRITE = {"error": {
+        "type": "permission_error",
+        "message": "Refused: a web page on another site cannot write to this ledger."}}
 
     def _public_base(request) -> str:
         """Where a browser reaches this ledger: the operator's public URL,
@@ -1307,6 +1432,7 @@ def create_app(
         else:
             bedrock = "off — no AWS credentials in the service's environment"
         return JSONResponse({"status": "ok", "version": _version, "bedrock": bedrock,
+                             **({"local_only": _local_only} if listen_host else {}),
                              **({"role": "active"} if leader else {}),
                              **({"demo_dataset": app.state.demo_dataset}
                                 if getattr(app.state, "demo_dataset", None) else {}),
@@ -1627,6 +1753,25 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             await websocket.close(code=1008, reason="key in URL not accepted")
             return
         ticketed, ticket_principal = _redeem_ws_ticket(websocket.query_params.get("ticket"))
+        # With a configured key and no browser sign-in, a ticket can only
+        # come from a request that presented the key, which no other site's
+        # page can do. The page's address then proves nothing more, and a
+        # proxy that rewrites Host must not cost such a dashboard its live
+        # updates. Everywhere else the browser sends its credential by
+        # itself (loopback trust, the sign-in cookie), so the page must be
+        # the ledger's own.
+        key_ticket = ticketed and bool(_api_key) and _oidc is None
+        if not key_ticket and not _same_site_browser(websocket):
+            seen = (websocket.headers.get("origin"), websocket.headers.get("host"))
+            if seen not in _ws_refusals_logged and len(_ws_refusals_logged) < 32:
+                _ws_refusals_logged.add(seen)
+                logger.warning(
+                    "Live updates refused: the page at %s does not match the address this "
+                    "ledger was reached at (Host %s). If the dashboard sits behind a reverse "
+                    "proxy, pass the Host header through or set AGENTICLEDGER_PUBLIC_URL to "
+                    "the dashboard's address.", *(str(v).replace("\n", " ")[:200] for v in seen))
+            await websocket.close(code=1008, reason="cross-origin socket refused")
+            return
         if not _auth_enabled and not (ticketed or _open_access_allowed(websocket)):
             await websocket.close(code=4401)
             return
@@ -1685,6 +1830,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             "cache_read_tokens": c.get("cache_read_tokens"),
             "cache_write_tokens": c.get("cache_write_tokens"),
             "cost_usd": c.get("cost_usd"),
+            "budget_estimate_usd": c.get("budget_estimate_usd"),
             "latency_ms": c.get("latency_ms"),
             "stop_reason": c.get("stop_reason"),
             "status_code": c.get("status_code"),
@@ -1858,11 +2004,12 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                 continue
             agg = projects.setdefault(resolved, {
                 "project": resolved, "call_count": 0, "session_count": 0, "unpriced_calls": 0,
-                "cost_usd": 0.0, "error_count": 0, "blocked_count": 0})
+                "cost_usd": 0.0, "estimated_cost_usd": 0.0, "error_count": 0, "blocked_count": 0})
             agg["call_count"] += st["call_count"]
             agg["unpriced_calls"] += st["unpriced_calls"]
             agg["session_count"] += 1
             agg["cost_usd"] += float(st["cost_usd"] or 0)
+            agg["estimated_cost_usd"] += float(st.get("estimated_cost_usd") or 0)
             agg["error_count"] += int(st["error_count"] or 0)
             agg["blocked_count"] += int(st["blocked_count"] or 0)
         return ids, sorted(projects.values(), key=lambda p: -p["cost_usd"])
@@ -2318,6 +2465,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         "audit.stdout": ["true", "false"],
         "audit.enabled": ["true", "false"],
         "proxy.telemetry_calls": ["true", "false"],
+        "proxy.stream_usage": ["on", "keep", "off"],
     }
 
     def _config_target() -> "Path":
@@ -2510,6 +2658,19 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                     "choices": choices or _CHOICES.get(dotted or ""),
                     "secret": _is_secret_key(dotted)}
 
+        # A budget cannot count a call on a model with no price. Say how
+        # many there were today, where the budget settings are read.
+        unpriced_today = 0
+        with suppress(Exception):
+            _today = await request.app.state.store.get_report_aggregates(_today_start_ts())
+            unpriced_today = sum(int(r.get("unpriced_calls") or 0) for r in _today["daily"])
+        unpriced_note = ""
+        if unpriced_today:
+            unpriced_note = (f" Today {unpriced_today} call{'s' if unpriced_today != 1 else ''} "
+                             "on models with no price "
+                             f"{'were' if unpriced_today != 1 else 'was'} not counted toward any "
+                             "budget. Give the model a rate with AGENTICLEDGER_PRICING to count it.")
+
         try:
             from importlib.metadata import version as _v
             version = _v("agentic-ledger")
@@ -2626,8 +2787,20 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                 means="A model with no price in the packs is recorded with cost "
                       "unknown, never $0, and cannot be counted. allow lets it "
                       "through uncounted (the log names the model); refuse turns "
-                      "it away while any budget applies.",
+                      "it away while any budget applies." + unpriced_note,
                 key="[budgets] unpriced"),
+            row("Capture", "stream usage", stream_usage,
+                "AGENTICLEDGER_STREAM_USAGE",
+                means="A streamed chat call reports its token counts only when asked. "
+                      "On: when a client does not say either way, the ledger asks, "
+                      "and keeps the extra usage event out of the client's stream. "
+                      "If the upstream turns the request down, the ledger sends the "
+                      "client's own request once and stops asking that upstream. "
+                      "Keep: the ledger asks and relays the stream untouched, usage "
+                      "event included. Choose it when your upstream sends that event "
+                      "whether asked or not and your clients read it. "
+                      "Off: every request goes out exactly as sent.",
+                key="[proxy] stream_usage"),
             row("Capture", "telemetry calls", "on" if telemetry_calls else "off",
                 "AGENTICLEDGER_TELEMETRY_CALLS",
                 means="Record Claude Code's own api_request telemetry (sent to "
@@ -3492,7 +3665,11 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                         continue
                     spent = spending.get(row["team"], 0.0)
                     row["budget_daily"] = allowance
+                    # The same figure the team's wall compares, with the
+                    # estimated part named so the page can say so.
                     row["spent_today"] = round(spent, 4)
+                    row["spent_today_estimated_usd"] = round(
+                        await store.get_estimated_cost(day_start, "team", row["team"]), 4)
                     row["over_budget"] = spent >= allowance
         return JSONResponse(build_report(
             raw["daily"], raw["models"], raw["agents"], days, teams=teams, projects=projects))
@@ -3520,6 +3697,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             "cache_savings_usd", "error_calls", "blocked_calls",
             "p50_latency_ms", "p95_latency_ms", "p99_latency_ms",
             "unpriced_calls", "cache_write_1h_tokens", "reasoning_tokens",
+            "estimated_cost_usd",
         ])
         for m in raw["models"]:
             writer.writerow([
@@ -3538,6 +3716,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                 m.get("p95_latency_ms") if m.get("p95_latency_ms") is not None else "",
                 m.get("p99_latency_ms") if m.get("p99_latency_ms") is not None else "",
                 m.get("unpriced_calls"), m.get("cache_write_1h_tokens"), m.get("reasoning_tokens"),
+                m.get("estimated_cost_usd"),
             ])
 
         return Response(
@@ -3781,8 +3960,11 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                 pass
         return JSONResponse({
             "keyed": key is not None,
-            "wifi_url": f"http://{ip}:{port}{suffix}" if ip else None,
+            "wifi_url": f"http://{ip}:{port}{suffix}" if ip and not _local_only else None,
             "tunnel_url": tunnel,
+            # Why there is no same-network link, and the command that opens
+            # the ledger to the network. Null when a link can work.
+            "local_only": _svc.local_only_note() if _local_only else None,
         })
 
     @app.get("/api/share/qr.svg")
@@ -3819,7 +4001,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                     status_code=401,
                     detail="Remote access needs the key. On the machine running "
                            "the ledger: agenticledger share prints the pairing link.")
-            local = client_is_local(_effective_client_host(request))
+            local = _trusted_local(request)
             return JSONResponse({"auth": False, "role": ROLE_ADMIN,
                                  "source": "open" if local else "pairing-key",
                                  "name": None, "team": None, "dashboard": True})
@@ -4043,6 +4225,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                            "message": "Missing x-agenticledger-ingest-key."}},
                 status_code=401,
             )
+        if _forged_browser_write(request):
+            return JSONResponse(_FORGED_WRITE, status_code=403)
         return None
 
     def _otlp_ack(request: Request) -> Response:
@@ -4278,6 +4462,12 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                 }},
                 status_code=401,
             )
+        # A page on another site can only send a request with no key of any
+        # kind (a browser will not attach one across sites). Refuse it: the
+        # call would land in the record as if an agent had made it.
+        if not supplied_ingest and _forged_browser_write(
+                request, own_key=any(name in request.headers for name in _CALLER_KEY_HEADERS)):
+            return JSONResponse(_FORGED_WRITE, status_code=403)
 
         # Path-segment run attribution: /r/<run_id>/<iteration>/<real path>.
         # For clients that can only set a base URL and no custom headers —
@@ -4288,6 +4478,32 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             seg = path.split("/", 3)
             if len(seg) == 4 and seg[3]:
                 path_run_id, path_iteration, path = seg[1], seg[2], seg[3]
+
+        # The ledger signs direct Bedrock calls with its own AWS credentials.
+        # Lend them only to a trusted local caller or a validated ingest
+        # credential. Check after stripping /r/... and before parsing the
+        # body, including streaming and non-JSON requests. In gateway mode
+        # the ledger signs nothing, the caller's own headers travel, and no
+        # key is needed. With no AWS credentials the ledger has nothing
+        # to lend either, and the caller gets the message that says so.
+        # The answer is decided once, here, and holds for the whole request:
+        # credentials that appear while the body is still arriving are not
+        # lent to a caller who was not entitled when the request began.
+        _bedrock_not_lent = JSONResponse({"error": {
+            "type": "permission_error",
+            "message": "This ledger signs Bedrock calls with its own AWS credentials, "
+                       "so a caller that is not on the ledger's own machine needs an "
+                       "ingest key or team card (x-agenticledger-ingest-key)."}},
+            status_code=403)
+        bedrock_entitled = not (
+            _is_bedrock(path) and not supplied_ingest
+            and getattr(request.app.state, "client_bedrock_gateway", None) is None
+            and not (_same_site_browser(request) and _trusted_local(request)))
+        if not bedrock_entitled:
+            if getattr(request.app.state, "bedrock_signer", None) is None:
+                _retry_bedrock_signer(request.app)
+            if getattr(request.app.state, "bedrock_signer", None) is not None:
+                return _bedrock_not_lent
 
         # Enforce the actual byte count, including chunked uploads.
         payload = bytearray()
@@ -4514,7 +4730,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                     f"model '{_model}' has no price in the packs, so it cannot be "
                     "counted against a budget, and AGENTICLEDGER_BUDGET_UNPRICED is "
                     "refuse. Add a rate with AGENTICLEDGER_PRICING, or set allow.")
-            reservation = Reservation(_reservations, _estimate or 0.0)
+            reservation = Reservation(_reservations, max(_estimate or 0.0, 0.0))
             admission.callback(reservation.release)
         _stopped_run = meta.get("run_id")
         if (_stopped_run is None and is_llm_path and not is_count_tokens
@@ -4542,8 +4758,9 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                                                status=503, run_id=_stopped_run)
                 _run_key = ("run", _stopped_run)
                 if _ceiling and _spent + _reservations.held(_run_key) >= _ceiling:
+                    _note = await _estimate_note(request.app.state.store, 0.0, "run", _stopped_run, digits=2)
                     reason = (f"run '{_stopped_run}' reached its cost ceiling "
-                              f"(${_spent:.2f} of ${_ceiling:.2f}); raise or "
+                              f"(${_spent:.2f} of ${_ceiling:.2f}{_note}); raise or "
                               "clear the ceiling from the dashboard")
                 elif _ceiling and reservation is not None:
                     _reservations.take(reservation, _run_key)
@@ -4576,9 +4793,12 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         # resource. Under zero-config routing we would forward to
         # api.openai.com and hand back a baffling 404, so refuse with the fix.
         _gateway = getattr(request.app.state, "client_bedrock_gateway", None)
-        if (is_llm_path and _is_bedrock(path) and _gateway is None
+        if (is_llm_path and _is_bedrock(path) and _gateway is None and bedrock_entitled
                 and getattr(request.app.state, "bedrock_signer", None) is None):
             _retry_bedrock_signer(request.app)
+        if (not bedrock_entitled
+                and getattr(request.app.state, "bedrock_signer", None) is not None):
+            return _bedrock_not_lent
         if (is_llm_path and _is_bedrock(path) and _gateway is None
                 and getattr(request.app.state, "bedrock_signer", None) is None):
             return await _refuse_configured(
@@ -4898,38 +5118,90 @@ async def _streaming_proxy(
 ) -> Response:
     client: httpx.AsyncClient = _upstream_client(request.app, path)
     query = dict(request.query_params)
-    forward_headers = _outbound_headers(request.app, client, path, request.method,
-                                        forward_headers, body_bytes, query)
+    state = request.app.state
+    # A streamed chat completion reports usage only when asked. Ask when the
+    # client left the choice open, unless this upstream has turned the
+    # option down before.
+    asked_json = body_json
+    usage_key = None
+
+    def _usage_key(model):
+        # Per model: one address can front several backends (a gateway), and
+        # what one of them accepts says nothing about the next.
+        return (str(client.base_url), path, query.get("api-version", ""), str(model or ""))
+
+    if (state.stream_usage != "off" and path.rstrip("/").endswith("/chat/completions")
+            and providers.for_path(path).wire in ("openai-chat", "azure-openai")):
+        usage_key = _usage_key(body_json.get("model"))
+        candidates = [_usage_key(m) for m in route.models] if route else [usage_key]
+        if not any(key in state.stream_usage_refused for key in candidates):
+            asked_json = with_stream_usage(body_json)
+    asked = asked_json is not body_json
+
+    async def _open(payload_json: dict, payload_bytes: bytes, plan=route):
+        headers = _outbound_headers(request.app, client, path, request.method,
+                                    forward_headers, payload_bytes, query)
+        if plan:
+            return await plan.send(
+                client, _upstream_path(client, path), payload_json, headers, query, stopped, stream=True)
+        context = client.stream(
+            method=request.method, url=_upstream_path(client, path),
+            content=payload_bytes, headers=headers, params=query,
+        )
+        return await context.__aenter__(), context
 
     start = time.monotonic()
+    sent_json = asked_json
     try:
-        if route:
-            upstream, stream_ctx = await route.send(
-                client, _upstream_path(client, path), body_json, forward_headers, query, stopped, stream=True)
-        else:
-            stream_ctx = client.stream(
-                method=request.method, url=_upstream_path(client, path),
-                content=body_bytes, headers=forward_headers, params=query,
-            )
-            upstream = await stream_ctx.__aenter__()
+        upstream, stream_ctx = await _open(
+            asked_json, json.dumps(asked_json, separators=(",", ":")).encode() if asked else body_bytes)
+        if asked and route:
+            usage_key = _usage_key(route.model)   # the model the route settled on
+        if asked and upstream.status_code < 400:
+            if len(state.stream_usage_accepted) < _USAGE_UPSTREAMS_REMEMBERED:
+                state.stream_usage_accepted.add(usage_key)
+        elif (asked and upstream.status_code in _USAGE_OPTION_REFUSED
+              and usage_key not in state.stream_usage_accepted):
+            # Refused before any byte reached the client, so nothing was
+            # generated or billed. Send the client's own body once: the
+            # client must never see a failure its own request would not get.
+            await stream_ctx.__aexit__(None, None, None)
+            asked, sent_json = False, body_json
+            if route:
+                # Same model the route settled on. Only the option is dropped.
+                body_json["model"] = route.model
+                body_bytes = json.dumps(body_json, separators=(",", ":")).encode()
+            upstream, stream_ctx = await _open(body_json, body_bytes, None)
+            if upstream.status_code < 400 and len(state.stream_usage_refused) < _USAGE_UPSTREAMS_REMEMBERED:
+                state.stream_usage_refused.add(usage_key)
     except httpx.TransportError as exc:
         return await _upstream_unreachable(
             request, path, body_json, action_id, meta, capture,
             budget_warning, exc, (time.monotonic() - start) * 1000, True,
             reservation)
+    # The client did not ask for the usage event, so it is captured for the
+    # ledger and kept out of the relayed stream.
+    content_type = upstream.headers.get("content-type")
+    usage_filter = (UsageChunkFilter() if asked and state.stream_usage == "on"
+                    and upstream.status_code == 200
+                    and (not content_type or "text/event-stream" in content_type.lower()) else None)
 
     canonical_req: Optional[CanonicalRequest] = None
     try:
-        canonical_req = normalize_request(body_json, path)
+        canonical_req = normalize_request(sent_json, path)
     except Exception:
         canonical_req = None
 
     def _build_job(raw: Optional[bytearray], completed: bool) -> _CaptureJob:
         latency_ms = (time.monotonic() - start) * 1000
         if raw is None:
+            # The answer outgrew the capture limit and was not kept, so its
+            # size is unknown. The reservation is the only bound there is.
             return _CaptureJob(
                 action_id, canonical_req, _empty_response(latency_ms), upstream.status_code,
-                "partial: stream exceeded the relay capture limit", meta, budget_warning, reservation)
+                "partial: stream exceeded the relay capture limit", meta, budget_warning, reservation,
+                budget_estimate_usd=(reservation.amount or None)
+                if reservation is not None and upstream.status_code == 200 else None)
         raw = bytes(raw)
         if upstream.status_code == 200:
             canonical_resp = reconstruct_from_sse(raw, latency_ms, canonical_req.model_id, path=path)
@@ -4975,7 +5247,14 @@ async def _streaming_proxy(
                         request.app.state.capture_truncated += 1
                     else:
                         buffer.extend(chunk)
-                yield chunk
+                if usage_filter is not None:
+                    chunk = usage_filter.feed(chunk)
+                if chunk:
+                    yield chunk
+            if usage_filter is not None:
+                rest = usage_filter.flush()
+                if rest:
+                    yield rest
 
             # Normal completion: capture inline, so the record exists by the
             # time the client sees the stream end. Errored upstreams (non-200)
@@ -5009,12 +5288,22 @@ async def _streaming_proxy(
                 release_reservation(reservation)
             await stream_ctx.__aexit__(None, None, None)
 
+    headers = _response_headers(upstream.headers, action_id, meta)
+    if usage_filter is not None:
+        # The relayed body can be shorter than the upstream's.
+        headers = {k: v for k, v in headers.items() if k.lower() != "content-length"}
     return StreamingResponse(
         generator(),
         status_code=upstream.status_code,
-        headers=_response_headers(upstream.headers, action_id, meta),
+        headers=headers,
         media_type=upstream.headers.get("content-type"),
     )
+
+
+# Statuses an upstream uses to turn a request down for a field it does not
+# accept. Nothing has been generated at that point, so one resend is safe.
+_USAGE_OPTION_REFUSED = frozenset({400, 404, 415, 422, 501})
+_USAGE_UPSTREAMS_REMEMBERED = 1024
 
 
 def _seconds_to_utc_midnight() -> int:
@@ -5071,7 +5360,8 @@ async def _check_budgets(
         if spent + _held(key) >= budget_session:
             return _refused(
                 f"Session budget of ${budget_session:.4f} exceeded "
-                f"(current spend: ${spent:.4f}). Session: {session_id}",
+                f"(current spend: ${spent:.4f}{await _estimate_note(store, 0.0, 'session', session_id)}). "
+                f"Session: {session_id}",
                 None,
             )
         _take(key)
@@ -5083,7 +5373,8 @@ async def _check_budgets(
         if spent + _held(key) >= budget_agent:
             return _refused(
                 f"Agent daily budget of ${budget_agent:.4f} exceeded "
-                f"(current spend: ${spent:.4f}). Agent: {agent_name}",
+                f"(current spend: ${spent:.4f}{await _estimate_note(store, since, 'agent', agent_name)}). "
+                f"Agent: {agent_name}",
                 _seconds_to_utc_midnight(),
             )
         _take(key)
@@ -5095,7 +5386,8 @@ async def _check_budgets(
         if spent + _held(key) >= budget_user:
             return _refused(
                 f"User daily budget of ${budget_user:.4f} exceeded "
-                f"(current spend: ${spent:.4f}). User: {user_id}",
+                f"(current spend: ${spent:.4f}{await _estimate_note(store, since, 'user', user_id)}). "
+                f"User: {user_id}",
                 _seconds_to_utc_midnight(),
             )
         _take(key)
@@ -5108,7 +5400,8 @@ async def _check_budgets(
         if spent + _held(key) >= cap:
             return _refused(
                 f"Team daily budget of ${cap:.4f} exceeded "
-                f"(current spend: ${spent:.4f}). Team: {team}",
+                f"(current spend: ${spent:.4f}{await _estimate_note(store, since, 'team', team)}). "
+                f"Team: {team}",
                 _seconds_to_utc_midnight(),
             )
         _take(key)
@@ -5120,12 +5413,25 @@ async def _check_budgets(
         if spent + _held(key) >= budget_daily:
             return _refused(
                 f"Daily budget of ${budget_daily:.4f} exceeded "
-                f"(current spend: ${spent:.4f}).",
+                f"(current spend: ${spent:.4f}{await _estimate_note(store, since)}).",
                 _seconds_to_utc_midnight(),
             )
         _take(key)
 
     return None, None
+
+
+async def _estimate_note(store: Store, since_ts: float, kind: Optional[str] = None,
+                         ref: Optional[str] = None, digits: int = 4) -> str:
+    """Words for a spend figure that includes estimates, or nothing. Spend
+    counts a call with no reported usage at its estimate, and a message
+    that quotes the figure says how much of it that is, with the same
+    number of decimals as the figure."""
+    with suppress(Exception):
+        estimated = await store.get_estimated_cost(since_ts, kind, ref)
+        if estimated > 0:
+            return f", includes estimate ${estimated:.{digits}f}"
+    return ""
 
 
 def _today_start_ts() -> float:
@@ -5222,10 +5528,13 @@ def _outbound_headers(app, client: httpx.AsyncClient, path: str, method: str,
                       headers: dict, body: bytes, query: dict) -> dict:
     """The headers that actually go upstream. For Bedrock this is where the
     ledger signs: after the final body and headers, over the exact URL the
-    client is about to send, with the inbound signature stripped."""
+    client is about to send, with the inbound signature stripped. A call
+    bound for a configured Bedrock gateway is never signed, even when the
+    ledger also holds AWS credentials."""
     signer = getattr(app.state, "bedrock_signer", None)
-    if signer is None or not _is_bedrock(path):
-        return headers
+    if (signer is None or not _is_bedrock(path)
+            or client is getattr(app.state, "client_bedrock_gateway", None)):
+        return headers   # gateway mode: the call travels as the agent sent it
     url = str(client.base_url).rstrip("/") + _upstream_path(client, path)
     if query:
         url += "?" + httpx.QueryParams(query).__str__()
