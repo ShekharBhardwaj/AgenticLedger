@@ -452,3 +452,34 @@ def test_upgrade_failure_suggests_uv_fallback(monkeypatch, capsys):
     code = main(["upgrade"])
     assert code == 1
     assert "uv pip install --python" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("flag,recorded,expected", [
+    (None, None, "http://localhost:8123"),            # not started by `start`: the configured port
+    (None, "8456", "http://localhost:8456"),          # running: the port it recorded at start
+    ("http://ledger.test:9000", "8456", "http://ledger.test:9000"),
+])
+def test_reprice_asks_the_ledger_on_the_port_it_answers_on(monkeypatch, tmp_path, capsys, flag, recorded, expected):
+    """The documented command must reach a ledger that is not on 8000."""
+    import httpx
+
+    from agenticledger import service
+
+    monkeypatch.setattr(service, "apply_config", lambda *a, **k: None)
+    monkeypatch.setattr(service, "PID_FILE", tmp_path / "proxy.pid")
+    monkeypatch.setattr(service, "_read_pid", lambda: 4242 if recorded else None)
+    monkeypatch.setattr(service, "_alive", lambda pid: pid == 4242)
+    if recorded:
+        (tmp_path / "proxy.port").write_text(recorded)
+    monkeypatch.setenv("AGENTICLEDGER_PORT", "8123")
+    monkeypatch.delenv("AGENTICLEDGER_API_KEY", raising=False)
+    seen = []
+
+    def post(url, **kwargs):
+        seen.append(url)
+        return httpx.Response(200, json={"repriced": 3})
+
+    monkeypatch.setattr(cli.httpx, "post", post)
+    assert cli._pricing_reprice(argparse.Namespace(proxy=flag, name=None)) == 0
+    assert seen == [f"{expected}/api/pricing/reprice"]
+    assert "3 calls priced" in capsys.readouterr().out

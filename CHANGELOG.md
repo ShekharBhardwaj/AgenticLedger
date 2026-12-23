@@ -26,12 +26,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   This is a security hardening and ships without a deprecation period.
 - `agenticledger share --wifi`, `GET /api/share` and the **Pair a device**
   button give no same-network link while the ledger listens on this machine
-  only. They say so and show the command above. `agenticledger share` (the
+  only. They say so: the terminal and the API show the command above, the
+  dashboard links to Settings. `agenticledger share` (the
   https tunnel) works as before. `/health` reports `local_only`.
 - The same setting is on the dashboard: **Settings, Configuration, listening
   on** changes it and **Restart now** applies it. The Pair a device message
   links there. A ledger started with `AGENTICLEDGER_HOST` set in its
-  environment keeps that value until it is started without it.
+  environment keeps that value until it is started without it. The
+  dashboard and `PUT /api/config` accept `127.0.0.1` and `0.0.0.0` only, so
+  a restart cannot leave the ledger on an address it cannot use. Any other
+  address is set in the config file or with `agenticledger config set`.
 
 ### Database
 
@@ -55,7 +59,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   yet or holds no records, and say so.
 - After `agenticledger start` has settled on a file, a command run in a
   folder that holds another database of the same relative name says that
-  this one is not in use, and prints the command for each choice.
+  this one is not in use and prints the command that settles it.
 - `agenticledger mcp` follows the same rules as the proxy and accepts
   `--name <instance>`. `agenticledger start` prints one `database:` line, and
   `start`, `status`, `mcp` and the startup line all use the word "database".
@@ -69,9 +73,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`stream_options.include_usage`) and keeps the extra usage event out of the
   client's stream. A client that sets `include_usage` itself gets its request
   sent exactly as written.
-- If an upstream or company gateway turns the option down (HTTP 400, 404, 415,
-  422 or 501), the ledger sends the client's own request once and stops asking
-  that upstream for that model until restart. No gateway change is needed.
+- If an upstream or company gateway turns the option down (HTTP 400, 403, 404,
+  415, 422, 500 or 501), the ledger sends the client's own request once, so a
+  refused request reaches the upstream twice. It then stops asking that
+  upstream for that model until restart. After a 403 or a 500, which can also
+  be a passing fault, it stops only when refused a second time. If the
+  client's own request fails too, the next call goes out once, as written.
+  No gateway change is needed. The full rule is in
+  [docs/pricing.md](docs/pricing.md).
 - New setting `AGENTICLEDGER_STREAM_USAGE` or `[proxy] stream_usage`: `on`
   (default), `keep` (ask, and relay the usage event too) or `off` (send every
   request as written).
@@ -138,13 +147,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Corrected: `gpt-6-sol` cached input is $0.20 and `gpt-6-luna` cached input
   is $0.01 per million tokens (both were billed five times higher), and both
   now price cache writes.
-- Still unpriced because we found no rate on a provider page:
+- Unpriced because we found no rate on a provider page (the last four
+  borrowed a price in 0.16.0 and lose it here):
   `gemini-3-pro-preview`, `gemini-3.5-flash`, `gemini-2.0-flash-lite`,
   `gemini-1.5-flash-8b`, `gpt-5.3-codex-spark` and `gpt-5-codex-mini`.
 - Also unpriced, as in 0.16.0, and not added in this release:
   `gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen` and `gemini-helium`.
+- `gemini-2.5-pro` now carries the `gemini-3.8-flash` rate. Google's model
+  page says requests to it are served and billed as that model.
 - Calls recorded before this release with no cost stay that way until you
-  run `agenticledger pricing reprice`.
+  run `agenticledger pricing reprice`. The command now asks the port the
+  ledger answers on. It asked port 8000 before, whatever the ledger used.
 - A Claude model reached through an OpenAI-compatible gateway now uses Claude
   cache rates.
 - Calls already recorded keep their stored cost.
@@ -199,6 +212,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   until an administrator restores startup settings. Use one active proxy.
 
 ### Dashboard
+- Settings shows "not set" for a setting with no value.
 - Follow the [support desk walkthrough](docs/dashboard.md#try-the-support-desk-demo)
   from Runs, inspect a trace and compare models on three verified cases.
 - Open Savings directly and search for pages, settings and administrative tasks.

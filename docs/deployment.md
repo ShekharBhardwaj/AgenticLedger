@@ -327,6 +327,12 @@ agenticledger config set proxy.host 0.0.0.0
 agenticledger stop && agenticledger start
 ```
 
+The same change can be made with no terminal: open the dashboard, go to
+Settings, Configuration, change **listening on** and press **Restart now**.
+The page offers `127.0.0.1` and `0.0.0.0`. A ledger started with
+`AGENTICLEDGER_HOST` in its environment keeps that value, and the page says
+so.
+
 `AGENTICLEDGER_HOST=0.0.0.0` does the same for one launch. The startup line
 and `agenticledger start` both say where the ledger is listening. The Docker
 image is unchanged: it listens on every interface inside the container, and
@@ -426,7 +432,8 @@ machine.
 `agenticledger share --wifi` and the dashboard's **Pair a device** button
 give a same-network link instead. They only do so when the ledger is open to
 the network. While it listens on this machine only they print no link, say
-so, and show the two commands above. The pairing link carries the pairing
+so. The terminal prints the two commands above, and the dashboard links to
+the **listening on** row in Settings. The pairing link carries the pairing
 key after the `#`, which a browser never sends to a server.
 
 For LAN convenience there is also an optional built-in, dashboard-only

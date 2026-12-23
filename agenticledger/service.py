@@ -545,7 +545,10 @@ def logs(lines: int = 50, follow: bool = False) -> int:
     return 0
 
 
-def _print_log_tail(lines: int, file=sys.stdout) -> None:
+def _print_log_tail(lines: int, file=None) -> None:
+    # Looked up at call time: a default of sys.stdout is fixed at import and
+    # goes stale when the stream is replaced later.
+    file = file or sys.stdout
     try:
         content = LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:

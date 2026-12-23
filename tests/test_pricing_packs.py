@@ -59,7 +59,7 @@ GOLDENS = [
     ("claude-sonnet-5-5", 0, 0, 1_000_000, 0, "anthropic", 0.10),
     ("claude-opus-5.5", 0, 0, 1_000_000, 0, "anthropic", 0.20),
     ("claude-fable-5-2", 1_000_000, 0, 0, 0, "anthropic", 8.00),
-    ("gemini-2.5-pro", 100_000, 0, 100_000, 0, "openai", 0.0125),
+    ("gemini-2.5-pro", 100_000, 0, 100_000, 0, "openai", 0.015),
     ("gemini-2.5-flash", 1_000_000, 0, 1_000_000, 0, "openai", 0.03),
     ("gemini-2.5-flash-lite", 1_000_000, 0, 1_000_000, 0, "openai", 0.01),
     # Anthropic cache: reads 0.1x input, writes 1.25x input, billed on top.

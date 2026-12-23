@@ -28,8 +28,9 @@ whole question. Three settings change the answer:
 In transit, the ledger forwards the call to your LLM provider as the agent
 sent it, with one default exception: on a streamed chat completion that
 does not say whether it wants token usage, the ledger adds the usage option
-to the request and keeps the extra usage event out of the agent's stream
-(see Integrity below). `AGENTICLEDGER_STREAM_USAGE=off` removes the
+to the request and keeps the extra usage event out of the agent's stream,
+and if the provider refuses that request it sends the call once more as
+written (see Integrity below). `AGENTICLEDGER_STREAM_USAGE=off` removes the
 exception. Your agreement with that provider (its BAA, if any)
 governs that hop, as it did before the ledger was in the path.
 
@@ -58,7 +59,9 @@ names the first break.
 with one default exception: on a streamed chat completion where the client
 does not say whether it wants token usage, the ledger adds
 `stream_options.include_usage` to the request and keeps the extra usage
-event out of the client's stream. `AGENTICLEDGER_STREAM_USAGE=off` turns
+event out of the client's stream. If the upstream refuses that request,
+the ledger sends the call once more exactly as the client wrote it.
+`AGENTICLEDGER_STREAM_USAGE=off` turns
 that off, and every request then goes out as written. Exports
 carry an integrity tag, keyed under `AGENTICLEDGER_EXPORT_HMAC_KEY`.
 

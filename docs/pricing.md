@@ -72,10 +72,22 @@ request asks for them with
   to the other events. Those pass through as received.
 - If the client sets `include_usage` itself, to `true` or `false`, the
   request goes out exactly as sent and the stream comes back untouched.
-- If the upstream turns the request down (HTTP 400, 404, 415, 422 or 501)
-  before sending anything, the ledger sends the client's own request once
-  and relays that answer. When the second try works, the ledger stops
-  asking that upstream for that model until it restarts. Once an upstream
+- If the upstream turns the request down before sending anything, with HTTP
+  400, 403, 404, 415, 422, 500 or 501, the ledger sends the client's own
+  request once and relays that answer. So a refused request reaches the
+  upstream twice. Every other error is relayed as it is.
+- When the second try works, the ledger stops asking that upstream for that
+  model until it restarts. A 403 or a 500 can also be a passing fault, so
+  after one of those the ledger asks once more and stops only if it is
+  refused again.
+- When the second try fails too, the option was not the cause. The next call
+  for that model goes out once, as written, and the ledger asks again after
+  a call succeeds. A failing upstream is not sent every call twice.
+- Behind a gateway that answers 403 or 500 only after the model has run, the
+  calls for a model can be run twice until the ledger has learned that the
+  gateway refuses the option, usually the first one or two. Set
+  `AGENTICLEDGER_STREAM_USAGE=off` there.
+- Once an upstream
   has answered a request for a model that carried the option, a later error
   for that model is relayed as it is and nothing is sent twice. This is
   kept per model because one address can front several backends.
@@ -211,6 +223,9 @@ input and cache write rates from the same page. Three limits to know:
 - `gemini-3.8-flash` and `gemini-3.6-flash` use the rate Google lists from
   January 1, 2027. Until December 31, 2026 Google bills half of that, so
   the ledger over-counts those calls until then.
+- `gemini-2.5-pro` is deprecated. Google's model page says requests to it
+  are served by `gemini-3.8-flash` at that model's rates, so it carries the
+  same rate and the same over-count until December 31, 2026.
 - Long-context tiers (OpenAI above 272K input tokens, Gemini 3.1 Pro above
   200K) are not modelled.
 

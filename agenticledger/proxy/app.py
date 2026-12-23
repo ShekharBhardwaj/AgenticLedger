@@ -700,6 +700,13 @@ def create_app(
     # Upstreams that answered a request carrying the option with success.
     # A later 4xx from them is about the request itself and is not resent.
     app.state.stream_usage_accepted = set()
+    # Refused once with a status that is often a passing fault (403, 500):
+    # a second such refusal is needed before the upstream is remembered. A
+    # call that succeeds with the option in between clears the first.
+    app.state.stream_usage_doubt = set()
+    # Failed with the option and again without it, so the option was not the
+    # cause. The next call goes out once, as written, until one succeeds.
+    app.state.stream_usage_failing = set()
     app.state.capture_persisted = 0
     app.state.refusals = {}
     app.state.calls_stopped = None
@@ -2466,6 +2473,9 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         "audit.enabled": ["true", "false"],
         "proxy.telemetry_calls": ["true", "false"],
         "proxy.stream_usage": ["on", "keep", "off"],
+        # Anything else may not be an address this machine has, and a ledger
+        # that cannot bind does not come back from a restart.
+        "proxy.host": ["127.0.0.1", "0.0.0.0"],
     }
 
     def _config_target() -> "Path":
@@ -2652,7 +2662,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             set_with = " · ".join(x for x in (key, env) if x)
             dotted = _config_key_for(env, key)
             return {"section": section, "label": label,
-                    "value": "—" if value is None else str(value),
+                    "value": "not set" if value is None else str(value),
                     "source": src(env), "means": means, "set_with": set_with,
                     "config_key": dotted, "env": env,
                     "choices": choices or _CHOICES.get(dotted or ""),
@@ -2712,6 +2722,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                 "AGENTICLEDGER_PORT",
                 means="The port the proxy and dashboard listen on.",
                 key="[proxy] port"),
+            # A program that embeds the app without saying where it listens
+            # owns that choice, so the row is information only there.
             row("Proxy", "listening on",
                 (f"{listen_host} (this machine only)" if _local_only
                  else f"{listen_host} (open to the network)") if listen_host
@@ -2721,7 +2733,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                       "machine only. 0.0.0.0 opens it to your network, and "
                       "other devices then need the pairing key or the "
                       "dashboard key.",
-                key="[proxy] host", choices=["127.0.0.1", "0.0.0.0"]),
+                key="[proxy] host")
+            | ({} if listen_host else {"config_key": None, "choices": None}),
             row("Access", "dashboard key", key_state(_auth_enabled),
                 "AGENTICLEDGER_API_KEY",
                 means="The key needed to read the ledger. Not set means open on "
@@ -5144,8 +5157,11 @@ async def _streaming_proxy(
             and providers.for_path(path).wire in ("openai-chat", "azure-openai")):
         usage_key = _usage_key(body_json.get("model"))
         candidates = [_usage_key(m) for m in route.models] if route else [usage_key]
-        if not any(key in state.stream_usage_refused for key in candidates):
+        held = [key for key in candidates if key in state.stream_usage_failing]
+        if not held and not any(key in state.stream_usage_refused for key in candidates):
             asked_json = with_stream_usage(body_json)
+    else:
+        held = []
     asked = asked_json is not body_json
 
     async def _open(payload_json: dict, payload_bytes: bytes, plan=route):
@@ -5167,14 +5183,20 @@ async def _streaming_proxy(
             asked_json, json.dumps(asked_json, separators=(",", ":")).encode() if asked else body_bytes)
         if asked and route:
             usage_key = _usage_key(route.model)   # the model the route settled on
+        if held and upstream.status_code < 400:
+            # Healthy again: the next call asks for usage as usual.
+            state.stream_usage_failing.difference_update(held)
         if asked and upstream.status_code < 400:
+            state.stream_usage_doubt.discard(usage_key)
             if len(state.stream_usage_accepted) < _USAGE_UPSTREAMS_REMEMBERED:
                 state.stream_usage_accepted.add(usage_key)
         elif (asked and upstream.status_code in _USAGE_OPTION_REFUSED
               and usage_key not in state.stream_usage_accepted):
-            # Refused before any byte reached the client, so nothing was
-            # generated or billed. Send the client's own body once: the
-            # client must never see a failure its own request would not get.
+            first_status = upstream.status_code
+            # Refused before any byte reached the client. A provider has
+            # generated nothing at that point. Send the client's own body
+            # once: the client must never see a failure its own request
+            # would not get.
             await stream_ctx.__aexit__(None, None, None)
             asked, sent_json = False, body_json
             if route:
@@ -5182,7 +5204,17 @@ async def _streaming_proxy(
                 body_json["model"] = route.model
                 body_bytes = json.dumps(body_json, separators=(",", ":")).encode()
             upstream, stream_ctx = await _open(body_json, body_bytes, None)
-            if upstream.status_code < 400 and len(state.stream_usage_refused) < _USAGE_UPSTREAMS_REMEMBERED:
+            if upstream.status_code >= 400:
+                # Both failed, so the option was not the cause. Do not send
+                # the next call twice as well.
+                if len(state.stream_usage_failing) < _USAGE_UPSTREAMS_REMEMBERED:
+                    state.stream_usage_failing.add(usage_key)
+            elif first_status in _USAGE_OPTION_MAYBE and usage_key not in state.stream_usage_doubt:
+                # One 403 or 500 can be a passing fault. Ask again next time.
+                if len(state.stream_usage_doubt) < _USAGE_UPSTREAMS_REMEMBERED:
+                    state.stream_usage_doubt.add(usage_key)
+            elif len(state.stream_usage_refused) < _USAGE_UPSTREAMS_REMEMBERED:
+                state.stream_usage_doubt.discard(usage_key)
                 state.stream_usage_refused.add(usage_key)
     except httpx.TransportError as exc:
         return await _upstream_unreachable(
@@ -5310,9 +5342,17 @@ async def _streaming_proxy(
     )
 
 
-# Statuses an upstream uses to turn a request down for a field it does not
-# accept. Nothing has been generated at that point, so one resend is safe.
-_USAGE_OPTION_REFUSED = frozenset({400, 404, 415, 422, 501})
+# Statuses an upstream answers when it does not accept the usage option.
+# A provider says 400, 404, 415, 422 or 501. A company gateway with a strict
+# request policy may say 403 or 500. One resend of the client's own request
+# is sent after any of these. Everything else (credentials, billing, size,
+# rate limits, timeouts, an upstream that is down) is relayed as it is: a
+# request field cannot cause those, and a resend would double the load.
+_USAGE_OPTION_REFUSED = frozenset({400, 403, 404, 415, 422, 500, 501})
+# The two that are also what a passing fault looks like. An upstream is
+# remembered as refusing only after two of these with no accepted call
+# between them.
+_USAGE_OPTION_MAYBE = frozenset({403, 500})
 _USAGE_UPSTREAMS_REMEMBERED = 1024
 
 

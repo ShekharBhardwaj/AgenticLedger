@@ -528,6 +528,27 @@ def test_settings_let_the_listening_address_be_changed(proxy, monkeypatch):
         assert row["choices"] == ["127.0.0.1", "0.0.0.0"]
 
 
+def test_settings_refuse_a_listening_address_the_page_does_not_offer(proxy, monkeypatch, tmp_path):
+    """A ledger that cannot bind does not come back from Restart now, and
+    then the dashboard that could fix it is gone."""
+    monkeypatch.delenv("AGENTICLEDGER_HOST", raising=False)
+    from agenticledger import config
+    monkeypatch.setattr(config, "loaded_path", tmp_path / "config.toml")
+    client = proxy(listen_host="127.0.0.1")
+    for bad in ("10.255.255.1", "not-an-address", "localhost"):
+        refused = client.put("/api/config", json={"key": "proxy.host", "value": bad})
+        assert refused.status_code == 400 and "127.0.0.1, 0.0.0.0" in refused.text
+    assert not (tmp_path / "config.toml").exists()
+
+
+def test_the_listening_row_is_information_only_when_the_bind_is_unknown(proxy, monkeypatch):
+    monkeypatch.delenv("AGENTICLEDGER_HOST", raising=False)
+    rows = proxy().get("/api/settings").json()["rows"]
+    row = next(r for r in rows if r["label"] == "listening on")
+    assert row["value"] == "set by the program that started this ledger"
+    assert row["config_key"] is None and row["choices"] is None
+
+
 @pytest.mark.parametrize("local_only", [True, False])
 def test_share_wifi_prints_no_dead_link(local_only, tmp_path, monkeypatch, capsys):
     from agenticledger import service

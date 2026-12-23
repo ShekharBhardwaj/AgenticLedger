@@ -482,7 +482,8 @@ test("pairing on a ledger that listens on this machine only says how to open it"
   await page.getByRole("button", { name: "Dashboard access key" }).click();
   await page.getByRole("button", { name: "Pair a device" }).click();
   const note = page.locator(".key-status.warn");
-  await expect(note).toContainText("agenticledger config set proxy.host 0.0.0.0");
+  await expect(note).toContainText("listening on this machine only");
+  await expect(note).not.toContainText("`");
   await expect(page.locator(".pair-box")).toHaveCount(0);
   await note.getByRole("link", { name: "Settings" }).click();
   await expect(page).toHaveURL(/#\/settings\/config/);

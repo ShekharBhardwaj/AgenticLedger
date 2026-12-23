@@ -16,7 +16,8 @@ carries features, a patch release carries fixes.
 
 Worked example: 0.15.0 ships. 0.14.x keeps receiving security fixes
 until 90 days after the 0.15.0 release date; 0.13.x and earlier receive
-nothing. When 0.16.0 ships, 0.15.x enters its 90-day tail.
+nothing. When 0.16.0 ships, 0.15.x enters its 90-day tail, and when
+0.17.0 ships, 0.15.x receives nothing.
 
 ## Deprecation notice
 
@@ -45,8 +46,8 @@ date. Security fixes say so in their entry.
 
 ## Pinning
 
-Pin to a minor and take patches: `agentic-ledger~=0.15.0` on PyPI, or the
-`0.15` image tag family. Pinning to an exact patch is safe within the
+Pin to a minor and take patches: `agentic-ledger~=0.17.0` on PyPI, or the
+`0.17` image tag family (use the current minor). Pinning to an exact patch is safe within the
 window and leaves you one `--upgrade` away from a security fix.
 
 Storage is forward-compatible within the window: every schema change is

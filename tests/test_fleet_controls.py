@@ -274,7 +274,7 @@ def test_settings_page_states_the_fleet_lists(proxy):
             if r["section"] == "Policy"}
     assert rows["allowed models"]["value"] == "gpt-*"
     assert rows["denied providers"]["value"] == "bedrock"
-    assert rows["denied models"]["value"] == "—"
+    assert rows["denied models"]["value"] == "not set"
     assert "[policy] allow_models" in rows["allowed models"]["set_with"]
 
 

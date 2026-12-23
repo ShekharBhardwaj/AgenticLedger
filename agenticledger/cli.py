@@ -494,9 +494,10 @@ def _pop_run_name(argv: list) -> Optional[str]:
 
 def _pricing_reprice(args) -> int:
     """Ask the running ledger to price its unpriced calls."""
-    proxy = args.proxy
+    from agenticledger import service
+    # The everyday ledger may not be on 8000: ask the port it answers on.
+    proxy = args.proxy or f"http://localhost:{service.effective_port()}"
     if args.name:
-        from agenticledger import service
         service.use_instance(args.name)
         port_file = service.PID_FILE.parent / "proxy.port"
         if not port_file.is_file():
@@ -628,7 +629,8 @@ def main(argv: Optional[list] = None) -> int:
         "reprice",
         help="Price the calls recorded before their model had a price "
              "(after a pack update or an override). Asks the running ledger.")
-    reprice_p.add_argument("--proxy", default=os.environ.get("AGENTICLEDGER_URL", "http://localhost:8000"))
+    reprice_p.add_argument("--proxy", default=os.environ.get("AGENTICLEDGER_URL"),
+                           help="The ledger's address. Default: the configured port on this machine.")
     reprice_p.add_argument("--name", default=None, help="A named instance instead of the everyday ledger.")
 
     upgrade_p = sub.add_parser(

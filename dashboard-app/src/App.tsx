@@ -146,7 +146,9 @@ function KeyPanel() {
         const url = info.tunnel_url ?? info.wifi_url;
         if (!url) {
           setPairLocal(Boolean(info.local_only));
-          setPairErr(info.local_only ?? "No network address found. Is this machine online?");
+          setPairErr(info.local_only
+            ? "The ledger is listening on this machine only, so a link would not open on another device."
+            : "No network address found. Is this machine online?");
           return;
         }
         setPair({ svg: await shareQr(kind as "wifi" | "tunnel"), url, kind });
@@ -208,9 +210,10 @@ function KeyPanel() {
               {pairErr}
               {pairLocal && (
                 <div style={{ marginTop: 8 }}>
-                  No terminal needed: change <b>listening on</b> in{" "}
+                  To open it to your network, change <b>listening on</b> in{" "}
                   <a href="#/settings/config" style={{ color: "inherit", textDecoration: "underline" }}
                      onClick={() => setOpen(false)}>Settings</a> and restart from there.
+                  Other devices then need the access key, which the pairing link carries.
                 </div>
               )}
             </div>

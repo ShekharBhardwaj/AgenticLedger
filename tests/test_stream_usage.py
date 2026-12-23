@@ -146,8 +146,60 @@ def test_a_refusal_on_a_routed_call_is_resent_too(proxy):
     assert "stream_options" not in client.upstream.last_json() and len(client.upstream.requests) == 3
 
 
-@pytest.mark.parametrize("status", [401, 403, 429, 500, 503])
-def test_other_failures_are_relayed_without_a_second_attempt(proxy, status):
+# 403 and 500 are what a company gateway with a strict request policy answers.
+# They are also what a passing fault looks like, so it takes two in a row
+# before the upstream is remembered.
+@pytest.mark.parametrize("status", [403, 500])
+def test_a_strict_gateway_is_served_and_remembered_after_two_refusals(proxy, status):
+    client = proxy(handler=_strict(status))
+    for _ in range(2):
+        answer = _post(client, BODY)
+        assert answer.status_code == 200 and answer.content == NO_USAGE
+    sent = [r.content for r in client.upstream.requests]
+    assert len(sent) == 4 and sent[1] == sent[3] == _raw(BODY)
+    assert "stream_options" in json.loads(sent[0]) and "stream_options" in json.loads(sent[2])
+    assert _post(client, BODY).status_code == 200
+    assert [r.content for r in client.upstream.requests[4:]] == [_raw(BODY)]
+
+
+@pytest.mark.parametrize("status", [403, 500])
+def test_one_passing_fault_does_not_switch_usage_off(proxy, status):
+    """A single 500 on the first call must not cost exact usage for every
+    later call to that model."""
+    answers = iter([httpx.Response(status, json={"error": {"message": "try again"}})])
+
+    def upstream(request):
+        return next(answers, None) or stream_response(sse(CONTENT, USAGE))
+
+    client = proxy(handler=upstream)
+    assert _post(client, BODY).status_code == 200
+    assert not client.app.state.stream_usage_refused
+    for _ in range(3):
+        assert _post(client, BODY).status_code == 200
+        assert client.upstream.last_json()["stream_options"] == {"include_usage": True}
+    assert len(client.upstream.requests) == 5
+    assert not client.app.state.stream_usage_refused and not client.app.state.stream_usage_doubt
+
+
+@pytest.mark.parametrize("status", [400, 403, 500])
+def test_an_upstream_that_fails_either_way_is_not_sent_every_call_twice(proxy, status):
+    client = proxy(handler=httpx.Response(status, json={"error": {"message": "no"}}))
+    for _ in range(4):
+        assert _post(client, BODY).status_code == status
+    # Twice for the first call, once for each call after it.
+    assert len(client.upstream.requests) == 5
+    assert [r.content for r in client.upstream.requests[2:]] == [_raw(BODY)] * 3
+    # Healthy again: that call goes out as written, and the one after asks.
+    client.upstream.set(stream_response(sse(CONTENT, USAGE)))
+    assert _post(client, BODY).status_code == 200
+    assert "stream_options" not in client.upstream.last_json()
+    assert _post(client, BODY).status_code == 200
+    assert client.upstream.last_json()["stream_options"] == {"include_usage": True}
+
+
+# Statuses a request field cannot cause: a resend would only double the load.
+@pytest.mark.parametrize("status", [401, 402, 407, 408, 413, 429, 502, 503, 504, 524, 529])
+def test_failures_the_option_cannot_cause_are_relayed_without_a_second_attempt(proxy, status):
     client = proxy(handler=httpx.Response(status, json={"error": {"message": "no"}}))
     assert _post(client, BODY).status_code == status
     assert len(client.upstream.requests) == 1
@@ -161,8 +213,19 @@ def test_a_request_that_fails_either_way_is_not_blamed_on_the_option(proxy):
     assert client.upstream.requests[1].content == _raw(BODY) and len(client.upstream.requests) == 2
     assert not client.app.state.stream_usage_refused
     client.upstream.set(stream_response(sse(CONTENT, USAGE)))
-    assert _post(client, BODY).status_code == 200
+    # The call after a double failure goes out once, as written. Then the
+    # ledger asks again.
+    assert _post(client, BODY).status_code == 200 and _post(client, BODY).status_code == 200
     assert client.upstream.last_json()["stream_options"] == {"include_usage": True}
+
+
+@pytest.mark.parametrize("status", [403, 500])
+def test_an_upstream_that_took_the_option_before_is_not_sent_a_failure_twice(proxy, status):
+    client = proxy(handler=stream_response(sse(CONTENT, USAGE)))
+    assert _post(client, BODY).status_code == 200
+    client.upstream.set(httpx.Response(status, json={"error": {"message": "no"}}))
+    assert _post(client, BODY).status_code == status
+    assert len(client.upstream.requests) == 2
 
 
 # ── The client sees the stream it asked for ──────────────────────────────────

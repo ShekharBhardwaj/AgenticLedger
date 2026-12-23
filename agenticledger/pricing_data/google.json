@@ -11,6 +11,8 @@
     "tokens (4 in, 18 out); not modelled. gemini-3.6-flash and gemini-3.8-flash use",
     "the rate Google lists from 2027-01-01 (1.50 in, 7.50 out, 0.15 cached); until",
     "2026-12-31 Google bills half of that, so those calls are over-counted until then.",
+    "gemini-2.5-pro is deprecated: Google's model page says requests to it are served",
+    "by gemini-3.8-flash at gemini-3.8-flash rates, so it carries that row's rate.",
     "gemini-3-pro-preview, gemini-3-flash, gemini-3.5-flash, gemini-2.0-flash-lite and",
     "gemini-1.5-flash-8b are not on that page and stay unpriced."
   ],
@@ -22,7 +24,7 @@
     "gemini-3.1-pro-preview": {"input": 2.00, "output": 12.00, "cache_read": 0.20},
     "gemini-3.1-pro-preview-customtools": {"input": 2.00, "output": 12.00, "cache_read": 0.20},
     "gemini-3-flash-preview": {"input": 0.50, "output": 3.00, "cache_read": 0.05},
-    "gemini-2.5-pro":        {"input": 1.25,  "output": 10.00, "cache_read": 0.125},
+    "gemini-2.5-pro":        {"input": 1.50,  "output": 7.50, "cache_read": 0.15},
     "gemini-2.5-flash":      {"input": 0.30,  "output": 2.50, "cache_read": 0.03},
     "gemini-2.5-flash-lite": {"input": 0.10,  "output": 0.40, "cache_read": 0.01},
     "gemini-2.0-flash":      {"input": 0.10,  "output": 0.40},
