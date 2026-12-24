@@ -1031,7 +1031,7 @@ def test_the_short_anthropic_address_goes_to_the_anthropic_host(proxy):
     _swap_anthropic_client(client, seen)
     response = _post(client, {"model": "claude-sonnet-5-6", "max_tokens": 5, "messages": []}, path="/messages")
     assert response.status_code == 200
-    assert seen and "api.anthropic.com" in seen[0] and client.upstream.last_request is None
+    assert seen and seen[0].startswith("https://api.anthropic.com/") and client.upstream.last_request is None
 
 
 # ── The program itself ───────────────────────────────────────────────────────
@@ -1325,3 +1325,21 @@ def test_an_azure_deployment_keeps_its_own_kind():
     assert app_module._call_path(path) == path
     assert app_module._call_path("v1/chat/completions/") == "v1/chat/completions"
     assert app_module._call_path("v1/threads/t1/messages") == "v1/threads/t1/messages"
+
+
+def test_a_long_hostile_address_is_judged_quickly():
+    """Address checks are plain string work: no pattern that slows down on
+    an address built from thousands of repeats."""
+    import time
+
+    from agenticledger.proxy import app as proxy_app
+    from agenticledger.proxy import providers
+    from agenticledger.proxy.providers import openai as openai_provider
+
+    repeats = "engines/" + "/engines/" * 20000
+    started = time.monotonic()
+    assert proxy_app._call_path(f"{repeats}chat/completions") == "v1/chat/completions"
+    assert proxy_app._call_path("a/" * 40000 + "completions") == "a/" * 40000 + "completions"
+    providers.for_path(f"{repeats}/completions")
+    openai_provider._engine_name(f"/{repeats}x")
+    assert time.monotonic() - started < 1.0

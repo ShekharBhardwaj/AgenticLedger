@@ -210,7 +210,25 @@ _CAPTURED_PATHS = _LLM_PATHS | _COUNT_TOKENS_PATHS
 # things (a thread's messages), so they count only directly under v1/,
 # openai/ or anthropic/, as /engines/<model>/..., or on their own.
 _CALL_TAILS = ("messages/count_tokens", "chat/completions", "completions", "responses", "messages")
-_CALL_PREFIX = re.compile(r"(?:(?:.*/)?(?:v1|openai|anthropic)/)?(?:engines/.+/)?")
+_CALL_HEADS = ("v1/", "openai/", "anthropic/")
+
+
+def _head_ok(head: str) -> bool:
+    return not head or any(head == h or head.endswith(f"/{h}") for h in _CALL_HEADS)
+
+
+def _call_prefix_ok(prefix: str) -> bool:
+    """What may stand before a call's last words: nothing, or anything
+    ending in v1/, openai/ or anthropic/, then optionally engines/<model>/.
+    Plain string checks: this runs on every address a client writes."""
+    if _head_ok(prefix):
+        return True
+    at = prefix.find("engines/")
+    while at != -1:
+        if len(prefix) >= at + 10 and prefix.endswith("/") and _head_ok(prefix[:at]):
+            return True
+        at = prefix.find("engines/", at + 1)
+    return False
 # On their own these names are common outside model APIs too (/messages is
 # also an MCP transport), so there the body has to name a model to count.
 _BARE_TAILS = frozenset({"messages", "responses", "completions", "messages/count_tokens"})
@@ -225,7 +243,7 @@ def _call_path(path: str) -> str:
     for tail in _CALL_TAILS:
         if plain == tail or plain.endswith(f"/{tail}"):
             prefix = plain[:len(plain) - len(tail)]
-            if tail == "chat/completions" or _CALL_PREFIX.fullmatch(prefix):
+            if tail == "chat/completions" or _call_prefix_ok(prefix):
                 return f"v1/{tail}"
             break
     return path

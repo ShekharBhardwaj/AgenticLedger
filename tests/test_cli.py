@@ -461,7 +461,7 @@ def test_upgrade_failure_suggests_uv_fallback(monkeypatch, capsys):
 ])
 def test_reprice_asks_the_ledger_on_the_port_it_answers_on(monkeypatch, tmp_path, capsys, flag, recorded, expected):
     """The documented command must reach a ledger that is not on 8000."""
-    import httpx
+    import httpx2 as httpx
 
     from agenticledger import service
 

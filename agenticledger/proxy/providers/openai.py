@@ -8,7 +8,17 @@ from typing import Optional
 from ..normalize import CanonicalRequest, CanonicalResponse
 from .base import build_request, iter_sse_json, merge_usage, priced_response, sse_stream_error
 
-_ENGINE = re.compile(r"/engines/(.+?)/(?:chat/)?completions/*$")
+
+def _engine_name(path: str) -> Optional[str]:
+    """The model named in /engines/<model>/completions or .../chat/completions."""
+    core = path.rstrip("/")
+    for tail in ("/chat/completions", "/completions"):
+        if core.endswith(tail):
+            rest = core[:-len(tail)]
+            at = rest.find("/engines/")
+            if at != -1 and len(rest) > at + 9:
+                return rest[at + 9:]
+    return None
 
 
 def openai_usage(usage: dict, *, responses: bool = False) -> dict:
@@ -167,8 +177,8 @@ class OpenAIProvider:
         # /engines/<model>/chat/completions names the model in the address,
         # and the body may leave it out. Limits are judged on this name.
         # A gateway runs the model in the address when the two disagree.
-        named = _ENGINE.search(f"/{path}")
-        return named.group(1) if named else body.get("model", "unknown")
+        named = _engine_name(f"/{path}")
+        return named if named else body.get("model", "unknown")
 
     def matches_response(self, body: dict) -> bool:
         return True  # fallback: choices, or nothing recognizable

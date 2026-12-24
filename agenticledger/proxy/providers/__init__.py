@@ -9,7 +9,6 @@ here, an attribution story, and fixtures in tests/fixtures/wire that
 the parity harness replays.
 """
 
-import re
 from typing import Optional
 
 from .anthropic import AnthropicProvider
@@ -35,11 +34,21 @@ PROVIDERS: tuple[Provider, ...] = (
 # /engines/<model>/chat/completions carries a model name in the address. The
 # adapters below look for words in the path, so the name is taken out first:
 # a model called "my-messages-model" must not change which format is read.
-_ENGINE_NAME = re.compile(r"(^|/)engines/.+/((?:chat/)?completions/*)$")
+def _mask_engine(path: str) -> str:
+    core = path.rstrip("/")
+    if not core.endswith("/completions"):
+        return path
+    body = core[:-len("/completions")]
+    at = body.find("engines/")
+    while at != -1:
+        if (at == 0 or body[at - 1] == "/") and len(body) > at + 8:
+            return f"{body[:at]}engines/-/completions{path[len(core):]}"
+        at = body.find("engines/", at + 1)
+    return path
 
 
 def for_path(path: str) -> Provider:
-    path = _ENGINE_NAME.sub(r"\1engines/-/\2", path)
+    path = _mask_engine(path)
     return next(p for p in PROVIDERS if p.matches_path(path))
 
 
