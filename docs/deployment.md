@@ -540,10 +540,11 @@ Every deployment that leaves localhost should set:
 
 Two controls are live state rather than settings. **Stop all calls**
 (`POST /api/stop`, unscoped editor or administrator) refuses every LLM call at the wall until
-lifted with `DELETE /api/stop`; it is persisted in the store, so a rolling
+lifted with `DELETE /api/stop`. While it is on, any other POST the proxy
+would pass on (embeddings, images) is refused too, without a record; it is persisted in the store, so a rolling
 restart cannot lift it quietly, and `agenticledger status` and `/health`
-(`calls_stopped`) report it. Every refusal, whatever the wall, is recorded
-as a `blocked:` row and counted in `/metrics` as
+(`calls_stopped`) report it. Every refused model call, whatever the wall, is recorded
+as a `blocked:` row. Every refusal is counted in `/metrics` as
 `agenticledger_refusals_total{reason="..."}`; alert on that counter the
 way you would on 5xx rates.
 

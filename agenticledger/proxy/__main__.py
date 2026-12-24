@@ -65,8 +65,9 @@ Reads config from environment variables:
     AGENTICLEDGER_STREAM_USAGE          on (default) | keep | off: ask for token usage on streamed
                                       chat calls that do not say either way. on keeps the extra
                                       usage event out of the client's stream; keep relays it (for
-                                      an upstream that sends it whether asked or not). An upstream
-                                      that turns the request down gets the client's own request
+                                      an upstream that sends it whether asked or not). A server
+                                      that refuses the option fails the call: set off for it.
+                                      off sends every request exactly as written
 
   Data governance (applies to the stored copy only; the agent's response is untouched):
     AGENTICLEDGER_CAPTURE_LEVEL         full (default) | metadata (drop prompts/responses, keep metrics)
@@ -157,8 +158,24 @@ Reads config from environment variables:
 import logging
 import os
 import sys
+from pathlib import Path
 
-import uvicorn
+# This program takes no arguments: everything is an environment variable or
+# the config file. Asking for help must print help, and a mistyped flag must
+# not start a ledger on whatever database the environment points at. Decided
+# before anything below opens a file or a port.
+if __name__ == "__main__" and sys.argv[1:] and Path(sys.argv[0]).resolve() == Path(__file__).resolve():
+    if set(sys.argv[1:]) & {"-h", "--help"}:
+        # Docstrings are absent under python -OO.
+        print((__doc__ or "python -m agenticledger.proxy takes no arguments. It is configured by "
+               "environment variables and agenticledger.toml: see the README.").strip())
+        raise SystemExit(0)
+    print(f"python -m agenticledger.proxy takes no arguments (got: {' '.join(sys.argv[1:])}). "
+          "It is configured by environment variables and agenticledger.toml. "
+          "Run it with --help to list them, or use `agenticledger serve`.", file=sys.stderr)
+    raise SystemExit(2)
+
+import uvicorn  # noqa: E402
 
 from ..config import OPEN_TO_NETWORK, apply_config, database_dsn, database_label
 from .alerts import AlertConfig

@@ -50,7 +50,7 @@ relayed as the provider sent it.
 2. **The wall.** Before anything is forwarded, the proxy either refuses
    the call (stop all calls, allow and deny lists, rate limits, loop
    guards, the per-run kill switch, run ceilings, budgets) or lets it
-   through. Every refusal is recorded with its reason. Optional
+   through. Every refused model call is recorded with its reason. Optional
    [gateway rules](../intelligent-gateway.md) can select another model
    at the same upstream. Selected targets and fallbacks also face policy checks.
 3. **Proxy to provider.** The request is forwarded to the upstream you
@@ -88,7 +88,7 @@ the database), minted tokens in clear.
 
 | Destination | When | What | Off by default |
 |---|---|---|---|
-| The LLM provider | Every forwarded call | The call, as the agent sent it. One default exception: a streamed chat completion that does not say whether it wants token usage is sent with `stream_options.include_usage` added, and the usage event that comes back is recorded and not relayed to the agent. If the upstream refuses that request, the ledger sends the call once more exactly as the client wrote it. `AGENTICLEDGER_STREAM_USAGE=off` sends every request as written. | No: this is the product |
+| The LLM provider | Every forwarded call | The call, as the agent sent it. One default exception: a streamed chat completion that does not say whether it wants token usage is sent with `stream_options.include_usage` added, and the usage event that comes back is recorded and not relayed to the agent. The ledger does not send a request again because of this option. `AGENTICLEDGER_STREAM_USAGE=off` sends every request as written. | No: this is the product |
 | Alert webhook | `AGENTICLEDGER_ALERT_WEBHOOK_URL` set | Alert payloads (type, message, value, threshold, ids) and the daily digest (totals, top models and agents). No prompt content. | Yes |
 | OTLP collector | `AGENTICLEDGER_OTEL_ENDPOINT` set | One span per call carrying metadata only (provider, model, tokens, cost, finish reason, temperature, max_tokens, session, agent, user and handoff ids), never prompt or response content, and audit rows as log records | Yes |
 | Replay targets | `AGENTICLEDGER_REPLAY_API_KEY` or `AGENTICLEDGER_REPLAY_*` set, and an operator presses Replay | The captured prompt, re-sent to the target the operator chose | Yes |

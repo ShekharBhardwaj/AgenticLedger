@@ -109,123 +109,120 @@ def test_the_setting_is_read_from_the_environment_and_the_config_file(monkeypatc
     assert cluster.serve.call_args.kwargs["stream_usage"] == expected
 
 
-# ── An upstream that turns the option down ───────────────────────────────────
+# ── A server that turns the option down ──────────────────────────────────────
+# No second attempt and nothing remembered: a refusal is an integration
+# mismatch. The answer is relayed as it is and the record says why.
 
-def _strict(status):
-    def upstream(request):
-        if "stream_options" in json.loads(request.content):
-            return httpx.Response(status, json={"error": {"message": "Unrecognized request argument: stream_options"}})
-        return stream_response(NO_USAGE)
-    return upstream
+REFUSAL = {"error": {"message": "param `stream_options` is not supported on OCI"}}
 
 
-@pytest.mark.parametrize("status", [400, 404, 415, 422, 501])
-def test_a_refused_request_is_resent_as_the_client_wrote_it(proxy, status):
-    client = proxy(handler=_strict(status))
-    first = _post(client, BODY)
-    assert first.status_code == 200 and first.content == NO_USAGE
-    sent = [r.content for r in client.upstream.requests]
-    assert len(sent) == 2 and "stream_options" in json.loads(sent[0]) and sent[1] == _raw(BODY)
-    # One record, for the answer the client got.
-    assert _explain(client, first)["status_code"] == 200
-    # The upstream is remembered: later calls go straight through, once.
-    second = _post(client, BODY)
-    assert second.status_code == 200
-    assert [r.content for r in client.upstream.requests[2:]] == [_raw(BODY)]
+@pytest.mark.parametrize("status", [400, 403, 404, 415, 422, 500, 501])
+def test_a_refusal_of_the_option_is_relayed_once_and_the_record_explains_it(proxy, status):
+    client = proxy(handler=httpx.Response(status, json=REFUSAL))
+    for _ in range(3):
+        response = _post(client, BODY)
+        assert response.status_code == status and response.json() == REFUSAL
+    # One upstream request per call, each carrying the option: nothing is
+    # resent and nothing is remembered.
+    assert len(client.upstream.requests) == 3
+    assert all(json.loads(r.content)["stream_options"] == {"include_usage": True}
+               for r in client.upstream.requests)
+    detail = _explain(client, response)["error_detail"]
+    assert "not supported on OCI" in detail and app_module.USAGE_OPTION_REFUSED_HINT in detail
 
 
-def test_a_refusal_on_a_routed_call_is_resent_too(proxy):
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 422, 429, 500, 503])
+def test_a_failure_that_does_not_name_the_option_is_relayed_once_without_the_hint(proxy, status):
+    client = proxy(handler=httpx.Response(status, json={"error": {"message": "model not on this key"}}))
+    assert _post(client, BODY).status_code == status
+    response = _post(client, BODY)
+    assert len(client.upstream.requests) == 2
+    assert app_module.USAGE_OPTION_REFUSED_HINT not in _explain(client, response)["error_detail"]
+
+
+def test_the_hint_is_only_for_an_option_the_ledger_added(proxy):
+    """A client that set the option itself, or a ledger set to off, sent the
+    request as written: the server's message is about the client's own field."""
+    client = proxy(handler=httpx.Response(400, json=REFUSAL))
+    response = _post(client, dict(BODY, stream_options={"include_usage": True}))
+    assert app_module.USAGE_OPTION_REFUSED_HINT not in _explain(client, response)["error_detail"]
+    client = proxy(handler=httpx.Response(400, json=REFUSAL), stream_usage="off")
+    response = _post(client, BODY)
+    assert client.upstream.requests[-1].content == _raw(BODY)
+    assert app_module.USAGE_OPTION_REFUSED_HINT not in _explain(client, response)["error_detail"]
+
+
+@pytest.mark.parametrize("status,body,options,hinted", [
+    (400, {"error": {"message": "Unknown parameter: INCLUDE_USAGE"}}, None, True),     # either name, any case
+    (422, {"detail": [{"loc": ["body", "stream_options"], "msg": "Extra inputs are not permitted"}]}, None, True),
+    (429, {"error": {"message": "rate limited", "request": {"stream_options": {}}}}, None, False),   # echoes the request
+    (401, {"error": {"message": "bad key for call with stream_options"}}, None, False),
+    (400, {"error": {"message": "stream_options.include_obfuscation is not supported"}},
+     {"include_obfuscation": True}, False),                                              # the client's own option
+])
+def test_the_hint_appears_only_when_the_answer_can_be_about_the_added_option(proxy, status, body, options, hinted):
+    client = proxy(handler=httpx.Response(status, json=body))
+    response = _post(client, BODY if options is None else dict(BODY, stream_options=options))
+    assert response.status_code == status
+    assert (app_module.USAGE_OPTION_REFUSED_HINT in _explain(client, response)["error_detail"]) is hinted
+
+
+def test_the_hint_survives_when_only_metadata_is_kept(proxy):
+    """Server messages are dropped at that level. The ledger's own sentence
+    holds no request content and is the only explanation left."""
+    client = proxy(handler=httpx.Response(400, json=REFUSAL), capture_level="metadata")
+    detail = _explain(client, _post(client, BODY))["error_detail"]
+    assert detail == app_module.USAGE_OPTION_REFUSED_HINT and "OCI" not in detail
+    client = proxy(handler=httpx.Response(400, json={"error": {"message": "secret prompt text"}}),
+                   capture_level="metadata")
+    assert _explain(client, _post(client, BODY))["error_detail"] is None
+
+
+def test_a_routed_call_that_cannot_connect_is_recorded_under_the_model_sent(proxy):
+    def down(request):
+        raise httpx.ConnectError("refused")
+
     rule = dict(provider="openai", model="desk", targets={"gpt-4o-mini": 1})
-    client = proxy(handler=_strict(400), gateway_config={"routes": [rule]})
-    body = dict(BODY, model="desk")
-    assert _post(client, body, authorization="Bearer test").status_code == 200
-    first, second = (json.loads(r.content) for r in client.upstream.requests)
-    assert first["stream_options"] == {"include_usage": True} and "stream_options" not in second
-    assert first["model"] == second["model"] == "gpt-4o-mini"
-    assert _post(client, body, authorization="Bearer test").status_code == 200
-    assert "stream_options" not in client.upstream.last_json() and len(client.upstream.requests) == 3
+    client = proxy(handler=down, gateway_config={"routes": [rule]})
+    response = _post(client, dict(BODY, model="desk"), authorization="Bearer test")
+    assert response.status_code == 502
+    assert _explain(client, response)["model_id"] == "gpt-4o-mini"
 
 
-# 403 and 500 are what a company gateway with a strict request policy answers.
-# They are also what a passing fault looks like, so it takes two in a row
-# before the upstream is remembered.
-@pytest.mark.parametrize("status", [403, 500])
-def test_a_strict_gateway_is_served_and_remembered_after_two_refusals(proxy, status):
-    client = proxy(handler=_strict(status))
-    for _ in range(2):
-        answer = _post(client, BODY)
-        assert answer.status_code == 200 and answer.content == NO_USAGE
-    sent = [r.content for r in client.upstream.requests]
-    assert len(sent) == 4 and sent[1] == sent[3] == _raw(BODY)
-    assert "stream_options" in json.loads(sent[0]) and "stream_options" in json.loads(sent[2])
-    assert _post(client, BODY).status_code == 200
-    assert [r.content for r in client.upstream.requests[4:]] == [_raw(BODY)]
-
-
-@pytest.mark.parametrize("status", [403, 500])
-def test_one_passing_fault_does_not_switch_usage_off(proxy, status):
-    """A single 500 on the first call must not cost exact usage for every
-    later call to that model."""
-    answers = iter([httpx.Response(status, json={"error": {"message": "try again"}})])
-
+def test_a_failure_says_nothing_about_the_next_call(proxy):
+    """Failing and good calls in any order: every call is sent once, with the
+    option, and every good call records exact usage."""
     def upstream(request):
-        return next(answers, None) or stream_response(sse(CONTENT, USAGE))
+        if request.headers["authorization"] == "Bearer denied":
+            return httpx.Response(403, json={"error": {"message": "key not allowed this model"}})
+        return stream_response(sse(CONTENT, USAGE))
 
     client = proxy(handler=upstream)
-    assert _post(client, BODY).status_code == 200
-    assert not client.app.state.stream_usage_refused
-    for _ in range(3):
-        assert _post(client, BODY).status_code == 200
+    for key in ["denied", "allowed", "denied", "denied", "allowed", "allowed", "denied"]:
+        response = _post(client, BODY, authorization=f"Bearer {key}")
         assert client.upstream.last_json()["stream_options"] == {"include_usage": True}
-    assert len(client.upstream.requests) == 5
-    assert not client.app.state.stream_usage_refused and not client.app.state.stream_usage_doubt
+        if key == "allowed":
+            assert _explain(client, response)["tokens_in"] == 500000
+    assert len(client.upstream.requests) == 7
 
 
-@pytest.mark.parametrize("status", [400, 403, 500])
-def test_an_upstream_that_fails_either_way_is_not_sent_every_call_twice(proxy, status):
-    client = proxy(handler=httpx.Response(status, json={"error": {"message": "no"}}))
-    for _ in range(4):
-        assert _post(client, BODY).status_code == status
-    # Twice for the first call, once for each call after it.
-    assert len(client.upstream.requests) == 5
-    assert [r.content for r in client.upstream.requests[2:]] == [_raw(BODY)] * 3
-    # Healthy again: that call goes out as written, and the one after asks.
-    client.upstream.set(stream_response(sse(CONTENT, USAGE)))
-    assert _post(client, BODY).status_code == 200
-    assert "stream_options" not in client.upstream.last_json()
-    assert _post(client, BODY).status_code == 200
-    assert client.upstream.last_json()["stream_options"] == {"include_usage": True}
-
-
-# Statuses a request field cannot cause: a resend would only double the load.
-@pytest.mark.parametrize("status", [401, 402, 407, 408, 413, 429, 502, 503, 504, 524, 529])
-def test_failures_the_option_cannot_cause_are_relayed_without_a_second_attempt(proxy, status):
-    client = proxy(handler=httpx.Response(status, json={"error": {"message": "no"}}))
-    assert _post(client, BODY).status_code == status
-    assert len(client.upstream.requests) == 1
-
-
-def test_a_request_that_fails_either_way_is_not_blamed_on_the_option(proxy):
-    client = proxy(handler=httpx.Response(400, json={"error": {"message": "messages is empty"}}))
+def test_a_server_that_ignores_the_option_leaves_tokens_and_cost_empty(proxy):
+    """Some servers accept the request and send no usage event. There is no
+    count to record, and the ledger does not invent one."""
+    client = proxy(handler=stream_response(NO_USAGE))
     response = _post(client, BODY)
-    # The client sees what its own request produces, and nothing is remembered.
-    assert response.status_code == 400 and "messages is empty" in response.text
-    assert client.upstream.requests[1].content == _raw(BODY) and len(client.upstream.requests) == 2
-    assert not client.app.state.stream_usage_refused
-    client.upstream.set(stream_response(sse(CONTENT, USAGE)))
-    # The call after a double failure goes out once, as written. Then the
-    # ledger asks again.
-    assert _post(client, BODY).status_code == 200 and _post(client, BODY).status_code == 200
-    assert client.upstream.last_json()["stream_options"] == {"include_usage": True}
+    assert response.status_code == 200 and response.content == NO_USAGE
+    row = _explain(client, response)
+    assert row["tokens_in"] is None and row["tokens_out"] is None and row["cost_usd"] is None
+    assert row["error_detail"] is None
 
 
-@pytest.mark.parametrize("status", [403, 500])
-def test_an_upstream_that_took_the_option_before_is_not_sent_a_failure_twice(proxy, status):
-    client = proxy(handler=stream_response(sse(CONTENT, USAGE)))
-    assert _post(client, BODY).status_code == 200
-    client.upstream.set(httpx.Response(status, json={"error": {"message": "no"}}))
-    assert _post(client, BODY).status_code == status
-    assert len(client.upstream.requests) == 2
+def test_a_refusal_on_a_routed_call_is_relayed_once(proxy):
+    rule = dict(provider="openai", model="desk", targets={"gpt-4o-mini": 1})
+    client = proxy(handler=httpx.Response(400, json=REFUSAL), gateway_config={"routes": [rule]})
+    response = _post(client, dict(BODY, model="desk"), authorization="Bearer test")
+    assert response.status_code == 400 and len(client.upstream.requests) == 1
+    assert app_module.USAGE_OPTION_REFUSED_HINT in _explain(client, response)["error_detail"]
 
 
 # ── The client sees the stream it asked for ──────────────────────────────────
@@ -275,44 +272,6 @@ def test_a_stream_that_ends_without_a_line_end_reaches_the_client_whole(proxy):
     data = sse(CONTENT, USAGE)[:-len(b"data: [DONE]\n\n")] + b"data: [DONE]"
     client = proxy(handler=stream_response(data))
     assert _post(client, BODY).content == sse(CONTENT)[:-2]
-
-
-def test_an_upstream_known_to_take_the_option_is_not_asked_twice(proxy):
-    """Once an upstream has answered a request that carried the option, a
-    later 4xx is about the request itself. It is relayed, not sent again."""
-    client = proxy(handler=stream_response(sse(CONTENT, USAGE)))
-    assert _post(client, BODY).status_code == 200
-    client.upstream.set(httpx.Response(400, json={"error": {"code": "content_filter"}}))
-    for _ in range(3):
-        assert _post(client, BODY).status_code == 400
-    assert len(client.upstream.requests) == 4
-    assert all("stream_options" in json.loads(r.content) for r in client.upstream.requests)
-
-
-def test_the_first_refused_answer_is_closed_and_the_record_shows_what_was_sent(proxy, monkeypatch):
-    closed = []
-
-    class Body(httpx.AsyncByteStream):
-        async def __aiter__(self):
-            yield b'{"error": {"message": "Unrecognized request argument: stream_options"}}'
-
-        async def aclose(self):
-            closed.append("first answer closed")
-
-    def upstream(request):
-        if "stream_options" in json.loads(request.content):
-            return httpx.Response(400, stream=Body())
-        closed.append("second request sent")
-        return stream_response(NO_USAGE)
-
-    client = proxy(handler=upstream)
-    assert _post(client, BODY).status_code == 200
-    assert closed == ["first answer closed", "second request sent"]
-    # Only so many upstreams are remembered.
-    monkeypatch.setattr(app_module, "_USAGE_UPSTREAMS_REMEMBERED", 0)
-    client = proxy(handler=upstream)
-    assert _post(client, BODY).status_code == 200
-    assert not client.app.state.stream_usage_refused
 
 
 def test_the_record_of_a_routed_call_names_the_model_that_was_sent(proxy):
@@ -809,27 +768,6 @@ def test_a_resumed_run_at_its_budget_says_how_much_is_estimated(tmp_path, monkey
 
 # ── Release check repairs ────────────────────────────────────────────────────
 
-def _mixed_gateway(request):
-    """One address, two backends: gpt-4o takes the option, gpt-4o-mini refuses it."""
-    body = json.loads(request.content)
-    if body["model"] == "gpt-4o-mini" and "stream_options" in body:
-        return httpx.Response(400, json={"error": {"message": "Unrecognized request argument supplied: stream_options"}})
-    return stream_response(NO_USAGE)
-
-
-@pytest.mark.parametrize("order", [("gpt-4o", "gpt-4o-mini"), ("gpt-4o-mini", "gpt-4o")])
-def test_what_one_model_accepts_is_not_assumed_for_another_on_the_same_address(proxy, order):
-    client = proxy(handler=_mixed_gateway)
-    for model in order + order:
-        assert _post(client, dict(BODY, model=model)).status_code == 200, model
-    asked = {m: ["stream_options" in json.loads(r.content) for r in client.upstream.requests
-                 if json.loads(r.content)["model"] == m] for m in order}
-    # The accepting model is asked every time. The refusing one is asked
-    # once, resent once, then left alone.
-    assert asked["gpt-4o"] == [True, True]
-    assert asked["gpt-4o-mini"] == [True, False, False]
-
-
 @pytest.mark.parametrize("max_tokens", [-1, -1000000, 0])
 @pytest.mark.parametrize("stream", [True, False])
 def test_a_max_tokens_that_is_not_positive_never_books_a_negative_estimate(proxy, max_tokens, stream):
@@ -913,3 +851,477 @@ def test_filter_survives_a_deeply_nested_line_and_reads_a_long_line_once(monkeyp
     stream = _event(CONTENT) + usage + b"data: [DONE]\n\n"
     out = b"".join(relay.feed(stream[i:i + 7]) for i in range(0, len(stream), 7)) + relay.flush()
     assert out == _event(CONTENT) + b"data: [DONE]\n\n"
+
+
+# ── A client that hangs up at the closing event ──────────────────────────────
+
+ANTHROPIC_END = (b'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":5}}}\n\n'
+                 b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,'
+                 b'"delta":{"type":"text_delta","text":"message_stop"}}\n\n')
+ANTHROPIC_STOP = b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path,sent,whole", [
+    (CHAT, sse(CONTENT, USAGE), True),                       # hangs up after [DONE]
+    (CHAT, sse(CONTENT, USAGE)[:-len(b"data: [DONE]\n\n")], False),   # cut before the end
+    ("/v1/messages", ANTHROPIC_END + ANTHROPIC_STOP, True),
+    ("/v1/messages", ANTHROPIC_END, False),                  # the words "message_stop" in the text are not the end
+])
+async def test_hanging_up_at_the_closing_event_is_not_a_partial_call(tmp_path, path, sent, whole):
+    """The OpenAI SDK closes the connection when it reads the last event. An
+    upstream behind a gateway may not have closed its side by then."""
+    import asyncio
+    app = app_module.create_app("http://upstream.test", f"sqlite:///{tmp_path}/hangup.db")
+    never = asyncio.Event()
+
+    async def body():
+        yield sent
+        await never.wait()        # the upstream keeps its side open
+
+    def upstream(request):
+        return httpx.Response(200, content=body(), headers={"content-type": "text/event-stream"})
+
+    delivered, got, status = asyncio.Event(), bytearray(), {}
+    payload = _raw({"model": "claude-sonnet-4-5" if "messages" in path else "gpt-4o",
+                    "messages": [], "stream": True, "max_tokens": 5})
+    inbox = [{"type": "http.request", "body": payload, "more_body": False}]
+
+    async def receive():
+        if inbox:
+            return inbox.pop()
+        await delivered.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if message["type"] == "http.response.start":
+            status.update(headers=dict(message["headers"]))
+        elif message["type"] == "http.response.body":
+            got.extend(message.get("body", b""))
+            if got:
+                delivered.set()
+
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+             "path": path, "raw_path": path.encode(), "query_string": b"", "scheme": "http",
+             "headers": [(b"content-type", b"application/json"), (b"host", b"localhost")],
+             "client": ("127.0.0.1", 5000), "server": ("127.0.0.1", 80)}
+    async with app.router.lifespan_context(app):
+        await app.state.client.aclose()
+        app.state.client = httpx.AsyncClient(transport=httpx.MockTransport(upstream),
+                                             base_url="http://upstream.test")
+        await asyncio.wait_for(app(scope, receive, send), 5)
+        for _ in range(200):
+            if not app.state.capture_tasks:
+                break
+            await asyncio.sleep(.01)
+        action_id = status["headers"][b"x-agenticledger-action-id"].decode()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as c:
+            row = (await c.get(f"/explain/{action_id}")).json()
+    assert row["status_code"] == 200
+    assert (row["error_detail"] is None) is whole
+    if not whole:
+        assert row["error_detail"].startswith("partial: client disconnected")
+
+
+_STOP = b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+_DELTA = b'data: {"type":"content_block_delta","delta":{"text":"event: message_stop and data: [DONE]"}}\n\n'
+
+
+@pytest.mark.parametrize("body,finished", [
+    (b"data: {}\n\ndata: [DONE]\n\n", True),
+    (b"data: {}\n\ndata: [DONE]", True),                       # not yet newline-terminated
+    (b"data: {}\r\n\r\ndata:[DONE]\r\n\r\n", True),             # CRLF, no space after the colon
+    (b"data: {}\ndata: [DONE]\n", True),                       # one line per event, no blank lines
+    (b"data: [DONE]\n\n: keep-alive\n\n", True),               # a comment after the end
+    (_STOP, True),
+    (b'data: {"type":"message_stop"}\n\n', True),              # no event line
+    (b'event: response.completed\ndata: {"type":"response.completed","response":{}}\n\n', True),
+    (b'event: response.incomplete\ndata: {"type":"response.incomplete"}\n\n', True),
+    (b"", False),
+    (b"data: {}\n\n", False),
+    (_DELTA, False),                                            # the words in the answer text
+    (_STOP[:-2], False),                                        # closing event still arriving
+    (b'event: response.completed\ndata: {"type":"response.completed","respon', False),
+    (b"data: [DONE]\n\ndata: {\"error\": {}}\n\n", False),      # something after the end
+])
+def test_which_streams_count_as_finished(body, finished):
+    from agenticledger.proxy.stream import stream_finished
+    assert stream_finished(body) is finished
+
+
+# ── The same calls without the version prefix ────────────────────────────────
+# LiteLLM serves /chat/completions as well as /v1/chat/completions, and its
+# own guides point clients at the short one.
+
+def test_a_streamed_call_without_the_version_prefix_is_recorded_with_its_tokens(proxy):
+    client = proxy(handler=stream_response(sse(CONTENT, USAGE)))
+    response = _post(client, BODY, path="/chat/completions")
+    assert response.status_code == 200 and b"usage" not in response.content
+    sent = client.upstream.requests[0]
+    assert sent.url.path == "/chat/completions"          # sent on exactly as written
+    assert json.loads(sent.content)["stream_options"] == {"include_usage": True}
+    row = _explain(client, response)
+    assert (row["tokens_in"], row["tokens_out"]) == (500000, 1)
+
+
+@pytest.mark.parametrize("path,body,answer,tokens", [
+    ("/chat/completions", {"model": "gpt-4o", "messages": []},
+     {"choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+      "usage": {"prompt_tokens": 7, "completion_tokens": 3}}, (7, 3)),
+    ("/messages", {"model": "claude-sonnet-5-6", "max_tokens": 5, "messages": []},
+     {"type": "message", "role": "assistant", "content": [{"type": "text", "text": "ok"}],
+      "stop_reason": "end_turn", "usage": {"input_tokens": 9, "output_tokens": 2}}, (9, 2)),
+    ("/responses", {"model": "gpt-4o", "input": "hi"},
+     {"object": "response", "status": "completed",
+      "output": [{"type": "message", "role": "assistant",
+                  "content": [{"type": "output_text", "text": "ok"}]}],
+      "usage": {"input_tokens": 4, "output_tokens": 6}}, (4, 6)),
+])
+def test_calls_without_the_version_prefix_are_recorded(proxy, path, body, answer, tokens):
+    client = proxy(handler=httpx.Response(200, json=answer))
+    response = _post(client, body, path=path)
+    assert response.status_code == 200
+    assert client.upstream.requests[0].url.path == path
+    row = _explain(client, response)
+    assert (row["tokens_in"], row["tokens_out"]) == tokens and row["model_id"] == body["model"]
+
+
+def test_a_gateway_rule_applies_without_the_version_prefix(proxy):
+    rule = dict(provider="openai", model="desk", targets={"gpt-4o-mini": 1})
+    answer = {"choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+              "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+    client = proxy(handler=httpx.Response(200, json=answer), gateway_config={"routes": [rule]})
+    response = _post(client, {"model": "desk", "messages": []}, path="/chat/completions",
+                     authorization="Bearer test")
+    assert response.status_code == 200
+    assert json.loads(client.upstream.requests[0].content)["model"] == "gpt-4o-mini"
+
+
+@pytest.mark.parametrize("path,body", [
+    ("/chat/completions", {"model": "gpt-4o-mini", "messages": []}),
+    ("/chat/completions", {"model": "gpt-4o-mini", "messages": [], "stream": True}),
+    ("/responses", {"model": "gpt-4o-mini", "input": "hi"}),
+    ("/messages", {"model": "gpt-4o-mini", "max_tokens": 5, "messages": []}),
+])
+def test_the_short_address_is_not_a_way_around_stop_or_the_deny_list(proxy, path, body):
+    """Unrecorded also meant unchecked: these calls used to pass every control."""
+    from agenticledger.proxy.policy import Policy
+    client = proxy(handler=httpx.Response(200, json={}), policy=Policy.from_values(deny_models="gpt-4o-*"))
+    denied = _post(client, body, path=path)
+    assert denied.status_code == 403 and denied.json()["error"]["type"] == "model_not_allowed"
+    client.post("/api/stop")
+    stopped = _post(client, dict(body, model="other"), path=path)
+    assert stopped.status_code == 429 and stopped.json()["error"]["type"] == "calls_stopped"
+    assert client.upstream.requests == []
+
+
+def test_counting_tokens_on_the_short_address_stays_free_and_recorded(proxy):
+    client = proxy(handler=httpx.Response(200, json={"input_tokens": 3}),
+                   upstream_url="https://api.anthropic.com")
+    client.post("/api/stop")
+    counted = _post(client, {"model": "claude-sonnet-5-6", "messages": [{"role": "user", "content": "hi"}]},
+                    path="/messages/count_tokens")
+    assert counted.status_code == 200 and counted.headers.get("x-agenticledger-action-id")
+
+
+def test_the_short_anthropic_address_goes_to_the_anthropic_host(proxy):
+    from tests.test_proxy import _swap_anthropic_client
+    client = proxy(upstream_auto=True)
+    seen: list[str] = []
+    _swap_anthropic_client(client, seen)
+    response = _post(client, {"model": "claude-sonnet-5-6", "max_tokens": 5, "messages": []}, path="/messages")
+    assert response.status_code == 200
+    assert seen and "api.anthropic.com" in seen[0] and client.upstream.last_request is None
+
+
+# ── The program itself ───────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("args,code,stream,text", [
+    (["--help"], 0, "stdout", "AGENTICLEDGER_STREAM_USAGE"),
+    (["-h"], 0, "stdout", "AGENTICLEDGER_UPSTREAM_URL"),
+    (["--version"], 2, "stderr", "takes no arguments"),
+    (["serve"], 2, "stderr", "takes no arguments"),
+    (["-OO-", "--help"], 0, "stdout", "takes no arguments"),     # no docstrings under -OO
+])
+def test_asking_the_program_for_help_starts_nothing(tmp_path, args, code, stream, text):
+    """`python -m agenticledger.proxy --help` used to start a ledger on
+    whatever database the environment named."""
+    import subprocess
+    import sys
+    tmp_path = tmp_path / "empty"
+    tmp_path.mkdir()
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "AGENTICLEDGER_PORT": "1",
+           "AGENTICLEDGER_HOST": "127.0.0.1", "AGENTICLEDGER_DSN": f"sqlite:///{tmp_path}/ledger.db"}
+    flags = ["-OO"] if args[0] == "-OO-" else []
+    args = [a for a in args if a != "-OO-"]
+    done = subprocess.run([sys.executable, *flags, "-m", "agenticledger.proxy", *args],
+                          cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+    assert done.returncode == code and text in getattr(done, stream)
+    assert list(tmp_path.iterdir()) == []       # no database, no config, no log
+
+
+# ── Other spellings of the same calls ────────────────────────────────────────
+# A gateway serves one model call at several addresses. Each reaches a model,
+# so each is recorded and held to the same limits.
+
+_CHAT_ANSWER = {"choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 7, "completion_tokens": 3}}
+_TEXT_ANSWER = {"object": "text_completion", "choices": [{"text": "hello", "index": 0, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2}}
+_SPELLINGS = [
+    ("/v1/chat/completions/", {"model": "gpt-4o-mini", "messages": []}, _CHAT_ANSWER, (7, 3)),
+    ("/chat/completions/", {"model": "gpt-4o-mini", "messages": []}, _CHAT_ANSWER, (7, 3)),
+    ("/openai/v1/chat/completions", {"model": "gpt-4o-mini", "messages": []}, _CHAT_ANSWER, (7, 3)),
+    ("/api/v1/chat/completions", {"model": "gpt-4o-mini", "messages": []}, _CHAT_ANSWER, (7, 3)),
+    ("/engines/gpt-4o-mini/chat/completions", {"messages": []}, _CHAT_ANSWER, (7, 3)),
+    ("/v1/engines/gpt-4o-mini/chat/completions", {"messages": []}, _CHAT_ANSWER, (7, 3)),
+    ("/v1/completions", {"model": "gpt-4o-mini", "prompt": "hi"}, _TEXT_ANSWER, (5, 2)),
+    ("/completions", {"model": "gpt-4o-mini", "prompt": ["a", "b"]}, _TEXT_ANSWER, (5, 2)),
+    ("/engines/gpt-4o-mini/completions", {"prompt": "hi"}, _TEXT_ANSWER, (5, 2)),
+    ("/openai/v1/responses", {"model": "gpt-4o-mini", "input": "hi"},
+     {"object": "response", "status": "completed", "output": [],
+      "usage": {"input_tokens": 4, "output_tokens": 6}}, (4, 6)),
+]
+
+
+@pytest.mark.parametrize("path,body,answer,tokens", _SPELLINGS)
+def test_every_spelling_of_a_model_call_is_recorded(proxy, path, body, answer, tokens):
+    client = proxy(handler=httpx.Response(200, json=answer))
+    response = _post(client, body, path=path)
+    assert response.status_code == 200 and response.json() == answer
+    assert client.upstream.requests[0].url.path == path          # sent on as written
+    row = _explain(client, response)
+    assert (row["tokens_in"], row["tokens_out"]) == tokens and row["model_id"] == "gpt-4o-mini"
+
+
+@pytest.mark.parametrize("path,body,answer,tokens", _SPELLINGS)
+def test_no_spelling_is_a_way_around_stop_or_the_deny_list(proxy, path, body, answer, tokens):
+    from agenticledger.proxy.policy import Policy
+    client = proxy(handler=httpx.Response(200, json=answer), policy=Policy.from_values(deny_models="gpt-4o-*"))
+    denied = _post(client, body, path=path)
+    assert denied.status_code == 403 and denied.json()["error"]["type"] == "model_not_allowed"
+    client.post("/api/stop")
+    stopped = _post(client, body, path=path)
+    assert stopped.status_code == 429 and stopped.json()["error"]["type"] == "calls_stopped"
+    assert client.upstream.requests == []
+
+
+def test_a_text_completion_keeps_its_prompt_and_answer(proxy):
+    client = proxy(handler=httpx.Response(200, json=_TEXT_ANSWER))
+    row = _explain(client, _post(client, {"model": "gpt-4o-mini", "prompt": "say hello"}, path="/v1/completions"))
+    assert row["messages"] == [{"role": "user", "content": "say hello"}] and row["content"] == "hello"
+
+
+@pytest.mark.parametrize("path", [
+    "/v1/threads/t1/messages",          # an assistant thread's messages, not a model call
+    "/v1/messages/batches",
+    "/v1/responses/r1/cancel",
+    "/v2/responses",
+    "/v1/embeddings",
+    "/v1/fine_tuning/completions",
+])
+def test_addresses_that_only_look_similar_are_relayed_untouched(proxy, path):
+    from agenticledger.proxy.policy import Policy
+    client = proxy(handler=httpx.Response(200, json={"ok": True}), policy=Policy.from_values(deny_models="*"))
+    response = _post(client, {"model": "gpt-4o-mini"}, path=path)
+    assert response.status_code == 200 and "x-agenticledger-action-id" not in response.headers
+    assert client.upstream.requests[0].url.path == path
+    # Stop means stop: while it is on, no POST goes out, recognised or not.
+    client.post("/api/stop")
+    stopped = _post(client, {"model": "gpt-4o-mini"}, path=path)
+    assert stopped.status_code == 429 and stopped.json()["error"]["type"] == "calls_stopped"
+    assert len(client.upstream.requests) == 1
+    assert client.get("/v1/models").status_code == 200           # reads stay open
+    client.delete("/api/stop")
+    assert _post(client, {"model": "gpt-4o-mini"}, path=path).status_code == 200
+
+
+# ── Addresses and bodies that tried to slip past ─────────────────────────────
+
+_MORE_SPELLINGS = [
+    ("/anthropic/v1/messages", {"model": "gpt-4o-mini", "max_tokens": 5, "messages": []}),
+    ("/api/v1/responses", {"model": "gpt-4o-mini", "input": "hi"}),             # OpenRouter
+    ("/api/v1/messages", {"model": "gpt-4o-mini", "max_tokens": 5, "messages": []}),
+    ("/api/v1/completions", {"model": "gpt-4o-mini", "prompt": "hi"}),
+    ("/v1/acct/gw/openai/responses", {"model": "gpt-4o-mini", "input": "hi"}),  # Cloudflare
+    ("/v1/acct/gw/anthropic/v1/messages", {"model": "gpt-4o-mini", "max_tokens": 5, "messages": []}),
+    ("/v1//chat/completions", {"model": "gpt-4o-mini", "messages": []}),
+    ("/engines/azure/gpt-4o-mini/chat/completions", {"messages": []}),          # a name with a slash
+    ("/engines/azure/gpt-4o-mini/completions", {"prompt": "hi"}),
+    ("/engines/gpt-4o-messages/chat/completions", {"messages": []}),            # a name that reads like a format
+    ("/engines/gpt-4o-responses/chat/completions", {"messages": []}),
+    ("/engines/gpt-4o-mini/chat/completions", {"model": "harmless", "messages": []}),   # the address wins
+]
+
+
+@pytest.mark.parametrize("path,body", _MORE_SPELLINGS)
+def test_harder_spellings_are_held_to_the_deny_list_and_stop(proxy, path, body):
+    from agenticledger.proxy.policy import Policy
+    client = proxy(handler=httpx.Response(200, json=_CHAT_ANSWER),
+                   policy=Policy.from_values(deny_models="gpt-4o-*, azure/gpt-4o-*"))
+    denied = _post(client, body, path=path)
+    assert denied.status_code == 403 and denied.json()["error"]["type"] == "model_not_allowed"
+    client.post("/api/stop")
+    assert _post(client, body, path=path).status_code == 429
+    assert client.upstream.requests == []
+
+
+def test_a_model_name_in_the_address_does_not_change_the_format_read(proxy):
+    client = proxy(handler=httpx.Response(200, json=_CHAT_ANSWER))
+    row = _explain(client, _post(client, {"messages": [{"role": "user", "content": "hi"}]},
+                                 path="/engines/my-messages-model/chat/completions"))
+    assert row["provider"] == "openai" and row["model_id"] == "my-messages-model"
+    assert (row["tokens_in"], row["tokens_out"]) == (7, 3) and row["messages"]
+
+
+@pytest.mark.parametrize("path,arrives", [
+    ("/v1/messages%3Fbeta=true", "/v1/messages%3Fbeta=true"),
+    ("/v1/chat/completions%3Fx=1", "/v1/chat/completions%3Fx=1"),
+    ("/v1/messages%23x", "/v1/messages%23x"),
+])
+def test_an_encoded_query_mark_stays_part_of_the_address(proxy, path, arrives):
+    """It used to be decoded on the way out, so a call judged as an unknown
+    address arrived at the model address, unrecorded and unchecked."""
+    client = proxy(handler=httpx.Response(404, json={}))
+    _post(client, {"model": "gpt-4o", "messages": []}, path=path)
+    assert client.upstream.requests[0].url.raw_path.decode() == arrives
+
+
+@pytest.mark.parametrize("judged,sent", [
+    ("v1/chat%2Fcompletions", "/v1/chat%252Fcompletions"),      # arrived doubly encoded: stays one address
+    ("v1/chat/%63ompletions", "/v1/chat/%2563ompletions"),
+    ("engines/gpt%2D4o/chat/completions", "/engines/gpt%252D4o/chat/completions"),
+    ("v1/messages?beta=true", "/v1/messages%3Fbeta%3Dtrue"),
+    ("model/anthropic.claude-3:0/invoke", "/model/anthropic.claude-3:0/invoke"),
+    ("v1/chat/completions", "/v1/chat/completions"),
+])
+def test_the_address_sent_decodes_back_to_the_address_judged(judged, sent):
+    from urllib.parse import unquote
+    client = app_module.httpx.AsyncClient(base_url="http://upstream.test")
+    out = app_module._upstream_path(client, judged)
+    assert unquote(out) == f"/{judged}" and (out == sent or unquote(out) == unquote(sent))
+
+
+@pytest.mark.parametrize("path", ["/v1/x/%2e%2e/messages", "/v1/x/%2E%2E/chat/completions", "/v1/%2e/responses"])
+def test_an_address_with_dot_segments_is_refused(proxy, path):
+    client = proxy(handler=httpx.Response(200, json=_CHAT_ANSWER))
+    response = client.post(path, content=_raw({"model": "gpt-4o", "messages": []}),
+                           headers={"content-type": "application/json"})
+    assert response.status_code == 400 and client.upstream.requests == []
+
+
+@pytest.mark.parametrize("body", [
+    b'{"model":"gpt-4o","messages":[],"n":' + b"9" * 5000 + b"}",
+    b'{"model":"gpt-4o","messages":[],"x":' + b"[" * 100000 + b"]" * 100000 + b"}",
+    b'{"model":"gpt-4o","messages":[]} x',                       # trailing bytes
+    b'{"model":"gpt-4o","messages":[]}{"model":"gpt-4o","messages":[]}',
+    b'{"model":"gpt-4o","messages":[{"role":"user","content":"\xff"}]}',
+    b"model=gpt-4o&prompt=Say+hi",                               # a form
+    b'["gpt-4o"]',
+    b'{"model":["gpt-4o"],"messages":[]}',                       # used to crash the lists
+    b'{"model":7,"messages":[]}',
+    b"",
+    b"\x1f\x8b\x08\x00compressed",                              # gzip
+])
+@pytest.mark.parametrize("path", [CHAT, "/v1/completions", "/completions", "/v1/responses", "/api/v1/messages"])
+def test_a_body_the_ledger_cannot_read_does_not_go_out(proxy, path, body):
+    from agenticledger.proxy.policy import Policy
+    client = proxy(handler=httpx.Response(200, json=_CHAT_ANSWER), policy=Policy.from_values(deny_models="gpt-4o*"))
+    if path == "/completions" and body.startswith(b"["):
+        pytest.skip("a list on a bare address names no model and is relayed")
+    response = client.post(path, content=body, headers={"content-type": "application/json"})
+    assert response.status_code == 400 and client.upstream.requests == []
+
+
+def test_counting_tokens_with_an_odd_body_is_still_relayed(proxy):
+    client = proxy(handler=httpx.Response(400, json={"error": "bad"}))
+    assert client.post("/v1/messages/count_tokens", content=b"not json").status_code == 400
+    assert len(client.upstream.requests) == 1
+
+
+@pytest.mark.parametrize("path,body", [
+    ("/serving-endpoints/chat/completions", {"model": "gpt-4o-mini", "messages": []}),   # any prefix
+    ("/engines/gpt-4o-mini/chat/completions/", {"messages": []}),
+    ("/r/run1/1/chat/completions", {"model": "gpt-4o-mini", "messages": []}),
+])
+def test_more_addresses_are_held_to_the_deny_list(proxy, path, body):
+    from agenticledger.proxy.policy import Policy
+    client = proxy(handler=httpx.Response(200, json=_CHAT_ANSWER), policy=Policy.from_values(deny_models="gpt-4o-*"))
+    assert _post(client, body, path=path).status_code == 403 and client.upstream.requests == []
+
+
+@pytest.mark.parametrize("body", [
+    {"model": "gpt-4o-mini", "prompt": "hi", "messages": None},
+    {"model": "gpt-4o-mini", "messages": 5},
+    {"model": 0, "messages": []},
+    {"model": False, "messages": []},
+])
+def test_a_body_of_the_wrong_shape_does_not_go_out_unrecorded(proxy, body):
+    client = proxy(handler=httpx.Response(200, json=_CHAT_ANSWER))
+    response = _post(client, body, path="/v1/completions" if "prompt" in body else CHAT)
+    if response.status_code == 200:      # readable after all: then it must be on the record
+        assert _explain(client, response)["tokens_in"] == 7
+    else:
+        assert response.status_code == 400 and client.upstream.requests == []
+
+
+def test_a_list_posted_to_a_bare_address_is_relayed(proxy):
+    client = proxy(handler=httpx.Response(202, text="Accepted"))
+    batch = [{"jsonrpc": "2.0", "method": "ping", "id": 1}]
+    response = client.post("/messages", json=batch)
+    assert response.status_code == 202 and json.loads(client.upstream.requests[0].content) == batch
+
+
+def test_stop_counts_the_other_posts_it_refuses(proxy):
+    client = proxy(handler=httpx.Response(200, json={}))
+    client.post("/api/stop")
+    for _ in range(3):
+        assert _post(client, {"model": "m", "input": "x"}, path="/v1/embeddings").status_code == 429
+    assert 'agenticledger_refusals_total{reason="calls_stopped"} 3' in client.get("/metrics").text
+
+
+def test_an_azure_text_deployment_stream_is_sent_as_written(proxy):
+    client = proxy(handler=stream_response(NO_USAGE))
+    body = {"prompt": "hi", "stream": True}
+    _post(client, body, path="/openai/deployments/d/completions?api-version=2024-10-21")
+    assert json.loads(client.upstream.requests[0].content) == body
+
+
+
+@pytest.mark.parametrize("path,body", [
+    ("/messages/", {"jsonrpc": "2.0", "method": "tools/list", "id": 1}),     # the older MCP transport
+    ("/messages", {"channel": "general", "text": "hi"}),
+    ("/responses", {"survey": 3, "answers": []}),
+])
+def test_a_bare_address_without_a_model_is_not_a_model_call(proxy, path, body):
+    from agenticledger.proxy.policy import Policy
+    client = proxy(handler=httpx.Response(202, text="Accepted"), policy=Policy.from_values(allow_models="gpt-*"))
+    response = _post(client, body, path=path)
+    assert response.status_code == 202 and "x-agenticledger-action-id" not in response.headers
+    assert client.upstream.requests[0].content == _raw(body)
+
+
+def test_a_streamed_text_completion_is_asked_for_usage(proxy):
+    stream = (b'data: {"choices":[{"text":"hel","index":0}]}\n\n'
+              b'data: {"choices":[{"text":"lo","index":0,"finish_reason":"stop"}]}\n\n'
+              b'data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2}}\n\n'
+              b"data: [DONE]\n\n")
+    client = proxy(handler=stream_response(stream))
+    response = _post(client, {"model": "gpt-4o-mini", "prompt": "hi", "stream": True}, path="/v1/completions")
+    assert json.loads(client.upstream.requests[0].content)["stream_options"] == {"include_usage": True}
+    assert b"usage" not in response.content and b"[DONE]" in response.content
+    row = _explain(client, response)
+    assert (row["tokens_in"], row["tokens_out"], row["content"]) == (5, 2, "hello")
+
+
+def test_a_list_of_prompts_is_kept_as_separate_messages(proxy):
+    client = proxy(handler=httpx.Response(200, json=_TEXT_ANSWER))
+    row = _explain(client, _post(client, {"model": "gpt-4o-mini", "prompt": ["a", "b"]}, path="/v1/completions"))
+    assert [m["content"] for m in row["messages"]] == ["a", "b"]
+
+
+def test_an_azure_deployment_keeps_its_own_kind():
+    path = "openai/deployments/gpt-4o/chat/completions"
+    assert app_module._call_path(path) == path
+    assert app_module._call_path("v1/chat/completions/") == "v1/chat/completions"
+    assert app_module._call_path("v1/threads/t1/messages") == "v1/threads/t1/messages"

@@ -58,7 +58,7 @@ from contextlib import ExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import AsyncIterator, Optional
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx2 as httpx
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
@@ -170,7 +170,14 @@ from .reservations import (
 )
 from .steps import build_steps
 from .store import Store
-from .stream import call_failed, detect_stream_error, is_stream_error, reconstruct_from_sse
+from .stream import (
+    USAGE_OPTION_REFUSED_HINT,
+    call_failed,
+    detect_stream_error,
+    is_stream_error,
+    reconstruct_from_sse,
+    stream_finished,
+)
 from .universal import Universal
 
 logger = logging.getLogger(__name__)
@@ -186,13 +193,49 @@ def _one_line(value: object) -> str:
 # Built SPA assets (dashboard-app/ → vite build). Absent in source checkouts.
 _SPA_DIR = Path(__file__).parent / "static"
 
-_DEFAULT_LLM_PATHS = {"v1/chat/completions", "v1/messages", "v1/responses"}
+_DEFAULT_LLM_PATHS = {"v1/chat/completions", "v1/completions", "v1/messages", "v1/responses"}
 _extra = os.getenv("AGENTICLEDGER_EXTRA_PATHS", "")
-_LLM_PATHS = _DEFAULT_LLM_PATHS | {p.strip() for p in _extra.split(",") if p.strip()}
+_LLM_PATHS = _DEFAULT_LLM_PATHS | {p.strip().strip("/") for p in _extra.split(",") if p.strip().strip("/")}
 # Free metering endpoints: captured for a complete record, but exempt from
 # rate-limit/budget enforcement (the calls cost nothing) and never streamed.
 _COUNT_TOKENS_PATHS = {"v1/messages/count_tokens"}
 _CAPTURED_PATHS = _LLM_PATHS | _COUNT_TOKENS_PATHS
+# The same calls under other spellings. Gateways serve a model call at more
+# than one address: without the version prefix (LiteLLM's own guides use that
+# one), under /openai or /anthropic, behind an account or gateway prefix
+# (OpenRouter's api/v1/, Cloudflare's v1/<account>/<gateway>/openai/), as
+# /engines/<model>/..., or with a trailing slash. Each of them reaches a
+# model, so each is recorded and held to the same limits. "chat/completions"
+# means one thing wherever it sits. The shorter names are also used for other
+# things (a thread's messages), so they count only directly under v1/,
+# openai/ or anthropic/, as /engines/<model>/..., or on their own.
+_CALL_TAILS = ("messages/count_tokens", "chat/completions", "completions", "responses", "messages")
+_CALL_PREFIX = re.compile(r"(?:(?:.*/)?(?:v1|openai|anthropic)/)?(?:engines/.+/)?")
+# On their own these names are common outside model APIs too (/messages is
+# also an MCP transport), so there the body has to name a model to count.
+_BARE_TAILS = frozenset({"messages", "responses", "completions", "messages/count_tokens"})
+
+
+def _call_path(path: str) -> str:
+    """The path used to decide what kind of call this is. The request
+    itself is still sent upstream on the path the client wrote."""
+    plain = re.sub(r"/{2,}", "/", path).strip("/")
+    if plain in _CAPTURED_PATHS or providers.captures(plain):
+        return plain
+    for tail in _CALL_TAILS:
+        if plain == tail or plain.endswith(f"/{tail}"):
+            prefix = plain[:len(plain) - len(tail)]
+            if tail == "chat/completions" or _CALL_PREFIX.fullmatch(prefix):
+                return f"v1/{tail}"
+            break
+    return path
+
+
+def _unsendable(path: str) -> bool:
+    """A path that would not reach the upstream as it reads here. A `.` or
+    `..` segment is resolved on the way out, so the call would be judged as
+    one address and arrive at another. No model API uses them."""
+    return any(segment in (".", "..") for segment in path.split("/"))
 
 _AL_HEADERS = {
     "x-agenticledger-session-id",
@@ -694,19 +737,6 @@ def create_app(
     app.state.capture_truncated = 0
     stream_usage = stream_usage_mode(stream_usage)
     app.state.stream_usage = stream_usage
-    # Upstreams that turned down a request carrying the usage option and then
-    # accepted the client's own body. Later calls go to them unchanged.
-    app.state.stream_usage_refused = set()
-    # Upstreams that answered a request carrying the option with success.
-    # A later 4xx from them is about the request itself and is not resent.
-    app.state.stream_usage_accepted = set()
-    # Refused once with a status that is often a passing fault (403, 500):
-    # a second such refusal is needed before the upstream is remembered. A
-    # call that succeeds with the option in between clears the first.
-    app.state.stream_usage_doubt = set()
-    # Failed with the option and again without it, so the option was not the
-    # cause. The next call goes out once, as written, until one succeeds.
-    app.state.stream_usage_failing = set()
     app.state.capture_persisted = 0
     app.state.refusals = {}
     app.state.calls_stopped = None
@@ -2817,8 +2847,11 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                 means="A streamed chat call reports its token counts only when asked. "
                       "On: when a client does not say either way, the ledger asks, "
                       "and keeps the extra usage event out of the client's stream. "
-                      "If the upstream turns the request down, the ledger sends the "
-                      "client's own request once and stops asking that upstream. "
+                      "A server that refuses the option fails the call. When its "
+                      "answer names the option, the call's record says so: choose "
+                      "Off, which applies to every server this ledger talks to. A "
+                      "server that reports no counts for streamed calls leaves "
+                      "tokens and cost empty. "
                       "Keep: the ledger asks and relays the stream untouched, usage "
                       "event included. Choose it when your upstream sends that event "
                       "whether asked or not and your clients read it. "
@@ -4424,8 +4457,15 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             return await _forward(request, path, admission)
 
     async def _forward(request: Request, path: str, admission: ExitStack) -> Response:
+        # One tidy address for everything that follows: what is judged below
+        # is the same string that is sent upstream. Repeated slashes are
+        # dropped here, because an HTTP client reads a leading // as a host
+        # name and would send the rest somewhere else.
+        path = re.sub(r"/{2,}", "/", path).lstrip("/")
         if path == "api/managed" or path.startswith("api/managed/"):
             raise HTTPException(404, "Unknown managed gateway endpoint.")
+        if _unsendable(path):
+            raise HTTPException(400, "This address contains a . or .. segment.")
         # A misdirected agent bearer must never travel to a model provider.
         if any(part.startswith(AGENT_PREFIX)
                for value in request.headers.getlist("authorization") for part in value.split()):
@@ -4543,15 +4583,45 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         # capture, and normalization all need it, and coding-agent bodies can
         # be megabytes of context.
         body_json: Optional[dict] = None
-        if request.method == "POST" and (path in _CAPTURED_PATHS or providers.captures(path)):
+        kind = _call_path(path)
+        if request.method == "POST" and (kind in _CAPTURED_PATHS or providers.captures(path)):
+            parsed = None
             with suppress(ValueError, RecursionError):
                 parsed = json.loads(body_bytes)
                 if isinstance(parsed, dict):
                     body_json = parsed
-            if body_json is None and (governance.rules or governance.shared) and path not in _COUNT_TOKENS_PATHS:
-                await _audit(None, request, "policy_denied", details="invalid request body", actor_source="ingest")
-                return JSONResponse({"error": {"type": "policy_denied", "message": "Expected a JSON object."}},
-                                    status_code=400)
+            counting = kind in _COUNT_TOKENS_PATHS
+            bare = path.strip("/") in _BARE_TAILS
+            if bare and (isinstance(parsed, list) or (body_json is not None and "model" not in body_json)):
+                body_json = None        # a readable body that names no model: not a model call
+            elif body_json is None and not counting:
+                # A body the ledger cannot read cannot be recorded or checked
+                # against any limit, and some servers would still answer it
+                # (a form, trailing bytes, a number Python refuses). It does
+                # not go out.
+                if governance.rules or governance.shared:
+                    await _audit(None, request, "policy_denied", details="invalid request body",
+                                 actor_source="ingest")
+                    return JSONResponse({"error": {"type": "policy_denied", "message": "Expected a JSON object."}},
+                                        status_code=400)
+                return JSONResponse({"error": {"type": "invalid_request", "message":
+                                     "Expected a JSON object, not compressed. The ledger does not pass "
+                                     "on a model call it cannot read."}}, status_code=400)
+            elif body_json is not None and not counting:
+                model = body_json.get("model")
+                readable = model is None or isinstance(model, str)
+                if readable:
+                    # The same reading every limit and the record depend on.
+                    # A body it cannot make sense of would go out unrecorded.
+                    try:
+                        normalize_request(body_json, path)
+                    except Exception:
+                        readable = False
+                if not readable:
+                    return JSONResponse({"error": {"type": "invalid_request", "message":
+                                         "The ledger could not read this request as a model call "
+                                         "(check the types of model, messages, input or prompt)."}},
+                                        status_code=400)
 
         async def incident(direction, reason):
             await _audit(None, request, "guardrail", team_name, f"{direction} · {reason}",
@@ -4565,7 +4635,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                 request.app.state.stopped_runs = set(await store.get_labels("stopped"))
 
         is_llm_path = body_json is not None
-        is_count_tokens = is_llm_path and path in _COUNT_TOKENS_PATHS
+        is_count_tokens = is_llm_path and kind in _COUNT_TOKENS_PATHS
         is_streaming = is_llm_path and not is_count_tokens and providers.streams(path, body_json)
         is_llm_call = is_llm_path and not is_streaming
 
@@ -4646,6 +4716,16 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         if is_llm_path and not is_count_tokens and request.app.state.calls_stopped:
             return await _file_refusal(
                 "calls_stopped", _stop_message(request.app.state.calls_stopped))
+        # Stop means stop. A POST the ledger does not recognise as a model
+        # call (embeddings, images, another provider's own format) may still
+        # reach a model, so it does not go out either. There is no record
+        # shape for it: the answer says why. Reads (GET) and count_tokens
+        # stay open.
+        if (request.method == "POST" and not is_llm_path and kind not in _COUNT_TOKENS_PATHS
+                and request.app.state.calls_stopped):
+            _count_refusal(request.app, "calls_stopped")
+            return JSONResponse({"error": {"type": "calls_stopped", "message":
+                                 _stop_message(request.app.state.calls_stopped)}}, status_code=429)
 
         # ── Allow and deny lists ─────────────────────────────────────────────
         # The fleet's lists, then the team card's: a card can only narrow.
@@ -4701,7 +4781,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                     f"DELETE /api/sessions/{_sid}/loop-block",
                     status=429, headers={"Retry-After": "60"})
 
-        route = universal.plan(pool) if managed else (gateway.plan(path, body_json, len(body_bytes))
+        route = universal.plan(pool) if managed else (gateway.plan(kind, body_json, len(body_bytes))
                  if gateway.pools else None)
         if route:
             # Every possible dispatch is governed, including a retry after a 429.
@@ -4989,7 +5069,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
 
         lookup = None
         if (route and route.pool.active and route.pool.rule.get("semantic_cache") and gateway.allow_cache
-                and path == "v1/chat/completions"):
+                and kind == "v1/chat/completions"):
             lookup = await gateway.cache.lookup(request, body_json, route)
             if stopped():
                 return await _file_refusal("calls_stopped", "Gateway dispatch stopped by operator.")
@@ -5143,82 +5223,32 @@ async def _streaming_proxy(
     query = dict(request.query_params)
     state = request.app.state
     # A streamed chat completion reports usage only when asked. Ask when the
-    # client left the choice open, unless this upstream has turned the
-    # option down before.
-    asked_json = body_json
-    usage_key = None
-
-    def _usage_key(model):
-        # Per model: one address can front several backends (a gateway), and
-        # what one of them accepts says nothing about the next.
-        return (str(client.base_url), path, query.get("api-version", ""), str(model or ""))
-
-    if (state.stream_usage != "off" and path.rstrip("/").endswith("/chat/completions")
+    # client left the choice open. A server that turns the option down is an
+    # integration mismatch: its answer is relayed as it is, the record says
+    # why, and `stream_usage = off` sends every request as written.
+    sent_json = body_json
+    if (state.stream_usage != "off" and (f"/{path}".rstrip("/").endswith("/chat/completions") or _call_path(path) == "v1/completions")
             and providers.for_path(path).wire in ("openai-chat", "azure-openai")):
-        usage_key = _usage_key(body_json.get("model"))
-        candidates = [_usage_key(m) for m in route.models] if route else [usage_key]
-        held = [key for key in candidates if key in state.stream_usage_failing]
-        if not held and not any(key in state.stream_usage_refused for key in candidates):
-            asked_json = with_stream_usage(body_json)
-    else:
-        held = []
-    asked = asked_json is not body_json
-
-    async def _open(payload_json: dict, payload_bytes: bytes, plan=route):
-        headers = _outbound_headers(request.app, client, path, request.method,
-                                    forward_headers, payload_bytes, query)
-        if plan:
-            return await plan.send(
-                client, _upstream_path(client, path), payload_json, headers, query, stopped, stream=True)
-        context = client.stream(
-            method=request.method, url=_upstream_path(client, path),
-            content=payload_bytes, headers=headers, params=query,
-        )
-        return await context.__aenter__(), context
+        sent_json = with_stream_usage(body_json)
+    asked = sent_json is not body_json
+    sent_bytes = json.dumps(sent_json, separators=(",", ":")).encode() if asked else body_bytes
 
     start = time.monotonic()
-    sent_json = asked_json
     try:
-        upstream, stream_ctx = await _open(
-            asked_json, json.dumps(asked_json, separators=(",", ":")).encode() if asked else body_bytes)
-        if asked and route:
-            usage_key = _usage_key(route.model)   # the model the route settled on
-        if held and upstream.status_code < 400:
-            # Healthy again: the next call asks for usage as usual.
-            state.stream_usage_failing.difference_update(held)
-        if asked and upstream.status_code < 400:
-            state.stream_usage_doubt.discard(usage_key)
-            if len(state.stream_usage_accepted) < _USAGE_UPSTREAMS_REMEMBERED:
-                state.stream_usage_accepted.add(usage_key)
-        elif (asked and upstream.status_code in _USAGE_OPTION_REFUSED
-              and usage_key not in state.stream_usage_accepted):
-            first_status = upstream.status_code
-            # Refused before any byte reached the client. A provider has
-            # generated nothing at that point. Send the client's own body
-            # once: the client must never see a failure its own request
-            # would not get.
-            await stream_ctx.__aexit__(None, None, None)
-            asked, sent_json = False, body_json
-            if route:
-                # Same model the route settled on. Only the option is dropped.
-                body_json["model"] = route.model
-                body_bytes = json.dumps(body_json, separators=(",", ":")).encode()
-            upstream, stream_ctx = await _open(body_json, body_bytes, None)
-            if upstream.status_code >= 400:
-                # Both failed, so the option was not the cause. Do not send
-                # the next call twice as well.
-                if len(state.stream_usage_failing) < _USAGE_UPSTREAMS_REMEMBERED:
-                    state.stream_usage_failing.add(usage_key)
-            elif first_status in _USAGE_OPTION_MAYBE and usage_key not in state.stream_usage_doubt:
-                # One 403 or 500 can be a passing fault. Ask again next time.
-                if len(state.stream_usage_doubt) < _USAGE_UPSTREAMS_REMEMBERED:
-                    state.stream_usage_doubt.add(usage_key)
-            elif len(state.stream_usage_refused) < _USAGE_UPSTREAMS_REMEMBERED:
-                state.stream_usage_doubt.discard(usage_key)
-                state.stream_usage_refused.add(usage_key)
+        headers = _outbound_headers(request.app, client, path, request.method,
+                                    forward_headers, sent_bytes, query)
+        if route:
+            upstream, stream_ctx = await route.send(
+                client, _upstream_path(client, path), sent_json, headers, query, stopped, stream=True)
+        else:
+            stream_ctx = client.stream(
+                method=request.method, url=_upstream_path(client, path),
+                content=sent_bytes, headers=headers, params=query,
+            )
+            upstream = await stream_ctx.__aenter__()
     except httpx.TransportError as exc:
         return await _upstream_unreachable(
-            request, path, body_json, action_id, meta, capture,
+            request, path, sent_json, action_id, meta, capture,
             budget_warning, exc, (time.monotonic() - start) * 1000, True,
             reservation)
     # The client did not ask for the usage event, so it is captured for the
@@ -5266,6 +5296,9 @@ async def _streaming_proxy(
         head = f"upstream {upstream.status_code} on {request.method} /{path}"
         detail = f"{head}: {body_text}" if body_text else f"{head} (no error body)"
         detail = _classify_failure(upstream.status_code, body_json, detail)
+        if (asked and not body_json.get("stream_options")
+                and upstream.status_code not in _NOT_ABOUT_THE_OPTION and _names_usage_option(raw)):
+            detail = f"{detail}. {USAGE_OPTION_REFUSED_HINT}"
         mismatch = wire_format_mismatch(path, str(client.base_url))
         if mismatch:
             detail = f"{detail} — {mismatch}"
@@ -5319,9 +5352,14 @@ async def _streaming_proxy(
             # cancellation that tore the stream down, losing the record.
             if canonical_req is not None and not captured:
                 try:
+                    # A client that hangs up right after the closing event
+                    # got the whole answer, even if the upstream had not
+                    # closed its side yet.
+                    whole = (buffer is not None and upstream.status_code == 200
+                             and stream_finished(buffer))
                     _spawn_capture(
                         request.app, capture,
-                        _build_job(buffer, completed=False), action_id,
+                        _build_job(buffer, completed=whole), action_id,
                     )
                 except Exception:
                     _record_capture_drop(request.app, action_id)
@@ -5342,18 +5380,15 @@ async def _streaming_proxy(
     )
 
 
-# Statuses an upstream answers when it does not accept the usage option.
-# A provider says 400, 404, 415, 422 or 501. A company gateway with a strict
-# request policy may say 403 or 500. One resend of the client's own request
-# is sent after any of these. Everything else (credentials, billing, size,
-# rate limits, timeouts, an upstream that is down) is relayed as it is: a
-# request field cannot cause those, and a resend would double the load.
-_USAGE_OPTION_REFUSED = frozenset({400, 403, 404, 415, 422, 500, 501})
-# The two that are also what a passing fault looks like. An upstream is
-# remembered as refusing only after two of these with no accepted call
-# between them.
-_USAGE_OPTION_MAYBE = frozenset({403, 500})
-_USAGE_UPSTREAMS_REMEMBERED = 1024
+def _names_usage_option(body: bytes) -> bool:
+    text = body[:4096].lower()
+    return b"stream_options" in text or b"include_usage" in text
+
+
+# Credentials and rate limits are decided before a server reads the request
+# fields, so an answer of that kind that happens to echo the request is not
+# about the option.
+_NOT_ABOUT_THE_OPTION = frozenset({401, 407, 429, 503, 529})
 
 
 def _seconds_to_utc_midnight() -> int:
@@ -5514,7 +5549,7 @@ _WIRE_FORMATS = (
 
 def _wire_format(path: str) -> str:
     """Which provider dialect a request path speaks ("" when unknown)."""
-    p = path.lstrip("/").lower()
+    p = _call_path(path.lstrip("/").lower())
     return next((name for name, prefixes in _WIRE_FORMATS
                  if any(p.startswith(pre) for pre in prefixes)), "")
 
@@ -5524,6 +5559,11 @@ def _upstream_path(client: httpx.AsyncClient, path: str) -> str:
     with the request path's first segment (base .../api, path api/alpha/
     decisions, as OpenRouter's Decisions SDK sends it) must not get that
     segment twice."""
+    # The path arrives decoded once, and that text is what was judged. It
+    # goes out encoded again, so the upstream decodes it back to the same
+    # text: a ? or # stays part of the address, and a doubly encoded
+    # character is not decoded a second time into a different address.
+    path = quote(path, safe="/:@!$&'()*+,;=~-._")
     base_path = str(client.base_url.path or "").rstrip("/")
     first, _, rest = path.partition("/")
     if base_path and rest and base_path.endswith("/" + first):

@@ -8,6 +8,8 @@ from typing import Optional
 from ..normalize import CanonicalRequest, CanonicalResponse
 from .base import build_request, iter_sse_json, merge_usage, priced_response, sse_stream_error
 
+_ENGINE = re.compile(r"/engines/(.+?)/(?:chat/)?completions/*$")
+
 
 def openai_usage(usage: dict, *, responses: bool = False) -> dict:
     """Reasoning is part of output, cached input is part of prompt tokens."""
@@ -162,7 +164,11 @@ class OpenAIProvider:
         return False  # the exact LLM-path set decides for this wire
 
     def _model_id(self, body: dict, path: str) -> str:
-        return body.get("model", "unknown")
+        # /engines/<model>/chat/completions names the model in the address,
+        # and the body may leave it out. Limits are judged on this name.
+        # A gateway runs the model in the address when the two disagree.
+        named = _ENGINE.search(f"/{path}")
+        return named.group(1) if named else body.get("model", "unknown")
 
     def matches_response(self, body: dict) -> bool:
         return True  # fallback: choices, or nothing recognizable
@@ -176,6 +182,12 @@ class OpenAIProvider:
     def normalize_request(self, body: dict, path: str) -> CanonicalRequest:
         model = self._model_id(body, path)
         messages = list(body.get("messages", []))
+        if not messages and body.get("prompt") is not None:
+            # A text completion (/completions): the prompt is what was asked.
+            prompt = body["prompt"]
+            messages = [{"role": "user", "content": p if isinstance(p, str) else json.dumps(p)}
+                        for p in (prompt if isinstance(prompt, list) and all(isinstance(x, str) for x in prompt)
+                                  else [prompt])]
         system_prompt: Optional[str] = None
         for msg in messages:
             if isinstance(msg, dict) and msg.get("role") == "system":

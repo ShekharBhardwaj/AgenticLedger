@@ -86,10 +86,10 @@ Point the client at the proxy and keep its provider credentials. Leave both `AGE
 
 | Supported JSON POST paths | Default destination |
 |---|---|
-| `/v1/chat/completions`, `/v1/responses` | OpenAI |
+| `/v1/chat/completions`, `/v1/completions`, `/v1/responses` | OpenAI |
 | `/v1/messages`, `/v1/messages/count_tokens` | Anthropic |
 
-Other paths such as `GET /v1/models` can pass through without creating model call records. [Azure OpenAI](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/integrations/azure-openai.md) needs a resource URL. [AWS Bedrock](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/integrations/bedrock.md) has separate signing and gateway settings. Hooks add events, and OTLP can supply metadata without message bodies.
+The same calls are also recorded at the other addresses gateways serve them at: without `/v1`, under `openai/` or `anthropic/`, and as `/engines/<model>/...`. Other paths such as `GET /v1/models`, embeddings and images pass through without a record, so budgets, rate limits and lists do not apply to them. Stop all calls refuses every POST while it is on. [Azure OpenAI](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/integrations/azure-openai.md) needs a resource URL. [AWS Bedrock](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/integrations/bedrock.md) has separate signing and gateway settings. Hooks add events, and OTLP can supply metadata without message bodies.
 
 **Using a gateway or local model?** Set an explicit upstream to direct both SDKs to that server. The proxy appends the request path, so use the gateway root (including any prefix like OpenRouter's `/api`). For LiteLLM on port 4000, restart the service with the gateway URL.
 
@@ -481,7 +481,7 @@ Beside the model calls, a session can carry the agent's own record: `agenticledg
 | `GET` | `/api/sessions` | Sessions with aggregated stats, newest first. Page with `limit` (1 to 500, default 50) and `cursor` or `offset`. Filter with `project` (a name, `__starred__`, or `run:<id>`), `run_id`, `model`, `since`, `until` (ISO, on the last call) and `q` (id, label or agent). Read `X-Total-Count` and pass `X-Next-Cursor` back as `cursor` for the next page. `X-Next-Offset` is also available. |
 | `GET` | `/api/runs` | Loop runs (explicit or auto-inferred) with iterations, cost, status, and flagged-call counts, newest first. Same paging and headers. Filters include `project`, `status` (`running`, `flagged`, `complete`, `ended`, `stopped`), `model`, `since`, `until`, `q` (id or label). |
 | `GET` | `/api/runs/{run_id}` | One run's status (`running` / `flagged` / `complete` / `ended` / `stopped`) - poll this from loop scripts |
-| `POST` | `/api/stop` | Stop all calls: the fleet-wide emergency stop. The proxy refuses new model calls until lifted, including replays. An in-flight replay may finish. All remaining steps are cancelled, even if the stop is lifted immediately. The stop survives a restart (editor). `DELETE` lifts it, `GET` reports who engaged it and since when. |
+| `POST` | `/api/stop` | Stop all calls: the fleet-wide emergency stop. The proxy refuses every POST it would pass on until lifted, recorded model calls and anything else, including replays. Only POST is stopped; `count_tokens` stays open. An in-flight replay may finish. All remaining steps are cancelled, even if the stop is lifted immediately. The stop survives a restart (editor). `DELETE` lifts it, `GET` reports who engaged it and since when. |
 | `GET` | `/api/sessions/{session_id}/tools` | Derived tool executions - each tool call paired with its result, latency, and error status |
 | `GET` | `/api/sessions/{session_id}/loop-block` | Whether the loop circuit breaker is holding a session, and why. `DELETE` lifts it without a restart and re-arms the guards from now (editor). |
 | `DELETE` | `/api/sessions/{session_id}` | Delete a session and all its calls |
@@ -657,10 +657,10 @@ env-always-wins rule.
 | `AGENTICLEDGER_REPLAY_ANTHROPIC_KEY` / `_URL` | No | _(none)_ / provider API | Cross-provider replay target for Claude models. |
 | `AGENTICLEDGER_*_KEY_FILE` | No | _(none)_ | Every key above also reads from a file named by its `_FILE` variant - the Docker-secrets pattern; keeps keys out of shell history. |
 | `AGENTICLEDGER_EXPORT_HMAC_KEY` | No | _(none)_ | When set, compliance exports carry a tamper-evident keyed `hmac-sha256` integrity tag instead of a plain `sha256` checksum. |
-| `AGENTICLEDGER_EXTRA_PATHS` | No | _(none)_ | Comma-separated additional request paths to capture, e.g. `v1/responses,v1/custom`. Built-in paths (`v1/chat/completions`, `v1/messages`, `v1/responses`, plus `v1/messages/count_tokens` recorded as a free call) are always captured. |
+| `AGENTICLEDGER_EXTRA_PATHS` | No | _(none)_ | Comma-separated additional request paths to capture, e.g. `v1/responses,v1/custom`. Built-in paths (`v1/chat/completions`, `v1/completions`, `v1/messages`, `v1/responses`, plus `v1/messages/count_tokens` recorded as a free call) are always captured and held to limits and stop, and to budgets when the model has a price. So are the other addresses gateways serve them at: without `v1/`, with a trailing slash, under `openai/` or `anthropic/`, and as `engines/<model>/...`. |
 | `AGENTICLEDGER_ASYNC_CAPTURE` | No | `off` | Persist captures on a background worker so storage never adds latency to the agent's call. Trade-off: reads become **eventually consistent** (a just-captured call may not be queryable for a brief moment). Recommended for high throughput. |
 | `AGENTICLEDGER_CAPTURE_QUEUE_MAX` | No | `10000` | Max captures buffered in async mode before load is shed (drops are counted in `/metrics`). |
-| `AGENTICLEDGER_STREAM_USAGE` | No | `on` | A streamed chat completion reports token counts only when asked. `on`: when the client does not say either way, the ledger asks (`stream_options.include_usage`) and keeps the extra usage event out of the client's stream. If the upstream turns the request down, the client's own request is sent once and that upstream is not asked again until restart (after a 403 or a 500, only when it is refused a second time). `keep`: ask, and relay the usage event too. `off`: send every request exactly as written. |
+| `AGENTICLEDGER_STREAM_USAGE` | No | `on` | A streamed chat completion reports token counts only when asked. `on`: when the client does not say either way, the ledger asks (`stream_options.include_usage`) and keeps the extra usage event out of the client's stream. If a server refuses the option, the call fails with the server's own answer. When that answer names the option, the call's record says so: set `off`, which applies to every server the ledger talks to. If a server reports no counts for streamed calls, tokens and cost stay empty for those calls. `keep`: ask, and relay the usage event too. `off`: send every request exactly as written. |
 | `AGENTICLEDGER_CAPTURE_LEVEL` | No | `full` | `full` stores everything; `metadata` stores only metrics/metadata (model, tokens, cost, latency, agent, status) and drops prompts, responses, and tools. |
 | `AGENTICLEDGER_REDACT` | No | _(off)_ | Redact PII/secrets in stored data: `all`, or a comma list of `email,ssn,credit_card,ip,api_key`. Replaces matches with `[REDACTED:<label>]`. Only the stored copy is affected - the agent's response is untouched. |
 | `AGENTICLEDGER_REDACT_PATTERNS` | No | _(none)_ | Extra redaction regexes as JSON: `{"label": "regex", ...}` or `["regex", ...]`. |
@@ -695,7 +695,7 @@ When a successful call reports no token usage, its recorded cost stays unknown. 
 | `AGENTICLEDGER_ALLOW_PROVIDERS` | _(none)_ | Provider names or patterns (`openai`, `anthropic`, `bedrock`, `azure-openai`). When set, only these pass. |
 | `AGENTICLEDGER_DENY_PROVIDERS` | _(none)_ | Providers refused outright. |
 
-**Rate limits** - block calls that exceed request frequency (returns HTTP 429, sliding 60-second window). Every refusal is recorded as an amber `blocked:` row with the reason, counted per session and team in Reports and in `/metrics` (`agenticledger_refusals_total{reason=...}`), so a retry storm is visible instead of vanishing:
+**Rate limits** - block calls that exceed request frequency (returns HTTP 429, sliding 60-second window). Every refused model call is recorded as an amber `blocked:` row with the reason, counted per session and team in Reports and in `/metrics` (`agenticledger_refusals_total{reason=...}`), so a retry storm is visible instead of vanishing:
 
 | Variable | Default | Description |
 |---|---|---|

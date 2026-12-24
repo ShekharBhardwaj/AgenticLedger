@@ -72,25 +72,24 @@ request asks for them with
   to the other events. Those pass through as received.
 - If the client sets `include_usage` itself, to `true` or `false`, the
   request goes out exactly as sent and the stream comes back untouched.
-- If the upstream turns the request down before sending anything, with HTTP
-  400, 403, 404, 415, 422, 500 or 501, the ledger sends the client's own
-  request once and relays that answer. So a refused request reaches the
-  upstream twice. Every other error is relayed as it is.
-- When the second try works, the ledger stops asking that upstream for that
-  model until it restarts. A 403 or a 500 can also be a passing fault, so
-  after one of those the ledger asks once more and stops only if it is
-  refused again.
-- When the second try fails too, the option was not the cause. The next call
-  for that model goes out once, as written, and the ledger asks again after
-  a call succeeds. A failing upstream is not sent every call twice.
-- Behind a gateway that answers 403 or 500 only after the model has run, the
-  calls for a model can be run twice until the ledger has learned that the
-  gateway refuses the option, usually the first one or two. Set
-  `AGENTICLEDGER_STREAM_USAGE=off` there.
-- Once an upstream
-  has answered a request for a model that carried the option, a later error
-  for that model is relayed as it is and nothing is sent twice. This is
-  kept per model because one address can front several backends.
+- If a server refuses the option, the call fails with that server's own
+  answer. The ledger does not send the request a second time and does not
+  change how later calls are sent. When the server's answer names the
+  option, the record of the call says so. Set
+  `AGENTICLEDGER_STREAM_USAGE=off` there. Off applies to every server the
+  ledger talks to, so the other routes behind the same gateway stop being
+  asked as well.
+- The ledger shows the token counts the server reports. If a server does not
+  report them for streamed calls, because it ignores the option or because
+  the option is off, tokens and cost stay empty for those calls. Non-streamed
+  calls on the same server still carry their counts.
+- Tested on December 23, 2026 with Ollama 0.40.22, LiteLLM 1.115.0 and the
+  Portkey gateway 1.15.2, each with a local model behind it: Ollama,
+  LiteLLM's `openai/` and `ollama_chat/` routes and Portkey's `openai`
+  provider route accept the option and report exact counts. LiteLLM's
+  Oracle Cloud (`oci/`) route refuses it by name. Portkey's `ollama`
+  provider route drops it, so streamed calls there have no counts. No cloud
+  provider was part of this test.
 - Some gateways send the usage event whether asked or not, and their
   clients read it. Behind one of those, set `AGENTICLEDGER_STREAM_USAGE=keep`
   or `[proxy] stream_usage = "keep"`: the ledger still asks, and relays the

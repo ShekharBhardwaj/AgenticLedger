@@ -9,7 +9,21 @@ AGENTICLEDGER_UPSTREAM_URL=http://127.0.0.1:4000 agenticledger start
 ```
 
 Point OpenAI clients at `http://127.0.0.1:8000/v1` using your gateway key
-and model name. The ledger records [supported requests](../../README.md#how-it-works)
+and model name. Calls are recorded whether or not the
+client's address ends in `/v1`, and also under LiteLLM's other addresses for
+the same calls: `/engines/<model>/chat/completions`, `/completions`,
+`/openai/...` and `/anthropic/...`.
+
+LiteLLM also serves routes the ledger does not record: embeddings, images,
+audio, batches, `/interactions`, Gemini-format `generateContent`, and
+`/vertex_ai/...`. A call sent to the ledger on one of those is passed to
+LiteLLM without a record, and budgets, rate limits and lists do not apply to
+it. Stop all calls does: while it is on, no POST is passed on. LiteLLM also
+accepts a model named in the address (`?model=`), which the ledger's lists do
+not see. To hold a client to certain models, restrict them on the LiteLLM
+side as well.
+
+The ledger records [supported requests](../../README.md#how-it-works)
 sent through this proxy. Costs depend on the usage data LiteLLM
 forwards and the configured model prices.
 
@@ -18,9 +32,11 @@ Nothing has to change on the LiteLLM side:
 - **Streamed calls.** A streamed chat completion reports token counts only
   when the request asks for them. When your client does not say either way,
   the ledger asks (`stream_options.include_usage`) and keeps the extra usage
-  event out of your client's stream. If the gateway turns that request down,
-  the ledger sends your client's own request once and stops asking until it
-  restarts. If your clients already read a usage event that the gateway
+  event out of your client's stream. The routes tested (`openai/` and
+  `ollama_chat/`) accept it. A route that refuses it (the `oci/` provider
+  does) fails the streamed call, and the call's record says so. Then either
+  set `AGENTICLEDGER_STREAM_USAGE=off` in the ledger, or turn on LiteLLM's
+  `drop_params` for that route. If your clients already read a usage event that the gateway
   sends by itself, set `AGENTICLEDGER_STREAM_USAGE=keep`. To send every
   request exactly as written, set `AGENTICLEDGER_STREAM_USAGE=off`. See
   [streamed calls and usage](../pricing.md#streamed-calls-and-usage).

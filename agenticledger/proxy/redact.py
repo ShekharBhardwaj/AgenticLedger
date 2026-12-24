@@ -21,6 +21,8 @@ import logging
 import re
 from typing import Optional
 
+from .stream import USAGE_OPTION_REFUSED_HINT
+
 logger = logging.getLogger(__name__)
 
 CAPTURE_FULL = "full"
@@ -181,11 +183,14 @@ def captured_error(detail: Optional[str], level: str, redactor: Optional[Redacto
             return detail  # fixed disposition with no user-supplied content
         if detail.startswith("budget_warning:") and "; stream_error:" in detail:
             return "budget_warning: omitted; stream_error: omitted"
+        # The ledger's own fixed sentence survives: it carries no request
+        # content and is the only explanation the reader gets.
+        hint = USAGE_OPTION_REFUSED_HINT if USAGE_OPTION_REFUSED_HINT in detail else None
         category = detail.partition(":")[0]
         if category in {"transient", "probe", "upstream_unreachable", "budget_warning",
                         "partial", "blocked", "stream_error"}:
-            return f"{category}: omitted"
-        return None
+            return f"{category}: omitted. {hint}" if hint else f"{category}: omitted"
+        return hint
     return redactor.redact_text(detail) if redactor else detail
 
 

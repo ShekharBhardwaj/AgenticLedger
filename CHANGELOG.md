@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.17.0] - 2026-12-22
+## [0.17.0] - 2026-12-23
 
 ### Breaking: a native ledger now listens on this machine only
 
@@ -75,17 +75,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`stream_options.include_usage`) and keeps the extra usage event out of the
   client's stream. A client that sets `include_usage` itself gets its request
   sent exactly as written.
-- If an upstream or company gateway turns the option down (HTTP 400, 403, 404,
-  415, 422, 500 or 501), the ledger sends the client's own request once, so a
-  refused request reaches the upstream twice. It then stops asking that
-  upstream for that model until restart. After a 403 or a 500, which can also
-  be a passing fault, it stops only when refused a second time. If the
-  client's own request fails too, the next call goes out once, as written.
-  No gateway change is needed. The full rule is in
-  [docs/pricing.md](docs/pricing.md).
+- If a server refuses the option, the call fails with that server's own
+  answer. When the answer names the option, the call's record says so. Set
+  `AGENTICLEDGER_STREAM_USAGE=off` there, which applies to the whole ledger. The ledger shows the token counts a server reports: where
+  a server reports none for streamed calls, tokens and cost stay empty. See
+  [docs/pricing.md](docs/pricing.md#streamed-calls-and-usage).
 - New setting `AGENTICLEDGER_STREAM_USAGE` or `[proxy] stream_usage`: `on`
   (default), `keep` (ask, and relay the usage event too) or `off` (send every
   request as written).
+- A streamed call whose client hangs up right after the closing event (the
+  OpenAI SDK does) is no longer recorded as "partial: client disconnected"
+  when the upstream had not closed its side yet. A client that leaves in the
+  middle of an answer is still recorded as partial.
 - When a successful call reports no usage and a budget or run ceiling applies,
   the ledger stores an estimate from the request and the text that came back,
   never more than the amount reserved for the call. It is kept apart from the
@@ -103,6 +104,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Pricing
 
+- A price file or inline prices set in the config file's `[env]` section
+  (`AGENTICLEDGER_PRICING_FILE`, `AGENTICLEDGER_PRICING`) are now used
+  when the ledger runs in the foreground (`python -m agenticledger.proxy`).
+  They were ignored there, because prices loaded before the config file was
+  read. `agenticledger start` and a shell variable always worked.
 - A model name takes a listed price only when what follows the listed name is
   a dated snapshot, a version stamp or `latest`. Any other ending (a new tier,
   a modality, a minor version) is recorded as unpriced instead of borrowing
@@ -205,6 +211,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so the caller's own `Authorization` header reaches the gateway.
 
 ### Gateway
+
+- A model call is now recorded at the other addresses gateways serve it at,
+  not only the `/v1/` one: without the version prefix (`/chat/completions`,
+  `/messages`, `/responses`, `/messages/count_tokens`), with a trailing
+  slash, directly under a `v1/`, `openai/` or `anthropic/` segment with
+  anything in front (OpenRouter's `api/v1/`, Cloudflare's gateway prefix),
+  as `/engines/<model>/...`, and `chat/completions` under any prefix. Text
+  completions (`/v1/completions`) are recorded too, and a streamed one is
+  asked for its token counts like a chat call (Azure text deployments and
+  paths from `AGENTICLEDGER_EXTRA_PATHS` are sent as written, as before). LiteLLM serves several of
+  these, and a client set up with one of them was answered normally while
+  nothing was recorded.
+- Those calls also passed stop, budgets, rate limits and allow and deny lists
+  untouched. They are now held to them like any other call, so a client on
+  one of these addresses may see refusals it did not see before, and a
+  streamed call there now carries the usage option. For
+  `/engines/<model>/...` the model in the address is the one judged, as
+  LiteLLM runs that one.
+- **Stop all calls now refuses every POST the ledger would pass on**, not
+  only the calls it records. Embeddings, images and calls in another
+  provider's own format used to go through while stop was on. They now get
+  429 `calls_stopped`, counted in `/metrics` but without a record. Only POST
+  is stopped: GET, PUT, PATCH and DELETE, and `messages/count_tokens`, stay
+  open.
+- The address sent upstream is the address that was judged. Repeated slashes
+  are dropped, an address with a `.` or `..` segment is refused with 400,
+  and the address is encoded again on the way out, so an encoded `?`, `#`
+  or `%` stays part of it. Addresses are matched as written: one with
+  capital letters (`/v1/Chat/Completions`) is not a recorded call.
+- On a model call address, a body that is not a readable JSON object is
+  refused with 400 instead of being passed on: a form, a compressed (gzip)
+  body, trailing bytes, nesting too deep, a number too long, or a `model`,
+  `messages`, `input` or `prompt` of a type the ledger cannot read. It
+  could not be recorded or checked, and some servers would still answer it.
+  `messages/count_tokens` bodies are passed on as before.
+- Still passed on without a record, and so outside budgets, rate limits and
+  lists (stop does apply): embeddings, images, audio, batches,
+  `responses/compact`, calls in another provider's own format (Gemini
+  `generateContent`, Ollama's `/api/chat`, LiteLLM's `/vertex_ai/...` and
+  `/interactions`), and anything else not listed above. A bare `/messages`,
+  `/responses` or `/completions` counts only when its body names a model.
+  List an exact path in `AGENTICLEDGER_EXTRA_PATHS` to record it as a
+  chat-format call. A model with no price is recorded but adds nothing to a
+  budget.
+- Allow and deny lists, budgets and rate limits are for agents that call in
+  the ordinary way. They judge the model named in the body (or in an
+  `/engines/` address). A gateway that takes the model from somewhere else,
+  such as LiteLLM's `?model=` in the address, runs that one. Do not rely on
+  them against a client that sets out to disguise a call: restrict models at
+  the gateway or provider for that.
+- `python -m agenticledger.proxy --help` prints the settings list and exits.
+  It used to start a ledger. Any other argument is refused, because this
+  program takes none.
 - [Preview and publish routing changes](docs/intelligent-gateway.md) from the
   dashboard. Adjust traffic shares and ordered fallbacks, then restore a
   previous version without restarting the proxy.

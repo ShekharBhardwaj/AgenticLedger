@@ -1,3 +1,5 @@
+import os
+
 """Tests for agenticledger/proxy/pricing.py — cost computation + override loading.
 
 The pricing module exposes:
@@ -450,3 +452,26 @@ def test_bedrock_opus_4_5_prices_at_its_own_rate_not_opus_4():
         "us.anthropic.claude-opus-4-5-20251101-v1:0", 1_000_000, 0,
         provider="anthropic")
     assert cost == 5.0
+
+
+def test_a_price_file_named_in_the_config_file_is_used(tmp_path):
+    """At startup the price table loads before the config file is read. A
+    price file set under [env] must still apply."""
+    import subprocess
+    import sys
+    home = tmp_path / "home"
+    (home / ".agenticledger").mkdir(parents=True)
+    prices = tmp_path / "prices.json"
+    prices.write_text('{"house-model": [1.0, 2.0]}')
+    (home / ".agenticledger" / "config.toml").write_text(
+        f'[env]\nAGENTICLEDGER_PRICING_FILE = "{prices}"\n')
+    code = ("import agenticledger.proxy.pricing as pricing\n"      # loaded first, as at startup
+            "assert 'house-model' not in pricing._PRICES\n"
+            "from agenticledger.config import apply_config\n"
+            "apply_config()\n"
+            "print(pricing._PRICES['house-model'], pricing._SOURCES['house-model'])\n")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("AGENTICLEDGER_")}
+    out = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=dict(env, HOME=str(home)),
+                         capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.split() == ["(1.0,", "2.0)", "override"]

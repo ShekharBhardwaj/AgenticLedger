@@ -598,12 +598,19 @@ def apply_config(explicit: Optional[str] = None) -> Optional[Path]:
     load_attempted = True
     loaded_path = path
     choice = _DbChoice()
+    fresh = set()
     for name, value in _file_values(path, choice).items():
         if name not in os.environ:
             os.environ[name] = value
             applied_from_file.add(name)
+            fresh.add(name)
             if name == "AGENTICLEDGER_DSN":
                 _db_note, _db_origin = choice.note, choice.origin
+    # Prices are read when the pricing module loads, which at startup is
+    # before this file is read. Read the overrides the file just named.
+    pricing = sys.modules.get("agenticledger.proxy.pricing")
+    if pricing is not None and fresh & {"AGENTICLEDGER_PRICING", "AGENTICLEDGER_PRICING_FILE"}:
+        pricing._load_overrides()
     return path
 
 
