@@ -40,7 +40,7 @@ from openrouter import OpenRouter
 client = OpenRouter(api_key=openrouter_api_key)
 decide = functools.partial(
     client.alpha.decisions.create,
-    server_url="http://localhost:8010",       # the ledger; it forwards to OpenRouter
+    server_url="http://localhost:8000",       # the ledger; it forwards to OpenRouter
     http_headers={
         "x-agenticledger-run-id": "jev-batch-1",   # groups the calls in the Loop Lens
         "x-agenticledger-session-id": "jev-s1",

@@ -6,7 +6,7 @@ instead of these env vars), `agenticledger start` runs this in the
 background, `agenticledger serve` in the foreground. Environment variables
 always override the config file.
 
-Reads config from environment variables:
+Reads config from environment variables. The main ones (the README has the full list):
 
   Core:
     AGENTICLEDGER_UPSTREAM_URL          LLM endpoint to proxy. Default: none, so each
@@ -63,7 +63,7 @@ Reads config from environment variables:
     AGENTICLEDGER_CAPTURE_QUEUE_MAX     Max queued captures before shedding load (default: 10000)
     AGENTICLEDGER_RELAY_MAX_BYTES       Max request and stream capture size (default: 33554432)
     AGENTICLEDGER_STREAM_USAGE          on (default) | keep | off: ask for token usage on streamed
-                                      chat calls that do not say either way. on keeps the extra
+                                      chat and text completion calls that do not say either way. on keeps the extra
                                       usage event out of the client's stream; keep relays it (for
                                       an upstream that sends it whether asked or not). A server
                                       that refuses the option fails the call: set off for it.
@@ -150,7 +150,7 @@ Reads config from environment variables:
     AGENTICLEDGER_PRICING_FILE          Path to a JSON file with the same format
 
   Secrets from files (keeps keys out of shell history; the Docker-secrets
-  pattern): every key above also accepts a _FILE variant naming a file whose
+  pattern): every key above except AGENTICLEDGER_EXPORT_HMAC_KEY also accepts a _FILE variant naming a file whose
   contents are the key. AGENTICLEDGER_API_KEY_FILE, AGENTICLEDGER_INGEST_KEY_FILE,
   AGENTICLEDGER_REPLAY_API_KEY_FILE, AGENTICLEDGER_REPLAY_OPENAI_KEY_FILE, …
 """

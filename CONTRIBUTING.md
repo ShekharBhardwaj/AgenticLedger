@@ -6,8 +6,7 @@ of all sizes are welcome: bug fixes, tests, docs, new provider support, and feat
 
 ## Start with the map
 
-[ARCHITECTURE.md](ARCHITECTURE.md) is one page: the shape of a call,
-every module, and a "change it when" table that points your idea at the
+[ARCHITECTURE.md](ARCHITECTURE.md) is one page: the shape of a call, the main modules, and a "change it when" table that points your idea at the
 right file. The friendliest first contribution is a pricing pack update
 (one JSON line, no Python: see [docs/pricing.md](docs/pricing.md)).
 
@@ -19,7 +18,7 @@ but plain `pip` works too.
 ```bash
 # clone your fork
 git clone https://github.com/<you>/AgenticLedger.git
-cd Agentic Ledger
+cd AgenticLedger
 
 # create an isolated environment and install the package with dev tooling
 uv venv
@@ -55,7 +54,7 @@ Please make sure `pytest` and `ruff check` are both green before opening a PR.
 ```bash
 # point it at any OpenAI-compatible upstream
 AGENTICLEDGER_UPSTREAM_URL=https://api.openai.com python -m agenticledger.proxy
-# dashboard at http://localhost:8000
+# dashboard at http://localhost:8000 (in a source checkout, build it first: cd dashboard-app && npm ci && npm run build)
 ```
 
 Then send an agent's traffic through `http://localhost:8000/v1` instead of the provider URL.
@@ -77,12 +76,14 @@ When you add a feature, add tests next to the module it touches (e.g. changes to
 
 ## Conventions
 
-- Keep the dependency footprint small. The core runtime depends only on FastAPI,
-  uvicorn, httpx, and aiosqlite — new core dependencies need a good reason.
+- Keep the dependency footprint small. The core runtime depends on FastAPI,
+  pydantic, uvicorn, httpx2, aiosqlite, cryptography and qrcode (plus tomli on
+  Python 3.10). New core dependencies need a good reason.
 - Match the surrounding code style (the codebase favors readable, column-aligned
   literals). `ruff check` enforces the lint rules in `pyproject.toml`.
-- Prefer fail-open behavior in the request path: observability must never break the
-  agent's actual LLM call.
+- Keep admission and capture separate: checks before the provider call
+  (approvals, blocking budgets, unreadable bodies) may refuse, but once the
+  provider has answered, a storage failure must never change or block that answer.
 - Update `README.md` and `CHANGELOG.md` when you change user-facing behavior.
 
 ## Submitting a pull request

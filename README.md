@@ -211,9 +211,9 @@ session = 5.0  # per-session ceiling in USD
 3. Restart after changes. Use `agenticledger stop` followed by
    `agenticledger start` from the same directory with any required environment variables.
 
-Every setting in the [environment-variable reference](#configuration-reference)
-below has a config-file home; an `[env]` section passes any other
-`AGENTICLEDGER_*` variable through verbatim.
+Most settings in the [environment-variable reference](#configuration-reference)
+below have a named key in the config file; the `[env]` section sets any
+`AGENTICLEDGER_*` variable that has no named key, exactly as written.
 
 ---
 
@@ -438,7 +438,7 @@ Every LLM call is stored with:
 | `reasoning_tokens`, `cache_write_1h_tokens` | Optional subsets of output and cache writes. Each is billed once. |
 | `timestamp` | When the call was made |
 | `model_id` | Model used |
-| `provider` | `openai` or `anthropic` |
+| `provider` | Which provider handled the call, for example `openai`, `anthropic`, `azure-openai` or `bedrock` |
 | `messages` | Full message history sent to the model |
 | `system_prompt` | Extracted system prompt |
 | `tools` | Tool definitions available to the model |
@@ -657,7 +657,7 @@ env-always-wins rule.
 | `AGENTICLEDGER_REPLAY_ANTHROPIC_KEY` / `_URL` | No | _(none)_ / provider API | Cross-provider replay target for Claude models. |
 | `AGENTICLEDGER_*_KEY_FILE` | No | _(none)_ | Every key above also reads from a file named by its `_FILE` variant - the Docker-secrets pattern; keeps keys out of shell history. |
 | `AGENTICLEDGER_EXPORT_HMAC_KEY` | No | _(none)_ | When set, compliance exports carry a tamper-evident keyed `hmac-sha256` integrity tag instead of a plain `sha256` checksum. |
-| `AGENTICLEDGER_EXTRA_PATHS` | No | _(none)_ | Comma-separated additional request paths to capture, e.g. `v1/responses,v1/custom`. Built-in paths (`v1/chat/completions`, `v1/completions`, `v1/messages`, `v1/responses`, plus `v1/messages/count_tokens` recorded as a free call) are always captured and held to limits and stop, and to budgets when the model has a price. So are the other addresses gateways serve them at: without `v1/`, with a trailing slash, under `openai/` or `anthropic/`, and as `engines/<model>/...`. |
+| `AGENTICLEDGER_EXTRA_PATHS` | No | _(none)_ | Comma-separated additional request paths to capture, e.g. `v1/responses,v1/custom`. Built-in paths (`v1/chat/completions`, `v1/completions`, `v1/messages`, `v1/responses`) are always captured and held to limits and stop, and to budgets when the model has a price. `v1/messages/count_tokens` is always captured too, as a free call: limits, lists, budgets and stop do not apply to it. So are the other addresses gateways serve them at: without `v1/`, with a trailing slash, under `openai/` or `anthropic/`, and as `engines/<model>/...`. |
 | `AGENTICLEDGER_ASYNC_CAPTURE` | No | `off` | Persist captures on a background worker so storage never adds latency to the agent's call. Trade-off: reads become **eventually consistent** (a just-captured call may not be queryable for a brief moment). Recommended for high throughput. |
 | `AGENTICLEDGER_CAPTURE_QUEUE_MAX` | No | `10000` | Max captures buffered in async mode before load is shed (drops are counted in `/metrics`). |
 | `AGENTICLEDGER_STREAM_USAGE` | No | `on` | A streamed chat completion reports token counts only when asked. `on`: when the client does not say either way, the ledger asks (`stream_options.include_usage`) and keeps the extra usage event out of the client's stream. If a server refuses the option, the call fails with the server's own answer. When that answer names the option, the call's record says so: set `off`, which applies to every server the ledger talks to. If a server reports no counts for streamed calls, tokens and cost stay empty for those calls. `keep`: ask, and relay the usage event too. `off`: send every request exactly as written. |
@@ -827,7 +827,7 @@ curl -H "x-agenticledger-api-key: my-secret" http://localhost:8000/api/tokens
 curl -X DELETE -H "x-agenticledger-api-key: my-secret" http://localhost:8000/api/tokens/<token_id>
 ```
 
-> Auth is enforced only when `AGENTICLEDGER_API_KEY` is set; the master key is the admin bootstrap for minting tokens. The live `/ws` feed accepts a header (`Authorization: Bearer` or `x-agenticledger-token`) or a ticket: a browser cannot put a header on a websocket handshake, so the dashboard first calls `POST /api/ws/ticket` with its key in a header and connects with `/ws?ticket=...`, a random one-minute, single-use ticket that is worthless once used. Unauthenticated connects, and any connect with a key in its URL, are rejected with close code 1008.
+> Tokens and roles apply only when `AGENTICLEDGER_API_KEY` is set; the master key is the admin bootstrap for minting tokens. Without it, a caller on the ledger's own machine is let in and every other caller needs the pairing key. The live `/ws` feed accepts a header (`Authorization: Bearer` or `x-agenticledger-token`) or a ticket: a browser cannot put a header on a websocket handshake, so the dashboard first calls `POST /api/ws/ticket` with its key in a header and connects with `/ws?ticket=...`, a random one-minute, single-use ticket that is worthless once used. Unauthenticated connects, and any connect with a key in its URL, are rejected with close code 1008.
 
 ---
 
@@ -942,7 +942,7 @@ Each agent's calls are tagged with its name and pipeline position. The Flow tab 
 
 Agentic Ledger posts to your webhook URL when a threshold is breached, a loop is flagged, a run hits a wall, or a run ends. Slack incoming webhooks, Discord webhooks and PagerDuty Events v2 are recognised from the URL and get their native shape (override with `AGENTICLEDGER_ALERT_FORMAT`); anything else gets the plain JSON below.
 
-**Reliable by construction.** Every notification is tried three times with backoff (1s, 3s, 9s) off the request path, said once per window (a crossed daily budget once a day, a flagged loop once per ten minutes, a run hitting a wall once an hour), and recorded: **Settings → Notifications** lists what was sent, whether it landed, after how many tries, and why not, with a **Send a test notification** button so wiring Slack takes one click. `GET /api/notifications` returns the same history. Set `AGENTICLEDGER_PUBLIC_URL` and every notification about a run or session carries a link straight to it.
+**Reliable by construction.** Every notification is tried three times with backoff (1s, 3s, 9s) off the request path, said once per window (a crossed daily spend threshold once a day, a crossed budget warning or a flagged loop once per ten minutes, a run hitting a wall once an hour), and recorded: **Settings → Notifications** lists what was sent, whether it landed, after how many tries, and why not, with a **Send a test notification** button so wiring Slack takes one click. `GET /api/notifications` returns the same history. Set `AGENTICLEDGER_PUBLIC_URL` and every notification about a run or session carries a link straight to it.
 
 **Payload format** (plain JSON; the native shapes carry the same facts):
 ```json

@@ -143,6 +143,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `gpt-5.2-chat-latest`, `o3-deep-research`, `o4-mini-deep-research`,
   `claude-opus-4-0`, `claude-opus-4-1`, `claude-sonnet-4-0` and
   `claude-sonnet-4-6`.
+- Also new, each with its own rate where it borrowed a shorter name's rate
+  before: `gpt-5.2`, `gpt-5.4`, `gpt-5.4-mini`, `gpt-5.4-nano`,
+  `claude-sonnet-5-5`, `claude-opus-5-5`, `claude-fable-5-1`,
+  `claude-fable-5-2`, `claude-mythos-5-1`, `claude-mythos-5-2` and
+  `gemini-3.1-pro-preview-customtools`.
 - New entries for the models current agent tools send: `claude-haiku-5-5`
   (priced for prompts up to 100,000 tokens; larger prompts bill at 5 times
   that rate and are under-counted), `gpt-6.1-sol`, `gpt-6.1-terra`,

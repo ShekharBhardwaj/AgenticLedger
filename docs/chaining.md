@@ -1,7 +1,6 @@
 # Chaining a compressor behind the ledger (optional)
 
-This is entirely optional. Agentic Ledger never compresses or rewrites
-your traffic, and nothing here is on by default. If you already run a
+This is entirely optional. Agentic Ledger never compresses your traffic or changes your prompts, and nothing here is on by default. If you already run a
 context compressor like [Headroom](https://docs.headroomlabs.ai/docs) (a
 separate tool that shrinks what your agent sends to the model, to save
 tokens), this page shows how to put it behind the ledger so the two work

@@ -26,9 +26,7 @@ discount from net savings after writes.
 
 On December 15, 2026 we checked [Claude text and cache rates](https://platform.claude.com/docs/en/about-claude/pricing)
 including Sonnet 5, [Google text and cached input rates](https://cloud.google.com/model-garden/pricing)
-for Gemini 2.5, and [Jev](https://openrouter.ai/typesafe). The Gemini 2.5 Pro
-pack uses the standard short-context tier. Apply custom rates if your
-deployment consistently uses the long-context tier. Gateway model IDs
+for Gemini 2.5, and [Jev](https://openrouter.ai/typesafe). The `gemini-2.5-pro` row carries the `gemini-3.8-flash` rate, because Google serves and bills requests to it as that model (see the limits below). Apply custom rates if your deployment is billed differently. Gateway model IDs
 and regional deployments can have different billing.
 
 The same check covered standard cached-input rates for GPT-4.1,
@@ -215,7 +213,7 @@ each read from the provider's own pricing page that day: `claude-haiku-5-5`,
 `gpt-5.3-chat-latest`, `gemini-3.8-flash`, `gemini-3.6-flash`,
 `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`, `gemini-3.1-pro-preview`
 and `gemini-3-flash-preview`. `gpt-6-sol` and `gpt-6-luna` got their cached
-input and cache write rates from the same page. Three limits to know:
+input and cache write rates from the same page. Four limits to know:
 
 - `claude-haiku-5-5` is priced for prompts up to 100,000 tokens. A larger
   prompt bills at five times that rate, and the ledger under-counts it.

@@ -13,10 +13,11 @@ GenAI spans become ledger calls: model, tokens, cost, session grouping via
 `gen_ai.conversation.id`, and error status. OTel capture is metadata-level - 
 no prompt bodies.
 
-**Protocol note:** the ledger accepts the OTLP *JSON* encoding over HTTP. If
-your exporter emits protobuf-over-HTTP, put a small OpenTelemetry Collector
-in between (OTLP receiver → `otlphttp` exporter with `encoding: json`). See
-the [integrations index](README.md#otlp-protocol-note) for the snippet.
+**Protocol note:** the ledger accepts OTLP over HTTP in both encodings: JSON
+always, and protobuf when installed with the `[otel]` extra
+(`pip install "agentic-ledger[otel]"`; the Docker image includes it). Only
+gRPC exporters need a small OpenTelemetry Collector in between. See the
+[integrations index](README.md#otlp-protocol-note) for the snippet.
 
 ## Proxied traffic (auto-detection)
 

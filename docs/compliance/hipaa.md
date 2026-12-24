@@ -26,8 +26,7 @@ whole question. Three settings change the answer:
 | `AGENTICLEDGER_RETENTION_DAYS` | Bounds how long any stored content lives. |
 
 In transit, the ledger forwards the call to your LLM provider as the agent
-sent it, with one default exception: on a streamed chat completion that
-does not say whether it wants token usage, the ledger adds the usage option
+sent it, with one default exception: on a streamed chat completion or text completion (`/v1/completions`) that does not say whether it wants token usage, the ledger adds the usage option
 to the request and keeps the extra usage event out of the agent's stream
 (see Integrity below). `AGENTICLEDGER_STREAM_USAGE=off` removes the
 exception. Your agreement with that provider (its BAA, if any)
@@ -55,7 +54,7 @@ forwarded off the box as JSON lines or OTLP logs. `GET /api/audit/verify`
 names the first break.
 
 **Integrity (164.312(c)).** The ledger forwards each call as the agent sent it,
-with one default exception: on a streamed chat completion where the client
+with one default exception: on a streamed chat completion or text completion where the client
 does not say whether it wants token usage, the ledger adds
 `stream_options.include_usage` to the request and keeps the extra usage
 event out of the client's stream. The ledger does not send a request again because of this option.

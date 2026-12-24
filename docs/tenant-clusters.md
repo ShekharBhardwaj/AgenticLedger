@@ -30,7 +30,10 @@ database. The role needs to create and migrate its ledger tables.
 2. Install the same build of `agentic-ledger[postgres]` on both hosts.
    Supply the settings below through the deployment's secret manager.
    Use identical settings within a tenant and unique secrets across tenants.
-3. Run `python -m agenticledger.proxy` on each host. Check each host's
+3. Run `python -m agenticledger.proxy` on each host with
+   `AGENTICLEDGER_HOST=0.0.0.0` (or the host's private address): a ledger
+   listens on this machine only by default, and the ingress could not
+   reach it. Check each host's
    `GET /health` for its role. Route normal traffic and WebSockets only
    to the host answering HTTP 200 at `GET /readyz`. Terminate TLS at the
    private ingress. Restrict access to both hosts and use distinct tenant
@@ -39,6 +42,7 @@ database. The role needs to create and migrate its ledger tables.
 | Setting | Value for the first example |
 | --- | --- |
 | `AGENTICLEDGER_TENANT` or `proxy.tenant` | `north` |
+| `AGENTICLEDGER_HOST` or `proxy.host` | `0.0.0.0`, or the private address the ingress connects to |
 | `AGENTICLEDGER_DSN` | PostgreSQL URI ending in `/agenticledger_north` before connection options |
 | `AGENTICLEDGER_API_KEY` | Dedicated administrator key |
 | `AGENTICLEDGER_INGEST_KEY` | Separate key for agents |

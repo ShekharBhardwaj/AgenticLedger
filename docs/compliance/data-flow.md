@@ -38,8 +38,7 @@ flowchart LR
 ```
 
 "Forwarded as sent" has one default exception, described under
-[What leaves the box](#what-leaves-the-box): the usage option on streamed
-chat completions. The extra usage event that comes back for it is recorded
+[What leaves the box](#what-leaves-the-box): the usage option on streamed chat and text completions. The extra usage event that comes back for it is recorded
 and kept out of the agent's stream. Every other byte of the response is
 relayed as the provider sent it.
 
@@ -50,7 +49,10 @@ relayed as the provider sent it.
 2. **The wall.** Before anything is forwarded, the proxy either refuses
    the call (stop all calls, allow and deny lists, rate limits, loop
    guards, the per-run kill switch, run ceilings, budgets) or lets it
-   through. Every refused model call is recorded with its reason. Optional
+   through. Every model call refused by one of these controls is recorded with its
+   reason. Two refusals happen before a record can be made and leave no
+   row: a model call whose body the ledger cannot read, and an address
+   with a `.` or `..` segment. Both are answered with 400. Optional
    [gateway rules](../intelligent-gateway.md) can select another model
    at the same upstream. Selected targets and fallbacks also face policy checks.
 3. **Proxy to provider.** The request is forwarded to the upstream you
@@ -77,8 +79,7 @@ relayed as the provider sent it.
 
 Other tables: labels (names, pins, projects, ceilings, icons and colors),
 API tokens (a SHA-256 hash of each token, never the token), the audit
-log (who did what, hash-chained), run signatures for loop inference, and
-replay jobs.
+log (who did what, hash-chained), run signatures for loop inference, replay jobs and their steps, evaluation datasets (the expectations, rubrics and questions reviewers enter, kept until the dataset is deleted), answer reviews (reviewer, method, result), queued agent handoffs (encrypted), governance approvals, published gateway rules, and monthly usage counters.
 
 What is never stored: the agent's provider key, the master key, the
 pairing key (it lives in a 0600 file under `~/.agenticledger`, outside
@@ -88,7 +89,7 @@ the database), minted tokens in clear.
 
 | Destination | When | What | Off by default |
 |---|---|---|---|
-| The LLM provider | Every forwarded call | The call, as the agent sent it. One default exception: a streamed chat completion that does not say whether it wants token usage is sent with `stream_options.include_usage` added, and the usage event that comes back is recorded and not relayed to the agent. The ledger does not send a request again because of this option. `AGENTICLEDGER_STREAM_USAGE=off` sends every request as written. | No: this is the product |
+| The LLM provider | Every forwarded call | The call, as the agent sent it. One default exception: a streamed chat completion or text completion (`/v1/completions`) that does not say whether it wants token usage is sent with `stream_options.include_usage` added, and the usage event that comes back is recorded and not relayed to the agent. The ledger does not send a request again because of this option. `AGENTICLEDGER_STREAM_USAGE=off` sends every request as written. | No: this is the product |
 | Alert webhook | `AGENTICLEDGER_ALERT_WEBHOOK_URL` set | Alert payloads (type, message, value, threshold, ids) and the daily digest (totals, top models and agents). No prompt content. | Yes |
 | OTLP collector | `AGENTICLEDGER_OTEL_ENDPOINT` set | One span per call carrying metadata only (provider, model, tokens, cost, finish reason, temperature, max_tokens, session, agent, user and handoff ids), never prompt or response content, and audit rows as log records | Yes |
 | Replay targets | `AGENTICLEDGER_REPLAY_API_KEY` or `AGENTICLEDGER_REPLAY_*` set, and an operator presses Replay | The captured prompt, re-sent to the target the operator chose | Yes |

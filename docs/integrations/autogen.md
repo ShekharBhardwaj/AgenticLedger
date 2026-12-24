@@ -20,6 +20,7 @@ client = OpenAIChatCompletionClient(
 ## Option 2: OTLP (metadata)
 
 Export the runtime's traces to the ledger's OTLP endpoint
-(`http://localhost:8000`, JSON encoding). Python's OTLP exporter emits
-protobuf, so bridge with a small OpenTelemetry Collector - snippet in the
-[integrations index](README.md#otlp-protocol-note).
+(`http://localhost:8000`). Python's OTLP exporter emits protobuf over HTTP,
+which the ledger accepts when installed with the `[otel]` extra (the Docker
+image includes it). Only gRPC exporters need a Collector bridge. Details in
+the [integrations index](README.md#otlp-protocol-note).

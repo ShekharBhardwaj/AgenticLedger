@@ -203,8 +203,7 @@ targets = { "gpt-4o" = 1 }
 
 - The first match wins. Match an exact, case-sensitive requested model and
   provider. OpenAI supports Chat Completions and Responses. Anthropic supports
-  Messages. Only the standard POST paths participate, including run-prefixed
-  paths. Replay, token counting, Azure deployment paths and Bedrock bypass
+  Messages. The standard POST paths participate, including run-prefixed paths and the other addresses the ledger records the same calls at (without `/v1`, under `openai/` or `anthropic/`, and `/engines/<model>/...`). Replay, token counting, Azure deployment paths and Bedrock bypass
   these rules. Unmatched calls keep the requested model, so give a synthetic
   alias an unconditional final rule.
 - Optional `max_bytes` measures the complete incoming body in bytes.

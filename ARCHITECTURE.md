@@ -60,7 +60,7 @@ flowchart LR
 | `proxy/cluster.py`, `proxy/kubernetes.py` | Tenant database checks, PostgreSQL leadership, active-only ASGI dispatch and Kubernetes manifest generation | [Tenant isolation and failover](docs/tenant-clusters.md) |
 | `proxy/governance.py`, `proxy/governance_store.py` | Policy matching, shared budget reservations, atomic approvals and audit writes | [Enterprise governance](docs/enterprise-governance.md) |
 | `proxy/gateway.py`, `proxy/gateway_cache.py` | Optional same-upstream model pools, ordered fallback and worker-local semantic reuse | [Gateway rules and lifecycle](docs/intelligent-gateway.md) |
-| `proxy/app.py` | HTTP surface: proxying, walls, every `/api` route | new endpoint, new enforcement |
+| `proxy/app.py` | HTTP surface: proxying, walls, most `/api` routes (agents, datasets, governance, gateway admin, platform admin and the managed endpoint register their own) | new endpoint, new enforcement |
 | `proxy/store.py` | persistence, two dialects behind one contract (`_pg_plain` keeps them identical) | schema, queries; always both dialects, CI runs the full suite on real Postgres |
 | `proxy/detect.py` | zero-config fingerprints (Claude Code, BMAD, OpenClaw) | teaching a new framework; `POST /api/redetect` backfills history |
 | `proxy/providers/` | one adapter per wire format (OpenAI chat, Anthropic, Responses API), each with its attribution story; the registry answers every dispatch question | adding a provider, provider API shape changes |
@@ -86,7 +86,7 @@ flowchart LR
   shapes; CI runs the entire suite against real Postgres so they cannot
   drift. Ids are opaque TEXT everywhere (a lesson learned twice).
 - **Zero config is literal.** No upstream configured means routing by
-  wire format; no database configured means one fixed home path. An
+  wire format; no database configured means the home path (`~/.agenticledger/agenticledger.db`), except that an existing `agenticledger.db` in the current folder stays in use while the home one is missing or empty. An
   explicit setting always wins over cleverness.
 - **Red means the agent broke.** The ledger's own refusals are amber
   `blocked:`, provider hiccups are `transient:`, client probes are
@@ -99,8 +99,8 @@ flowchart LR
 ## Where the bodies are buried (honest limitations)
 
 - Replay is answer-only: nothing a replayed model says is executed, and
-  each step is graded inside the original run's context. See the README
-  section on replay for why that is the honest design.
+  each step is graded inside the original run's context. See
+  [docs/replay-evaluation.md](docs/replay-evaluation.md) for why that is the honest design.
 - Only the active tenant replica serves requests. Its standby reloads
   stops and loop checkpoints before becoming Ready. Independent standalone
   processes still have separate in-memory stop sets.
