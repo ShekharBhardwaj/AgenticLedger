@@ -1137,7 +1137,8 @@ candidate. The workflow also accepts `-alpha.N` and `-beta.N`.
    digest with Sigstore and optionally mirrors it to Docker Hub.
 4. The GitHub release includes both distributions, SHA-256 checksums and
    the image SBOM. Prereleases receive their own image version tag. Only
-   stable releases update `latest` and the major.minor image tag.
+   stable releases update `latest`, the major.minor image tag and the
+   listing in the public MCP directory.
 
 **First-time PyPI setup** (one time only):
 1. Go to [pypi.org/manage/account/publishing](https://pypi.org/manage/account/publishing/)

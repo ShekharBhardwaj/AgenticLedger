@@ -158,8 +158,11 @@ jobs:
             dist/*.tar.gz
             dist/SHA256SUMS
 
+  # A candidate is for trying out. Only a stable release changes the public
+  # MCP directory, the same rule the `latest` image tag follows.
   mcp-registry:
     needs: [verify, pypi]
+    if: needs.verify.outputs.stable == 'true'
     uses: ./.github/workflows/mcp-registry.yml
     with:
       version: ${{ needs.verify.outputs.version }}

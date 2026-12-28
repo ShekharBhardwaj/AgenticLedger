@@ -1,4 +1,4 @@
-# Publishes/updates the MCP registry listing. Runs on every release tag and
+# Publishes/updates the MCP registry listing. Runs on every stable release tag and
 # on demand (workflow_dispatch) so a failed listing never requires re-tagging.
 # Auth is GitHub OIDC — no stored secrets. Ownership is verified against the
 # mcp-name marker in the PyPI package's long description.
