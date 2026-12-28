@@ -611,5 +611,6 @@ support window.
 - [ ] TLS terminated in front for public exposure (or `AGENTICLEDGER_TLS=1` for the built-in dashboard-only listener on a LAN); proxy not reachable directly
 - [ ] Redaction/capture level/retention chosen deliberately
 - [ ] Postgres DSN for shared deployments; backups scheduled
+- [ ] If agents use the [tool gateway](agent-governance.md): every tool server secret named by `key_env` set, and `agenticledger agents check-policy` passes on the machine that runs the ledger
 - [ ] `/metrics` scraped; `/health` wired to your orchestrator's probes
 - [ ] Active replica sized with headroom, standby and failover tested if using tenant mode
