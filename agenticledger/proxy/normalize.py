@@ -54,6 +54,58 @@ class CanonicalResponse:
     provider_cost_usd: Optional[float] = None
 
 
+# Roles that carry the standing instructions. OpenAI's newer models call
+# the system message "developer"; both mean the same thing to a reader.
+SYSTEM_ROLES = ("system", "developer")
+
+
+def content_text(content) -> str:
+    """The plain text of a message's content, which arrives either as one
+    string or as a list of parts ({"type": "text", "text": ...}, the
+    Responses API's "input_text", or bare strings)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict) and isinstance(part.get("text"), str):
+                parts.append(part["text"])
+            elif isinstance(part, dict) and isinstance(part.get("content"), (str, list)):
+                # A whole message item where a part was expected, as in
+                # Responses "instructions" given as a list of items.
+                parts.append(content_text(part["content"]))
+        return "\n".join(p for p in parts if p)
+    return ""
+
+
+def system_text(messages) -> Optional[str]:
+    """The system prompt carried inside a message list: the text of the
+    first system or developer message that has any, or None."""
+    if not isinstance(messages, list):
+        return None
+    for msg in messages:
+        if isinstance(msg, dict) and isinstance(msg.get("role"), str) \
+                and msg["role"] in SYSTEM_ROLES:
+            text = content_text(msg.get("content"))
+            if text:
+                return text
+    return None
+
+
+def with_system_prompt(row: dict) -> dict:
+    """Fill a stored call's empty system prompt from its own messages.
+    Calls recorded before the recorder read every shape kept the prompt
+    in their messages and left the column empty; this reads it back, so
+    old records show it without being rewritten."""
+    if not row.get("system_prompt") and "messages" in row:
+        found = system_text(row.get("messages"))
+        if found:
+            row["system_prompt"] = found
+    return row
+
+
 def detect_provider(path: str, model: str) -> str:  # noqa: ARG001
     """The provider label for a request path. Path is authoritative: it
     reflects the wire format in use (a Claude model routed through LiteLLM

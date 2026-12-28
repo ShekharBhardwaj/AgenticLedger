@@ -2,7 +2,7 @@
 
 from typing import Optional
 
-from ..normalize import CanonicalRequest, CanonicalResponse
+from ..normalize import CanonicalRequest, CanonicalResponse, system_text
 from .base import build_request, iter_sse_json, merge_usage, priced_response, sse_stream_error
 
 
@@ -79,12 +79,7 @@ class AnthropicProvider:
                 ) or None
             messages = [{"role": "system", "content": system}] + messages
         else:
-            for msg in messages:
-                if isinstance(msg, dict) and msg.get("role") == "system":
-                    content = msg.get("content", "")
-                    if isinstance(content, str):
-                        system_prompt = content
-                    break
+            system_prompt = system_text(messages)
         tools: Optional[list[dict]] = body.get("tools") or body.get("functions") or None
         return build_request(messages=messages, model=model, provider=self.name,
                              system_prompt=system_prompt, body=body, tools=tools)

@@ -98,6 +98,12 @@ def extract_tool_results(messages: list[dict]) -> Optional[list[dict]]:
                 "tool_call_id": msg.get("tool_call_id"),
                 "content": msg.get("content"),
             })
+        # OpenAI Responses: a function_call_output item in the input list
+        elif msg.get("type") == "function_call_output":
+            results.append({
+                "tool_call_id": msg.get("call_id"),
+                "content": msg.get("output"),
+            })
         # Anthropic: tool_result blocks inside a user message
         elif msg.get("role") == "user":
             content = msg.get("content", [])

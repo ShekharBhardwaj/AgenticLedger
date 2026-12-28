@@ -206,14 +206,20 @@ def _tool_step_from_event(ev: dict) -> Optional[dict]:
     }
 
 
-def _tool_step_from_execution(ex: dict, results: dict) -> Optional[dict]:
+def _tool_step_from_execution(ex: dict, results: dict, by_call: Optional[dict] = None) -> Optional[dict]:
     t0 = _epoch(ex.get("timestamp"))
     if t0 is None:
         return None
     latency = ex.get("latency_ms")
     t1 = t0 + (float(latency) / 1000.0 if latency else 0.0)
     tid = ex.get("tool_call_id")
-    result = results.get(tid) if tid else None
+    # The answer lives on the call that carried it back. Look there first:
+    # some servers reuse an id (call_0) for every tool call in a trace.
+    key = (ex.get("resolved_by_action_id"), tid)
+    if tid and by_call and key in by_call:
+        result = by_call[key]
+    else:
+        result = results.get(tid) if tid else None
     return {
         "id": f"tool:{tid or ex.get('issued_by_action_id')}",
         "kind": "tool",
@@ -267,12 +273,23 @@ def _span_step(ev: dict) -> Optional[dict]:
 
 
 def _tool_results_by_id(calls: list[dict]) -> dict[str, Any]:
-    """tool_use_id -> the content the next call carried back for it."""
-    out: dict[str, Any] = {}
+    """Tool id -> the content the next call carried back for it. The id is
+    stored as tool_use_id for Anthropic-shaped calls and tool_call_id for
+    OpenAI-shaped ones; both name the same thing."""
+    return {tid: content for (_, tid), content in reversed(list(_tool_results_by_call(calls).items()))}
+
+
+def _tool_results_by_call(calls: list[dict]) -> dict[tuple, Any]:
+    """(the call that carried the answer back, tool id) -> the answer.
+    The first answer wins when one call repeats an id."""
+    out: dict[tuple, Any] = {}
     for call in calls:
         for r in _as_list(call.get("tool_results")):
-            if isinstance(r, dict) and r.get("tool_use_id") and r["tool_use_id"] not in out:
-                out[r["tool_use_id"]] = r.get("content")
+            if not isinstance(r, dict):
+                continue
+            tid = r.get("tool_use_id") or r.get("tool_call_id")
+            if isinstance(tid, str) and tid and (call.get("action_id"), tid) not in out:
+                out[(call.get("action_id"), tid)] = r.get("content")
     return out
 
 
@@ -302,6 +319,7 @@ def build_steps(calls: list[dict], events: list[dict], tool_executions: list[dic
             issuer.setdefault(tid, st["id"])
 
     results = _tool_results_by_id(calls)
+    results_by_call = _tool_results_by_call(calls)
     hook_tools_by_use: dict[str, str] = {}
     agent_bounds: dict[str, dict] = {}     # agent_id -> {"start": ev, "stop": ev, "type": str}
     turns: list[dict] = []
@@ -355,10 +373,13 @@ def build_steps(calls: list[dict], events: list[dict], tool_executions: list[dic
             if not st["parent_id"] and ex.get("issued_by_action_id"):
                 st["parent_id"], st["link"] = ex["issued_by_action_id"], "id"
             continue
-        st = _tool_step_from_execution(ex, results)
+        st = _tool_step_from_execution(ex, results, results_by_call)
         if st is None:
             continue
         st.pop("_tool_use_id", None)
+        if st["id"] in steps:
+            # A reused id: keep both runs, named by the call that issued each.
+            st["id"] = f"{st['id']}@{ex.get('issued_by_action_id') or ex.get('resolved_by_action_id')}"
         add(st)
 
     # Compactions: a marker from PreCompact to PostCompact.

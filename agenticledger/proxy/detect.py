@@ -16,6 +16,7 @@ import re
 from typing import Optional
 
 from .canonical import digest, stable_system_text
+from .normalize import content_text, system_text
 
 # Claude Code embeds its session UUID in the Anthropic metadata.user_id field.
 # Two wire formats exist: claude-cli 1.x sent a flat string
@@ -212,10 +213,12 @@ def _role_fingerprint(body: dict) -> Optional[str]:
 
 def _system_texts(body: dict) -> list[str]:
     """The system prompt in any of its wire shapes: Anthropic top-level
-    string or content-block list, or an OpenAI leading system message."""
+    string or content-block list, Responses instructions, or a system or
+    developer message. The same shapes the recorder reads, so a call is
+    named the same way live and when old records are looked over again."""
     texts: list[str] = []
     system = body.get("system")
-    if isinstance(system, str):
+    if isinstance(system, str) and system:
         texts.append(system)
     elif isinstance(system, list):
         texts.extend(
@@ -223,13 +226,12 @@ def _system_texts(body: dict) -> list[str]:
             if isinstance(b, dict) and isinstance(b.get("text"), str)
         )
     else:
-        messages = body.get("messages")
-        if isinstance(messages, list) and messages:
-            first = messages[0]
-            if isinstance(first, dict) and first.get("role") == "system":
-                content = first.get("content")
-                if isinstance(content, str):
-                    texts.append(content)
+        instructions = body.get("instructions")
+        found = (instructions if isinstance(instructions, str) and instructions
+                 else content_text(instructions)
+                 or system_text(body.get("messages")) or system_text(body.get("input")))
+        if found:
+            texts.append(found)
     return texts
 
 

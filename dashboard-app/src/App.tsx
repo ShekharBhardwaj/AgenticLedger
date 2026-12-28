@@ -153,7 +153,11 @@ function KeyPanel() {
         }
         setPair({ svg: await shareQr(kind as "wifi" | "tunnel"), url, kind });
       })
-      .catch(() => setPairErr("Pairing needs dashboard access on this server."));
+      // Say what went wrong. A request that never got an answer is the
+      // ledger being down, not a missing permission.
+      .catch((e: unknown) => setPairErr(e instanceof TypeError
+        ? "The ledger did not answer. It may have stopped; check that it is running, then reload this page."
+        : `Pairing failed: ${e instanceof Error ? e.message : String(e)}`));
   };
 
   return (

@@ -27,7 +27,7 @@ from typing import Any, Optional
 from . import dataset_store, governance_store, inbox, platform_admin
 from .governance_store import BUDGET_COST
 from .history import Cursor, History, hidden_members, history_sql
-from .normalize import CanonicalRequest, CanonicalResponse
+from .normalize import CanonicalRequest, CanonicalResponse, with_system_prompt
 from .pricing import has_price, price_evidence
 
 _MIGRATION_COLUMNS = [
@@ -1769,7 +1769,7 @@ class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatase
             if isinstance(d.get("messages"), str):
                 with contextlib.suppress(Exception):
                     d["messages"] = json.loads(d["messages"])
-            out.append(d)
+            out.append(with_system_prompt(d))
         return out
 
     async def update_attribution(self, action_id, framework, agent_name) -> None:
@@ -2182,7 +2182,7 @@ def _sqlite_row(row) -> dict[str, Any]:
     d["timestamp"] = _unix_to_iso(d["timestamp"])
     if d.get("cost_usd") is None and (d.get("error_detail") or "").startswith("blocked:"):
         d["cost_usd"] = 0.0  # local refusals before explicit zero-cost storage
-    return d
+    return with_system_prompt(d)
 
 
 def _sqlite_session_row(row) -> dict[str, Any]:
@@ -2942,7 +2942,7 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
             if isinstance(d.get("messages"), str):
                 with contextlib.suppress(Exception):
                     d["messages"] = json.loads(d["messages"])
-            out.append(d)
+            out.append(with_system_prompt(d))
         return out
 
     async def update_attribution(self, action_id, framework, agent_name) -> None:
@@ -3331,7 +3331,7 @@ def _pg_row(row) -> dict[str, Any]:
             d[field] = json.loads(d[field])
     if d.get("cost_usd") is None and (d.get("error_detail") or "").startswith("blocked:"):
         d["cost_usd"] = 0.0  # local refusals before explicit zero-cost storage
-    return d
+    return with_system_prompt(d)
 
 
 def _pg_session_row(row) -> dict[str, Any]:
