@@ -33,6 +33,13 @@ flowchart LR
     C --> S[(store.py<br/>SQLite or Postgres,<br/>one contract, two dialects)]
 ```
 
+A tool call takes a second, separate path. The agent presents its own
+credential at `/agents/mcp/{server}`. The tool gateway checks who is
+calling, allows or refuses the call by lists or rules, passes an allowed
+call to the tool server and writes the audit entry and the record. It
+never performs the tool's work and never holds a call for later. See
+[agent governance](docs/agent-governance.md).
+
 Admission checks run before provider dispatch. A blocking budget returns
 503 if the ledger cannot establish current spend. Capture failures after
 dispatch increment a counter and preserve the provider response.
@@ -57,6 +64,8 @@ flowchart LR
 | `proxy/listeners.py` | Local HTTP and HTTPS lifecycle, URL query filtering and dashboard route limits | [Local TLS](docs/deployment.md#tls-terminate-in-front-of-the-proxy) |
 | `proxy/managed.py`, `proxy/platform_admin.py` | Tenant manifests, account binding, usage counters and statement signatures | [Commercial platform](docs/commercial-platform.md) |
 | `proxy/agents.py`, `proxy/agent_transport.py`, `proxy/inbox.py` | Agent credentials, MCP grants, HTTPS handoffs and encrypted queued delivery | [Agent governance](docs/agent-governance.md) |
+| `proxy/agent_policy.py`, `proxy/agent_tokens.py` | Rules on roles and attributes for the tool gateway, and checking signed tokens from trusted identity services | [Entitlements](docs/agent-governance.md#entitlements-by-role-and-attribute) |
+| `proxy/agent_sessions.py`, `proxy/tool_record.py` | Sessions kept open with a tool server that opts in, and the record of what each tool call sent and returned | [Kept sessions](docs/agent-governance.md#a-tool-server-that-keeps-a-session) and [the record](docs/agent-governance.md#the-record-of-each-tool-call) |
 | `proxy/cluster.py`, `proxy/kubernetes.py` | Tenant database checks, PostgreSQL leadership, active-only ASGI dispatch and Kubernetes manifest generation | [Tenant isolation and failover](docs/tenant-clusters.md) |
 | `proxy/governance.py`, `proxy/governance_store.py` | Policy matching, shared budget reservations, atomic approvals and audit writes | [Enterprise governance](docs/enterprise-governance.md) |
 | `proxy/gateway.py`, `proxy/gateway_cache.py` | Optional same-upstream model pools, ordered fallback and worker-local semantic reuse | [Gateway rules and lifecycle](docs/intelligent-gateway.md) |

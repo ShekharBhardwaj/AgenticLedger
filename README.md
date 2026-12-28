@@ -17,6 +17,8 @@ Trace AI agent calls, inspect tool use and work out spend from recorded token us
 
 **Try the managed gateway.** [Walk through a simulated provider outage, a blocked prompt and an automatic trial rollback](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/managed-gateway.md). The demo includes Support and Finance, separate budgets and a deliberately incorrect answer. No provider credentials are needed.
 
+**Giving agents tools?** The [tool gateway](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/agent-governance.md) checks each agent's credential, allows or refuses each tool call by lists or by rules on roles and attributes, passes an allowed call to your tool server, and [records what went in and what came back](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/agent-governance.md#the-record-of-each-tool-call). It is off until you configure it.
+
 **New to the dashboard?** [Try the support desk demo](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/dashboard.md#try-the-support-desk-demo) with simulated replies, or [find a task](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/dashboard.md#find-a-task) in your own ledger.
 
 ## Quick Start
@@ -160,6 +162,8 @@ Open the [dashboard](http://127.0.0.1:8000/app) on your running proxy. It update
 | Simulate a text policy and inspect interventions | **Security** → [policies and trials](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/managed-gateway.md#policies-and-trials) |
 | Split traffic, add fallbacks or roll back a change | **Gateway** → [try the routing demo](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/intelligent-gateway.md#try-the-simulated-support-desk) |
 | Issue a team key and set its spending limit | **Gateway** → **Team keys** |
+| Give agents tools and decide who may call what | **Settings** → **Agent permissions** → [configure a gateway](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/agent-governance.md#configure-a-gateway) |
+| See what a tool call sent and what came back | **Traces** → choose a conversation → **Timeline** → [the record of each tool call](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/agent-governance.md#the-record-of-each-tool-call) |
 | Check access, approvals or configuration | **Settings** → [choose a section](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/dashboard.md#manage-the-ledger) |
 
 Press **⌘K** or **Ctrl+K** to find pages, runs, traces, agents and recorded calls. Try `approvals`, `project:demo model:sonnet timeout` or `run:nightly agent:planner`.
@@ -170,7 +174,7 @@ Press **⌘K** or **Ctrl+K** to find pages, runs, traces, agents and recorded ca
 
 - [Dashboard walkthrough, controls and troubleshooting](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/dashboard.md)
 - [Compare several models](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/replay-evaluation.md#compare-two-models-together), [set acceptance thresholds](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/replay-evaluation.md#set-acceptance-thresholds), [review answer quality](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/answer-reviews.md) and [check releases in CI](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/regression-testing.md)
-- [Configure model routing and fallbacks](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/intelligent-gateway.md), [manage agent permissions](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/agent-governance.md) and [review approvals and budgets](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/enterprise-governance.md)
+- [Configure model routing and fallbacks](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/intelligent-gateway.md), [give agents tools through the tool gateway](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/agent-governance.md) and [review approvals and budgets](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/enterprise-governance.md)
 - [Manage tenants and usage statements](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/commercial-platform.md) and [deploy an active proxy and standby](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/tenant-clusters.md)
 
 ---
@@ -461,6 +465,8 @@ Every LLM call is stored with:
 | `environment` | From `x-agenticledger-environment` header |
 | `parent_action_id` | Parent call in a nested agent graph |
 | `handoff_from` / `handoff_to` | Agent handoff tracking for the Flow DAG |
+
+Calls through the [tool gateway](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/agent-governance.md#the-record-of-each-tool-call) get a record of their own: who called (from the verified credential), which server and tool, what decided, the arguments, the result, how it ended and why. They follow the same capture and redaction settings as model calls and appear as steps on the trace's **Timeline**.
 
 Beside the model calls, a session can carry the agent's own record: `agenticledger connect claude-code --hooks` installs Claude Code hooks that post what the agent did on its machine (tools run with input, output and duration, permissions asked or denied, sub-agents, compaction, session start and end) to `/v1/hooks/claude-code`. They become steps on the trace's **Timeline**, work behind a managed gateway, and are never used to steer the agent.
 
