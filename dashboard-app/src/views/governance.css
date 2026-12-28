@@ -6,7 +6,7 @@
   border-radius: 10px; margin: 12px 0; font-variant-numeric: tabular-nums;
 }
 .shared-spend progress { width: 100%; accent-color: var(--accent); height: 9px; }
-.governance input, .governance select {
+.governance input, .governance select, .governance textarea {
   padding: 9px; color: var(--text); background: var(--bg-input); border: 1px solid var(--border-control);
   border-radius: 6px; font: inherit;
 }
@@ -14,4 +14,16 @@
 .governance table { table-layout: fixed; }
 .agent-permissions label, .agent-permissions select { max-width: 100%; min-width: 0; }
 .agent-permissions code { white-space: normal; overflow-wrap: anywhere; }
+.agent-permissions textarea { width: 100%; display: block; max-width: 580px; margin: 5px 0 12px; font-family: var(--mono, monospace); }
+.agent-permissions input[type=checkbox] { width: auto; display: inline; margin: 0 4px 0 0; }
+.agent-entitlements { border: 0; padding: 0; margin: 0 0 8px; display: flex; flex-wrap: wrap; gap: 4px 16px; min-width: 0; }
+.agent-entitlements legend { padding: 0; }
+.agent-check-inputs {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 0 16px; margin: 8px 0;
+}
+.agent-check-inputs > fieldset, .agent-check-inputs > .agent-arguments { grid-column: 1 / -1; }
+.agent-check-inputs input, .agent-check-inputs textarea { max-width: none; }
+.agent-session { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; min-width: 0; }
+.agent-target { flex: 1 1 260px; }
+.agent-target input { margin-bottom: 0; }
 .governance [role=alert] { color: var(--red); }

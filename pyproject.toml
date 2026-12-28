@@ -57,6 +57,11 @@ otel = [
     "opentelemetry-sdk>=1.24",
     "opentelemetry-exporter-otlp-proto-http>=1.24",
 ]
+# Entitlement rules for the agent gateway, written in Cedar and evaluated
+# in process. Needed only when [agents] policy_file is set.
+policy = [
+    "cedarpy>=4.12,<5",
+]
 # Direct AWS Bedrock capture: the ledger re-signs requests with its own
 # credentials (standard AWS chain), which needs botocore's SigV4.
 bedrock = [
@@ -76,6 +81,8 @@ dev = [
     "opentelemetry-proto>=1.24",
     # exercises Bedrock SigV4 re-signing in tests
     "botocore>=1.34",
+    # exercises the agent gateway's entitlement rules in tests
+    "cedarpy>=4.12,<5",
 ]
 
 [project.urls]

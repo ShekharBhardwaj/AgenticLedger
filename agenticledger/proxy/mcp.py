@@ -37,6 +37,8 @@ from typing import Any
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
+from .tool_record import visible, visible_search
+
 try:
     from importlib.metadata import version as _pkg_version
     _VERSION = _pkg_version("agentic-ledger")
@@ -106,6 +108,28 @@ _TOOLS = [
                 },
             },
             "required": ["session_id"],
+        },
+    },
+    {
+        "name": "get_tool_calls",
+        "description": (
+            "What the tool gateway recorded: each tool call, resource read "
+            "and prompt request an agent made through the ledger, with who "
+            "made it, how it ended (delivered, tool_error, failed, denied, "
+            "stopped) and why. Give a session_id for one session in order, "
+            "or a query to search tools, servers, agents, arguments and "
+            "results. By default each row is a summary with sizes. Set "
+            "include_content=true for the arguments and results themselves."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {"type": "string", "description": "The session the calls were labelled with."},
+                "query": {"type": "string", "description": "Text to look for across recorded tool calls."},
+                "limit": {"type": "integer", "description": "Most rows to return for a query. Default 20, at most 100."},
+                "include_content": {"type": "boolean",
+                                    "description": "Return arguments and results. Default false; can be large."},
+            },
         },
     },
     {
@@ -314,6 +338,24 @@ async def _call_tool(id_: Any, params: dict, store, scope=None) -> dict:
         if not args.get("include_messages"):
             results = [_call_summary(i + 1, r) for i, r in enumerate(results)]
         return (_ok(id_, _text_content(json.dumps(results, indent=2, default=str))))
+
+    if name == "get_tool_calls":
+        session_id, query = str(args.get("session_id") or "").strip(), str(args.get("query") or "").strip()
+        if bool(session_id) == bool(query):
+            return (_err(id_, -32602, "Give a session_id or a query, not both"))
+        if session_id:
+            rows = await store.get_gateway_calls(session_id)
+            if rows and not await visible(store, scope, rows[0]):
+                rows = []
+        else:
+            rows = await visible_search(store, query, max(1, min(int(args.get("limit", 20)), 100)), scope)
+        if not rows:
+            return (_ok(id_, _text_content("No tool gateway records found")))
+        if not args.get("include_content"):
+            rows = [{**{k: v for k, v in r.items() if k not in ("arguments", "result", "timestamp_unix")},
+                     "withheld_bytes": {k: len(json.dumps(r[k])) if r.get(k) is not None else 0
+                                        for k in ("arguments", "result")}} for r in rows]
+        return (_ok(id_, _text_content(json.dumps(rows, indent=2, default=str))))
 
     if name == "list_runs":
         limit = max(1, min(int(args.get("limit", 20)), 100))

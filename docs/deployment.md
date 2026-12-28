@@ -121,7 +121,8 @@ AGENTICLEDGER_DSN="${DATABASE_URL:?Set DATABASE_URL first}" agenticledger start
 For a fresh uv tool installation, replace the pip line with
 `uv tool install 'agentic-ledger[postgres]'`. Use `[otel]` for OTLP protobuf
 ingest or OpenTelemetry export, or `[postgres,otel]` for both extras.
-The Docker image includes both.
+Use `[policy]` for agent gateway rules kept in a policy file.
+The Docker image includes all three.
 
 ### Docker Compose
 

@@ -79,16 +79,16 @@ def test_initialize_returns_protocol_and_server_info(proxy):
     assert "tools" in result["capabilities"]
 
 
-def test_tools_list_returns_exactly_the_six_tools(proxy):
-    """tools/list -> exactly the 6 tools, including the loop-run pair."""
+def test_tools_list_returns_exactly_the_seven_tools(proxy):
+    """tools/list -> exactly the 7 tools, including the loop-run pair."""
     client = proxy()
     status, body = _rpc(client, "tools/list")
     assert status == 200
     tools = body["result"]["tools"]
     names = {t["name"] for t in tools}
-    assert names == {"list_sessions", "explain", "get_session", "search",
+    assert names == {"list_sessions", "explain", "get_session", "search", "get_tool_calls",
                      "list_runs", "get_run_status"}
-    assert len(tools) == 6
+    assert len(tools) == 7
     # Each tool advertises a JSON-schema for its inputs.
     for t in tools:
         assert t["inputSchema"]["type"] == "object"

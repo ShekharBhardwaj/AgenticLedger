@@ -7,6 +7,153 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Sessions that last, for tool servers that need them
+
+- A tool server can keep one session open between calls. A browser
+  tool keeps its browser that way: open a page, click, read, with one
+  browser. Set `sessions = true` on the server, and `session_minutes`
+  (1 to 1440, default 15) for how long it may sit unused.
+- The agent's MCP client gets a session ID of the gateway's own from
+  `initialize` and sends it back with each request. The tool server's
+  ID never leaves the gateway.
+- A session saves no checks. Every call in it is still decided,
+  checked against the stops, audited and recorded, one by one.
+- A session belongs to the credential that started it. It ends when
+  the client closes it, when it sits unused, when its ledger
+  credential is revoked or expires, when stop all calls is switched
+  on, or when an operator closes it.
+- If a session is gone the agent gets HTTP 404 and starts a new one.
+  The gateway never repeats a tool call by itself. On a server that
+  keeps sessions, a request without the session ID gets HTTP 400.
+- Each agent may hold 8 sessions at once, across all its credentials
+  (`sessions_per_agent`, 1 to 64). One more gets HTTP 429.
+- New endpoints: `DELETE /agents/mcp/{server}`, for a client to close
+  its own session, and `DELETE /api/agents/sessions/{ref}`, for an
+  operator to close one. `GET /api/agents` gains `sessions` and
+  `sessions_per_agent`.
+- **Settings → Agent permissions** lists open sessions and can close
+  one. The timeline, the report, the record (`tool_session`) and the
+  telemetry span name the session each call used.
+- Sessions live in the memory of one ledger process. After a restart
+  clients start again.
+- Servers without `sessions = true` behave exactly as before.
+
+### Entitlements for the tool gateway: roles, attributes and rules
+
+- Access to tools can now be decided by rules in a policy file,
+  written in [Cedar](https://www.cedarpolicy.com) and evaluated inside
+  the ledger. A rule names who (a role or an agent), what action, and
+  which tool or server, with an optional condition on the caller's
+  attributes and the call's arguments. Nothing that permits means
+  refused, and a rule that forbids always wins. Needs the new extra:
+  `pip install 'agentic-ledger[policy]'`. The Docker image includes it.
+- New settings under `[agents]`: `roles`, `attributes`, `policy_file`
+  and `policy_mode` (`enforce` or `log_only`). With no `policy_file`
+  the lists in the configuration decide exactly as before.
+- Lists and a policy file are never both in force. In `enforce` mode,
+  lists left in the configuration stop startup. In `log_only` mode the
+  lists decide and each call the rules would have decided differently
+  is written to the audit trail as `agent_policy_differs`.
+- An agent credential can carry roles and attributes
+  (`POST /api/agents/{id}/credentials` accepts `roles` and
+  `attributes`). They are fixed for the life of the credential.
+- The gateway accepts signed tokens (JWT) from identity services named
+  under `[agents.issuers]`. It checks the signature (RS256, ES256 or
+  EdDSA), the issuer, the expiry and the audience, from a local key
+  file or the service's key address. Roles and attributes are read
+  from the token's claims. It does not ask the service whether a token
+  was revoked.
+- A rule that cannot be evaluated refuses the call. An argument name
+  that starts with two underscores refuses the call before the rules
+  see it.
+- Tool, resource and prompt lists are filtered by the same rules. A
+  caller is let in at a server only when a rule could permit it
+  something there. Anyone else gets HTTP 403 at the server.
+- With a policy file, a tool or prompt whose name is not 1 to 128
+  letters, digits, dots, underscores and hyphens is not shown and not
+  delivered.
+- The audit trail records the rule names behind each decision. The
+  record of each tool call now fills `issuer`, `attributes` and
+  `decided_by`, and gains the reasons `forbidden`, `policy_error` and
+  `unsafe_arguments`. The timeline and the session report show them.
+- New commands: `agenticledger agents export-policy` writes the rules
+  that match the current lists, and `agenticledger agents check-policy`
+  checks the settings and the policy file the way startup does. The
+  check also runs where the tool server secrets are not kept, and
+  lists the ones it could not check.
+- A caller from an identity service is written as `issuer:subject`,
+  for example `team:workflow-7`, in rules, the record, the audit trail
+  and the dashboard.
+- A tool server secret that is not set now stops startup with a
+  message that names the variable.
+- New endpoint `POST /api/agents/check`: would this caller, with these
+  roles, attributes and arguments, be allowed? It names the rule and
+  sends nothing. **Settings → Agent permissions** uses it, lists the
+  rules and the trusted identity services, and issues credentials with
+  roles and attributes.
+- `GET /api/agents` gains `policy`, and `roles` and `attributes` on
+  each credential. `GET /agents/me` gains `issuer`, `roles`,
+  `attributes` and `policy_mode`. `GET /api/tokens` rows gain
+  `entitlements`.
+
+### A record of each tool call
+
+- The tool gateway now records every tool call, resource read and
+  prompt request: who made it, what went in, what came back and how it
+  ended (`delivered`, `tool_error`, `failed`, `denied`, `stopped`),
+  with a reason when it did not go through. Refused calls are recorded
+  with what was attempted.
+- The record follows the capture and redaction settings. At
+  metadata-only capture no arguments or results are kept. Each value
+  is kept up to 64 KB, and images, audio and file bodies are replaced
+  with their size.
+- A tool client can send `x-agenticledger-session-id`,
+  `x-agenticledger-run-id` and `x-agenticledger-user-id` to file its
+  calls under the right session. The labels never decide access.
+- A run stopped from the dashboard now refuses gateway requests that
+  carry its run ID, as it already refuses that run's model calls.
+- The record is written before a call goes out. A call that cannot be
+  recorded is not sent.
+- It shows in the session list (a session known only from its tool
+  calls is listed), the session timeline (one step for one event,
+  marked "gateway" when the model traffic shows the same call),
+  dashboard search, the session export and report (the integrity tag
+  covers it), `GET /api/sessions/{id}/gateway-calls`,
+  `GET /api/gateway-calls?q=`, the query server's new `get_tool_calls`
+  tool, and the OpenTelemetry export.
+- The record is kept in a new table, `gateway_tool_calls`, and agent
+  credentials gain an `entitlements` column. Both are added at startup
+  on SQLite and PostgreSQL. Nothing needs to be run by hand.
+- Project scopes, session deletion, user erasure and retention cover
+  the record. Deletion replies gain a `gateway_calls_deleted` count.
+- New counters: `gateway_record_failures` on `/readyz` and
+  `agenticledger_gateway_record_failures_total` on `/metrics`.
+- The session export gains `gateway_tool_calls`,
+  `session.gateway_tool_call_count` and `export.integrity_covers`. A
+  session with no gateway records keeps the integrity tag it had.
+
+### Tool servers next to the gateway
+
+- A tool server or inbox can be reached by plain `http` when its entry
+  says `local = true`. This is for a server on the same machine, the
+  same container network or the same cluster. Every other destination
+  still needs `https`.
+- A local name is looked up at each call. The call goes out only when
+  every address it points to is loopback or private, and the gateway
+  connects to those checked addresses and no others, trying the next
+  when one cannot be reached. Otherwise nothing is sent, the caller
+  gets HTTP 502 and the audit trail records
+  `agent_destination_refused`.
+- New setting: `[agents] local_networks`, for networks that use ranges
+  outside the standard private ones. Link-local addresses are never
+  local.
+- New setting for each tool server and inbox: `timeout_seconds`, from
+  1 to 600. Before this every operation was cut at 30 seconds. The
+  default stays 30.
+- Settings, Agent permissions lists each tool server with how it is
+  reached and its time limit. `GET /api/agents` returns the same list
+  as `servers`, without addresses or keys.
+
 ### Long calls
 
 - New setting: how long the ledger waits while a model server sends

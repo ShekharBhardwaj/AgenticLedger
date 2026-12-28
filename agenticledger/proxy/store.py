@@ -257,6 +257,7 @@ _SESSION_FILING_KEYS = """
         SELECT session_id, app_id, run_id FROM llm_calls
         UNION ALL SELECT session_id, NULL, NULL FROM agent_events
         UNION ALL SELECT session_id, NULL, NULL FROM tool_executions
+        UNION ALL SELECT session_id, NULL, run_id FROM gateway_tool_calls
     ) records
     WHERE session_id IS NOT NULL GROUP BY session_id
 """
@@ -271,6 +272,7 @@ def _retention_deletes(*, pg: bool) -> dict[str, str]:
     return {
         "tools_deleted": f"DELETE FROM tool_executions WHERE timestamp < {seconds} "
                          f"OR issued_by_action_id IN ({expired}) OR resolved_by_action_id IN ({expired})",
+        "gateway_calls_deleted": f"DELETE FROM gateway_tool_calls WHERE timestamp < {seconds}",
         "events_deleted": f"DELETE FROM agent_events WHERE timestamp < {cutoff}",
         "calls_deleted": f"DELETE FROM llm_calls WHERE timestamp < {cutoff}",
     }
@@ -297,6 +299,8 @@ def _record_deletes(*, user: bool, pg: bool) -> dict[str, str]:
     if not user:
         tools += f" OR {sessions}"
     statements = {"tools_deleted": f"DELETE FROM tool_executions WHERE {tools}"}
+    # A gateway record names its session and user itself, from the caller's labels.
+    statements["gateway_calls_deleted"] = f"DELETE FROM gateway_tool_calls WHERE {match}"
     if not user:
         statements["events_deleted"] = f"DELETE FROM agent_events WHERE {sessions}"
     statements["calls_deleted"] = f"DELETE FROM llm_calls WHERE action_id IN ({actions})"
@@ -632,6 +636,10 @@ def _history_page(rows, request: History, *, pg: bool):
             })
             if "_agent" in row:
                 data["agent_name"] = row["_agent"]
+            elif row.get("_source") == "gateway":
+                data["agent_name"] = row.get("_gateway_agent")
+            if row.get("_source") == "gateway":
+                data["source"] = "gateway"  # the count is of tool calls, not hook events
             row.update(data)
         row["pinned"] = bool(row["pinned"])
         row["project_auto"] = row["_own"] is None and bool(row["project"])
@@ -719,6 +727,29 @@ class Store(ABC):
     @abstractmethod
     async def get_tool_executions(self, session_id: str) -> list[dict[str, Any]]:
         """Tool executions for a session, in execution order."""
+        ...
+
+    @abstractmethod
+    async def save_gateway_call(self, row: dict[str, Any]) -> None:
+        """Record one call through the tool gateway, before it goes out."""
+        ...
+
+    @abstractmethod
+    async def finish_gateway_call(self, call_id: str, *, outcome: str, reason: Optional[str],
+                                  result: Any, latency_ms: float, truncated: bool) -> int:
+        """Close a recorded call. Never recreates a row that was erased meanwhile."""
+        ...
+
+    @abstractmethod
+    async def get_gateway_calls(self, session_id: str) -> list[dict[str, Any]]:
+        """Gateway tool calls for a session, oldest first."""
+        ...
+
+    @abstractmethod
+    async def search_gateway_calls(self, query: str, limit: int = 50, *,
+                                   before: Optional[tuple[float, str]] = None) -> list[dict[str, Any]]:
+        """Newest gateway tool calls whose tool, server, agent, arguments or
+        result contain the text. `before` is (unix seconds, id) of the last row seen."""
         ...
 
     @abstractmethod
@@ -981,10 +1012,13 @@ class Store(ABC):
         created_at: float, expires_at: Optional[float],
         budget_daily: Optional[float] = None,
         policy: Optional[dict[str, Optional[str]]] = None,
+        entitlements: Optional[str] = None,
     ) -> None:
         """``policy`` holds a team card's own allow and deny lists
         (allow_models, deny_models, allow_providers, deny_providers) as
-        comma-separated pattern strings, or None for a card without."""
+        comma-separated pattern strings, or None for a card without.
+        ``entitlements`` is the JSON text of the roles and attributes an
+        agent credential carries. It is fixed when the credential is made."""
         ...
 
     @abstractmethod
@@ -1277,6 +1311,9 @@ class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatase
             CREATE INDEX IF NOT EXISTS tool_executions_session_idx
             ON tool_executions (session_id) WHERE session_id IS NOT NULL
         """)
+        await db.execute(_GATEWAY_CALL_TABLE.format(real="REAL"))
+        for index in _GATEWAY_CALL_INDEXES:
+            await db.execute(index)
         await db.execute("""
             CREATE TABLE IF NOT EXISTS agent_events (
                 id            TEXT PRIMARY KEY,
@@ -1337,9 +1374,13 @@ class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatase
         with contextlib.suppress(Exception):
             await db.execute("ALTER TABLE api_tokens ADD COLUMN budget_daily REAL")
         # 0.15 fleet refusal controls: a team card's own allow and deny lists.
-        for col in ("allow_models", "deny_models", "allow_providers", "deny_providers"):
+        # entitlements: the roles and attributes an agent credential carries.
+        for col in ("allow_models", "deny_models", "allow_providers", "deny_providers", "entitlements"):
             with contextlib.suppress(Exception):
                 await db.execute(f"ALTER TABLE api_tokens ADD COLUMN {col} TEXT")
+        # The kept tool server session a gateway call used, on a table made before sessions.
+        with contextlib.suppress(Exception):
+            await db.execute("ALTER TABLE gateway_tool_calls ADD COLUMN tool_session TEXT")
         # 0.11 spend meter: a run's cost ceiling rides its label row.
         with contextlib.suppress(Exception):
             await db.execute("ALTER TABLE labels ADD COLUMN budget_usd REAL")
@@ -1514,6 +1555,36 @@ class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatase
         ) as cur:
             rows = await cur.fetchall()
         return [dict(r) for r in rows]
+
+    async def save_gateway_call(self, row: dict[str, Any]) -> None:
+        marks = ",".join("?" * len(_GATEWAY_CALL_COLUMNS))
+        await self._db.execute(
+            f"INSERT INTO gateway_tool_calls ({', '.join(_GATEWAY_CALL_COLUMNS)}) VALUES ({marks})",
+            _gateway_call_tuple(row))
+        await self._db.commit()
+
+    async def finish_gateway_call(self, call_id, *, outcome, reason, result, latency_ms, truncated) -> int:
+        cur = await self._db.execute(
+            "UPDATE gateway_tool_calls SET outcome = ?, reason = ?, result = ?, latency_ms = ?, "
+            "truncated = MAX(truncated, ?) WHERE id = ?",
+            (outcome, reason, None if result is None else json.dumps(result, ensure_ascii=False),
+             latency_ms, int(bool(truncated)), call_id))
+        await self._db.commit()
+        return cur.rowcount
+
+    async def get_gateway_calls(self, session_id: str) -> list[dict[str, Any]]:
+        async with self._db.execute(
+            "SELECT * FROM gateway_tool_calls WHERE session_id = ? ORDER BY timestamp ASC, id ASC",
+            (session_id,),
+        ) as cur:
+            rows = await cur.fetchall()
+        return [_gateway_call_row(dict(r)) for r in rows]
+
+    async def search_gateway_calls(self, query, limit=50, *, before=None):
+        args = (f"%{query}%", limit, *(before or ()))
+        async with self._db.execute(_gateway_search_sql(pg=False, paged=before is not None), args) as cur:
+            rows = await cur.fetchall()
+        return [_gateway_call_row(dict(r)) for r in rows]
 
     async def get(self, action_id: str) -> Optional[dict[str, Any]]:
         async with self._db.execute(
@@ -1973,13 +2044,13 @@ class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatase
             await cur.fetchone()
 
     async def create_token(self, token_id, name, token_hash, role, created_at, expires_at,
-                           budget_daily=None, policy=None) -> None:
+                           budget_daily=None, policy=None, entitlements=None) -> None:
         lists = _policy_columns(policy)
         await self._db.execute(
             "INSERT INTO api_tokens (token_id, name, token_hash, role, created_at, expires_at, "
-            "budget_daily, allow_models, deny_models, allow_providers, deny_providers) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            (token_id, name, token_hash, role, created_at, expires_at, budget_daily, *lists),
+            "budget_daily, allow_models, deny_models, allow_providers, deny_providers, entitlements) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (token_id, name, token_hash, role, created_at, expires_at, budget_daily, *lists, entitlements),
         )
         await self._db.commit()
 
@@ -1993,7 +2064,7 @@ class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatase
     async def list_tokens(self) -> list[dict[str, Any]]:
         async with self._db.execute(
             "SELECT token_id, name, role, created_at, expires_at, revoked_at, budget_daily, "
-            "allow_models, deny_models, allow_providers, deny_providers "
+            "allow_models, deny_models, allow_providers, deny_providers, entitlements "
             "FROM api_tokens ORDER BY created_at DESC"
         ) as cur:
             rows = await cur.fetchall()
@@ -2236,6 +2307,72 @@ def _agent_event_row(d: dict) -> dict:
     return d
 
 
+_GATEWAY_CALL_COLUMNS = (
+    "id", "timestamp", "latency_ms", "agent", "token_id", "issuer", "attributes", "server", "tool", "kind",
+    "session_id", "run_id", "user_id", "arguments", "result", "outcome", "reason", "decided_by", "truncated", "tool_session")
+_GATEWAY_CALL_TABLE = """
+    CREATE TABLE IF NOT EXISTS gateway_tool_calls (
+        id          TEXT PRIMARY KEY,
+        timestamp   {real} NOT NULL,
+        latency_ms  {real},
+        agent       TEXT NOT NULL,
+        token_id    TEXT,
+        issuer      TEXT,
+        attributes  TEXT,
+        server      TEXT NOT NULL,
+        tool        TEXT,
+        kind        TEXT NOT NULL,
+        session_id  TEXT,
+        run_id      TEXT,
+        user_id     TEXT,
+        arguments   TEXT,
+        result      TEXT,
+        outcome     TEXT NOT NULL,
+        reason      TEXT,
+        decided_by  TEXT,
+        truncated   INTEGER NOT NULL DEFAULT 0,
+        tool_session TEXT
+    )
+"""
+_GATEWAY_CALL_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS gateway_tool_calls_session_idx ON gateway_tool_calls (session_id, timestamp)",
+    "CREATE INDEX IF NOT EXISTS gateway_tool_calls_time_idx ON gateway_tool_calls (timestamp, id)",
+    "CREATE INDEX IF NOT EXISTS gateway_tool_calls_user_idx ON gateway_tool_calls (user_id) WHERE user_id IS NOT NULL",
+)
+_GATEWAY_SEARCH_FIELDS = ("tool", "server", "agent", "arguments", "result")
+
+
+def _gateway_call_tuple(row: dict) -> tuple:
+    def text(key):
+        value = row.get(key)
+        return None if value is None else json.dumps(value, ensure_ascii=False)
+    return (row["id"], row["timestamp"], row.get("latency_ms"), row["agent"], row.get("token_id"),
+            row.get("issuer"), text("attributes"), row["server"], row.get("tool"), row["kind"],
+            row.get("session_id"), row.get("run_id"), row.get("user_id"), text("arguments"), text("result"),
+            row["outcome"], row.get("reason"), text("decided_by"), int(bool(row.get("truncated"))),
+            row.get("tool_session"))
+
+
+def _gateway_call_row(row: dict) -> dict:
+    """The stored row as the API returns it, the same on both databases."""
+    for key in ("attributes", "arguments", "result", "decided_by"):
+        if isinstance(row.get(key), str):
+            row[key] = json.loads(row[key])
+    row["truncated"] = bool(row.get("truncated"))
+    row["timestamp_unix"] = row["timestamp"]  # exact, for paging
+    row["timestamp"] = _dt.datetime.fromtimestamp(row["timestamp"], _dt.timezone.utc).isoformat()
+    return row
+
+
+def _gateway_search_sql(*, pg: bool, paged: bool) -> str:
+    mark = (lambda n: f"${n}") if pg else (lambda n: f"?{n}")
+    op = "ILIKE" if pg else "LIKE"
+    text = " OR ".join(f"{field} {op} {mark(1)}" for field in _GATEWAY_SEARCH_FIELDS)
+    page = f" AND (timestamp < {mark(3)} OR (timestamp = {mark(3)} AND id < {mark(4)}))" if paged else ""
+    return (f"SELECT * FROM gateway_tool_calls WHERE ({text}){page} "
+            f"ORDER BY timestamp DESC, id DESC LIMIT {mark(2)}")
+
+
 def _as_json_text(value) -> Optional[str]:
     """Tool arguments arrive as a JSON string (OpenAI) or a dict (Anthropic
     tool_use input) — store one canonical text form."""
@@ -2439,6 +2576,9 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
                 CREATE INDEX IF NOT EXISTS tool_executions_session_idx
                 ON tool_executions (session_id) WHERE session_id IS NOT NULL
             """)
+            await conn.execute(_GATEWAY_CALL_TABLE.format(real="DOUBLE PRECISION"))
+            for index in _GATEWAY_CALL_INDEXES:
+                await conn.execute(index)
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS agent_events (
                     id            TEXT PRIMARY KEY,
@@ -2497,8 +2637,9 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
             """)
             await conn.execute(
                 "ALTER TABLE api_tokens ADD COLUMN IF NOT EXISTS budget_daily DOUBLE PRECISION")
-            for col in ("allow_models", "deny_models", "allow_providers", "deny_providers"):
+            for col in ("allow_models", "deny_models", "allow_providers", "deny_providers", "entitlements"):
                 await conn.execute(f"ALTER TABLE api_tokens ADD COLUMN IF NOT EXISTS {col} TEXT")
+            await conn.execute("ALTER TABLE gateway_tool_calls ADD COLUMN IF NOT EXISTS tool_session TEXT")
             await conn.execute(
                 "ALTER TABLE labels ADD COLUMN IF NOT EXISTS budget_usd DOUBLE PRECISION")
             for col in ("icon", "color"):
@@ -2691,6 +2832,35 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
                 session_id,
             )
         return [_pg_plain(r) for r in rows]
+
+    async def save_gateway_call(self, row: dict[str, Any]) -> None:
+        marks = ",".join(f"${n}" for n in range(1, len(_GATEWAY_CALL_COLUMNS) + 1))
+        async with self._pool.acquire() as conn:
+            await conn.execute(
+                f"INSERT INTO gateway_tool_calls ({', '.join(_GATEWAY_CALL_COLUMNS)}) VALUES ({marks})",
+                *_gateway_call_tuple(row))
+
+    async def finish_gateway_call(self, call_id, *, outcome, reason, result, latency_ms, truncated) -> int:
+        async with self._pool.acquire() as conn:
+            done = await conn.execute(
+                "UPDATE gateway_tool_calls SET outcome = $1, reason = $2, result = $3, latency_ms = $4, "
+                "truncated = GREATEST(truncated, $5) WHERE id = $6",
+                outcome, reason, None if result is None else json.dumps(result, ensure_ascii=False),
+                latency_ms, int(bool(truncated)), call_id)
+        return int(done.split()[-1])  # "UPDATE N"
+
+    async def get_gateway_calls(self, session_id: str) -> list[dict[str, Any]]:
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT * FROM gateway_tool_calls WHERE session_id = $1 ORDER BY timestamp ASC, id ASC",
+                session_id)
+        return [_gateway_call_row(_pg_plain(r)) for r in rows]
+
+    async def search_gateway_calls(self, query, limit=50, *, before=None):
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(_gateway_search_sql(pg=True, paged=before is not None),
+                                    f"%{query}%", limit, *(before or ()))
+        return [_gateway_call_row(_pg_plain(r)) for r in rows]
 
     async def get(self, action_id: str) -> Optional[dict[str, Any]]:
         async with self._pool.acquire() as conn:
@@ -3133,14 +3303,14 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
             await conn.fetchval("SELECT 1 FROM llm_calls LIMIT 1")
 
     async def create_token(self, token_id, name, token_hash, role, created_at, expires_at,
-                           budget_daily=None, policy=None) -> None:
+                           budget_daily=None, policy=None, entitlements=None) -> None:
         lists = _policy_columns(policy)
         async with self._pool.acquire() as conn:
             await conn.execute(
                 "INSERT INTO api_tokens (token_id, name, token_hash, role, created_at, expires_at, "
-                "budget_daily, allow_models, deny_models, allow_providers, deny_providers) "
-                "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
-                token_id, name, token_hash, role, created_at, expires_at, budget_daily, *lists,
+                "budget_daily, allow_models, deny_models, allow_providers, deny_providers, entitlements) "
+                "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+                token_id, name, token_hash, role, created_at, expires_at, budget_daily, *lists, entitlements,
             )
 
     async def get_token_by_hash(self, token_hash: str) -> Optional[dict[str, Any]]:
@@ -3154,7 +3324,7 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
                 "SELECT token_id, name, role, created_at, expires_at, revoked_at, budget_daily, "
-                "allow_models, deny_models, allow_providers, deny_providers "
+                "allow_models, deny_models, allow_providers, deny_providers, entitlements "
                 "FROM api_tokens ORDER BY created_at DESC"
             )
         return [_pg_plain(r) for r in rows]

@@ -91,6 +91,32 @@ async def seed(path: Path) -> None:
     events += [event_from_hook(body, now - 40 + i * 5) for i, body in enumerate(gateway)]
     await store.save_agent_events([e for e in events if e])
 
+    # A session known only from its calls through the tool gateway: one
+    # delivered, one refused. Old enough to sit below every other session.
+    for order, (tool, outcome, reason, result) in enumerate((
+            ("draft", "delivered", None, {"content": [{"type": "text", "text": "Draft saved as d-17"}]}),
+            ("send", "denied", "not_granted", None))):
+        await store.save_gateway_call({
+            "id": f"smoke-gateway-{order}", "timestamp": now - 70 * 86400 + order, "latency_ms": 12, "agent": "drafter",
+            "token_id": None, "issuer": "agenticledger", "attributes": None, "server": "mail", "tool": tool,
+            "kind": "tool", "session_id": "tool-gateway-s1", "run_id": None, "user_id": None,
+            "arguments": {"to": "owner@example.com", "subject": "Quarterly numbers"}, "result": result,
+            "outcome": outcome, "reason": reason, "decided_by": ["grants"], "truncated": False,
+            "tool_session": "5e55a1c0ffee" if outcome == "delivered" else None})
+
+    # A second gateway-only session, decided by a policy file: a call whose outcome was never
+    # recorded, and one refused because a rule could not be evaluated, with a value cut short.
+    for order, (tool, outcome, reason, decided, cut) in enumerate((
+            ("read", "sent", None, ["drafters"], False),
+            ("send", "denied", "policy_error", ["!sender"], True))):
+        await store.save_gateway_call({
+            "id": f"smoke-gateway-rules-{order}", "timestamp": now - 71 * 86400 + order, "latency_ms": None,
+            "agent": "team:workflow-7", "token_id": "tok-1", "issuer": "team",
+            "attributes": {"roles": ["mail-sender"], "attributes": {}}, "server": "mail", "tool": tool,
+            "kind": "tool", "session_id": "tool-gateway-s2", "run_id": None, "user_id": None,
+            "arguments": {"to": "owner@example.com", "subject": "Yearly review"}, "result": None,
+            "outcome": outcome, "reason": reason, "decided_by": decided, "truncated": cut, "tool_session": None})
+
     # A long-finished run with a blocked refusal on its record.
     for it in (1, 2):
         await call("old-batch", it, f"old-batch-s{it}", now - 86400 * 2 + it * 30)

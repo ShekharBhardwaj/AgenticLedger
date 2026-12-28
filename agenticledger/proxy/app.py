@@ -186,6 +186,8 @@ from .stream import (
     reconstruct_from_sse,
     stream_finished,
 )
+from .tool_record import Recorder as ToolRecorder
+from .tool_record import visible_search
 from .universal import Universal
 
 logger = logging.getLogger(__name__)
@@ -708,6 +710,9 @@ def create_app(
             await _shutdown(app, worker, watcher_task, digest_task, retention_task, sig_tasks)
 
     async def _shutdown(app, worker, watcher_task, digest_task, retention_task, sig_tasks):
+        # Tell tool servers their kept sessions are over, while the store can still take the audit rows.
+        with suppress(Exception):
+            await app.state.agents.close()
         if routing.pending:
             await asyncio.gather(*routing.pending.copy(), return_exceptions=True)
         # Finish disconnected and still-settling streams before draining the
@@ -1450,7 +1455,7 @@ def create_app(
             "timestamp": time.time(),
             "actor_role": principal.role if principal else None,
             "actor_source": actor_source or (principal.source if principal else "open"),
-            "actor": (principal.name or principal.token_id) if principal else None,
+            "actor": (getattr(principal, "entity", "") or principal.name or principal.token_id) if principal else None,
             "action": action,
             "target": target,
             "details": details,
@@ -1532,6 +1537,7 @@ def create_app(
             "store": "ok" if db_ok else "error",
             "capture_dropped": getattr(app.state, "capture_dropped", 0),
             "capture_truncated": app.state.capture_truncated,
+            "gateway_record_failures": getattr(app.state, "gateway_record_failures", 0),
         }
         return JSONResponse(body, status_code=200 if db_ok else 503)
 
@@ -1548,6 +1554,9 @@ def create_app(
             "# HELP agenticledger_captures_dropped_total Calls served but not recorded (error or queue overflow).",
             "# TYPE agenticledger_captures_dropped_total counter",
             f"agenticledger_captures_dropped_total {dropped}",
+            "# HELP agenticledger_gateway_record_failures_total Tool gateway calls whose record could not be written or closed.",
+            "# TYPE agenticledger_gateway_record_failures_total counter",
+            f"agenticledger_gateway_record_failures_total {getattr(app.state, 'gateway_record_failures', 0)}",
             "# HELP agenticledger_capture_truncated_total Streams exceeding the relay capture limit.",
             "# TYPE agenticledger_capture_truncated_total counter",
             f"agenticledger_capture_truncated_total {app.state.capture_truncated}",
@@ -2482,7 +2491,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         await _audit(principal, request, "delete_project", name,
                      f"requested purge={purge}")
         session_ids = []
-        counts = {"calls_deleted": 0, "events_deleted": 0, "tools_deleted": 0}
+        counts = {"calls_deleted": 0, "events_deleted": 0, "tools_deleted": 0, "gateway_calls_deleted": 0}
         if purge:
             await _flush_prior_captures()
             # Resolve membership before removing any filing rules. A project
@@ -3860,12 +3869,51 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         if not scope.allows_calls(calls):
             raise HTTPException(status_code=404, detail="session_id not found")
         events = await store.get_agent_events(session_id)
-        if not calls and not events:
+        gateway_calls = await store.get_gateway_calls(session_id)
+        if not calls and not events and not gateway_calls:
             raise HTTPException(status_code=404, detail="session_id not found")
         if not calls and not scope.allows_row({"session_id": session_id}):
             raise HTTPException(status_code=404, detail="session_id not found")
         tools = await store.get_tool_executions(session_id)
-        return JSONResponse(build_steps(calls, events, tools))
+        return JSONResponse(build_steps(calls, events, tools, gateway_calls))
+
+    async def _session_records(request: Request, principal: Principal, session_id: str):
+        """A session's calls and its tool gateway records, when it has either
+        and the person may see it. Not found otherwise, never forbidden."""
+        store = request.app.state.store
+        calls = await store.get_session(session_id)
+        scope = await _scope_for(request, principal)
+        gateway_calls = await store.get_gateway_calls(session_id) if scope.allows_calls(calls) else []
+        if not calls and not (gateway_calls and scope.allows_row(
+                {"session_id": session_id, "run_id": gateway_calls[0]["run_id"]})):
+            raise HTTPException(status_code=404, detail="session_id not found")
+        if not scope.allows_calls(calls):
+            raise HTTPException(status_code=404, detail="session_id not found")
+        return calls, gateway_calls
+
+    @app.get("/api/sessions/{session_id}/gateway-calls")
+    async def api_session_gateway_calls(session_id: str, request: Request) -> JSONResponse:
+        """What the tool gateway recorded for a session: each tool call,
+        resource read and prompt request, with what went in, what came back
+        and how it ended. Oldest first."""
+        principal = await _require(request, ROLE_VIEWER)
+        _, gateway_calls = await _session_records(request, principal, session_id)
+        await _audit(principal, request, "view_gateway_calls", session_id)
+        return JSONResponse(gateway_calls, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/gateway-calls")
+    async def api_gateway_calls(request: Request, q: str = "") -> JSONResponse:
+        """Newest tool gateway records whose tool, server, agent, arguments
+        or result contain the text (limit 1 to 500, default 50). Project
+        visibility is applied before the limit."""
+        principal = await _require(request, ROLE_VIEWER)
+        limit, _ = _page_params(request)
+        if not q.strip():
+            return JSONResponse([])
+        scope = await _scope_for(request, principal)
+        found = await visible_search(request.app.state.store, q.strip(), limit, scope)
+        await _audit(principal, request, "search", q.strip()[:200])
+        return JSONResponse(found, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/sessions/{session_id}/tools")
     async def api_session_tools(session_id: str, request: Request) -> JSONResponse:
@@ -4251,11 +4299,9 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
     @app.get("/export/{session_id}")
     async def export_json(session_id: str, request: Request) -> Response:
         principal = await _require(request, ROLE_VIEWER)
-        calls = await request.app.state.store.get_session(session_id)
-        if not calls or not (await _scope_for(request, principal)).allows_calls(calls):
-            raise HTTPException(status_code=404, detail="session_id not found")
+        calls, gateway_calls = await _session_records(request, principal, session_id)
         await _audit(principal, request, "export_session", session_id)
-        export = build_export(session_id, calls)
+        export = build_export(session_id, calls, gateway_calls)
         filename = f"agenticledger-{session_id[:16]}.json"
         return Response(
             content=json.dumps(export, indent=2, default=str),
@@ -4266,11 +4312,9 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
     @app.get("/export/{session_id}/report")
     async def export_report(session_id: str, request: Request) -> HTMLResponse:
         principal = await _require(request, ROLE_VIEWER)
-        calls = await request.app.state.store.get_session(session_id)
-        if not calls or not (await _scope_for(request, principal)).allows_calls(calls):
-            raise HTTPException(status_code=404, detail="session_id not found")
+        calls, gateway_calls = await _session_records(request, principal, session_id)
         await _audit(principal, request, "export_report", session_id)
-        export = build_export(session_id, calls)
+        export = build_export(session_id, calls, gateway_calls)
         return HTMLResponse(render_html_report(export))
 
     # ── MCP ──────────────────────────────────────────────────────────────────
@@ -4285,7 +4329,12 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
     agents = AgentGateway(agent_config, _auth_enabled, audit_enabled)
     if agents.inbox and agents.inbox.key.decode() in (_api_key, _ingest_key, _audit_hmac_key, platform.key):
         raise ValueError("Use a dedicated handoff encryption key.")
-    agents.install(app, _require, _audit, leader)
+    async def _run_is_stopped(run_id: str) -> bool:
+        if distributed:
+            app.state.stopped_runs = set(await app.state.store.get_labels("stopped"))
+        return run_id in app.state.stopped_runs
+
+    agents.install(app, _require, _audit, leader, ToolRecorder(app, _capture_level, _redactor), _run_is_stopped)
     app.state.agents = agents
 
     @app.post("/mcp")

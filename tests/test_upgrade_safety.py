@@ -167,3 +167,67 @@ async def test_a_0_8_2_postgres_db_migrates_ids_and_precision(tmp_path):
         assert types["cost_usd"] == "double precision"
     finally:
         await store.close()
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+async def test_a_database_from_before_the_tool_gateway_record_gains_its_columns(tmp_path, backend):
+    """An upgrade adds what the tool gateway stores. Credentials and records then work as on a new database."""
+    if backend == "postgres" and not PG_DSN:
+        pytest.skip("set AGENTICLEDGER_TEST_PG_DSN")
+    dsn = PG_DSN if backend == "postgres" else f"sqlite:///{tmp_path / 'old.db'}"
+
+    async def strip(*statements):
+        if backend == "postgres":
+            import asyncpg
+
+            conn = await asyncpg.connect(dsn)
+            for statement in statements:
+                await conn.execute(statement)
+            await conn.close()
+        else:
+            import sqlite3
+
+            conn = sqlite3.connect(tmp_path / "old.db")
+            for statement in statements:
+                conn.execute(statement)
+            conn.commit()
+            conn.close()
+
+    import uuid
+
+    now, name = time.time(), f"upgrade-{backend}-{uuid.uuid4().hex[:8]}"
+    store = await Store.connect(dsn)
+    await store.create_token(name + "-old", "support", "hash-" + name + "-old", "agent", now, now + 3600)
+    await store.close()
+    # The shape the previous release left: no roles on a credential, no session on a record.
+    await strip("ALTER TABLE api_tokens DROP COLUMN entitlements",
+                "ALTER TABLE gateway_tool_calls DROP COLUMN tool_session")
+
+    def call(ref, session):
+        return {"id": ref, "timestamp": time.time(), "agent": "support", "server": "browser", "kind": "tool",
+                "tool": "open", "outcome": "sent", "session_id": name, "tool_session": session}
+
+    store = await Store.connect(dsn)
+    try:
+        await store.create_token(name + "-new", "support", "hash-" + name + "-new", "agent", now, now + 3600,
+                                 entitlements=json.dumps({"roles": ["mail-drafter"]}))
+        listed = {row["token_id"]: row["entitlements"] for row in await store.list_tokens()}
+        # The credential issued before the upgrade is still there, with nothing granted to it.
+        assert listed[name + "-old"] is None
+        assert json.loads(listed[name + "-new"]) == {"roles": ["mail-drafter"]}
+        assert (await store.get_token_by_hash("hash-" + name + "-old"))["token_id"] == name + "-old"
+        await store.save_gateway_call(call(name + "-1", "5e55a1c0ffee"))
+        assert [row["tool_session"] for row in await store.get_gateway_calls(name)] == ["5e55a1c0ffee"]
+    finally:
+        await store.close()
+
+    # And the release before that had no record table at all.
+    await strip("DROP TABLE gateway_tool_calls")
+    store = await Store.connect(dsn)
+    try:
+        await store.save_gateway_call(call(name + "-2", None))
+        assert [row["id"] for row in await store.get_gateway_calls(name)] == [name + "-2"]
+        await store.revoke_token(name + "-old", time.time())
+        await store.revoke_token(name + "-new", time.time())
+    finally:
+        await store.close()

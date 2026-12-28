@@ -22,6 +22,34 @@ const KIND_GLYPH: Record<string, string> = {
 // all. Client-side only, so the steps API and its counts stay the record.
 const ROOT_ID = "__trace__";
 
+const sourceLabel = (s: string) => s === "proxy" ? "the proxy" : s === "hook" ? "hooks"
+  : s === "otel" ? "telemetry" : s === "gateway" ? "the tool gateway" : s;
+
+// What the tool gateway recorded about a step, when the call went through it.
+interface GatewayNote {
+  agent: string; server: string; outcome: string; truncated: boolean; issuer?: string | null;
+  decided_by?: string[] | null; attributes?: { roles?: string[] } | null;
+  // The kept session with the tool server this call used. Calls that share one shared its state.
+  tool_session?: string | null;
+}
+// "grants" is the configuration's own lists. Anything else is the name of a rule in the policy file.
+// A name that starts with "!" is a rule that could not be evaluated.
+function decidedBy(note: GatewayNote): string {
+  const rules = (note.decided_by ?? []).filter(name => name !== "grants");
+  if (!rules.length) return "";
+  const broken = rules.filter(name => name.startsWith("!")).map(name => name.slice(1));
+  const decided = rules.filter(name => !name.startsWith("!"));
+  return (decided.length ? ` · decided by ${decided.length > 1 ? "rules" : "rule"} ${decided.join(", ")}` : "")
+    + (broken.length ? ` · could not evaluate ${broken.join(", ")}` : "");
+}
+const gatewayOf = (s: Step) => (s.detail?.gateway ?? null) as GatewayNote | null;
+const OUTCOME_LABEL: Record<string, string> = {
+  // One name for one state. A record still marked sent gets its "no outcome recorded" badge
+  // from the step's status, so the line below does not say it a second way.
+  sent: "sent", delivered: "delivered", tool_error: "the tool answered with an error",
+  failed: "failed", denied: "denied", stopped: "stopped",
+};
+
 const WIRE_TITLE = "Measured on the wire: from the model call that issued "
   + "this tool to the call that returned its result, so it includes the "
   + "agent's own time between the two. The agent's hooks or telemetry "
@@ -96,7 +124,7 @@ export default function TimelineView({ steps, summary, sessionId, rootName, onOp
     k.compaction ? plural(k.compaction, "compaction") : null,
     k.span ? plural(k.span, "span") : null,
   ].filter(Boolean);
-  const sources = summary.sources.map((s) => s === "proxy" ? "the proxy" : s === "hook" ? "hooks" : s === "otel" ? "telemetry" : s);
+  const sources = summary.sources.map(sourceLabel);
 
   const toggle = (id: string) =>
     setCollapsed((cur) => { const next = new Set(cur); if (next.has(id)) next.delete(id); else next.add(id); return next; });
@@ -166,6 +194,11 @@ export default function TimelineView({ steps, summary, sessionId, rootName, onOp
                     {s.status === "denied" && <span className="badge blocked">denied</span>}
                     {s.status === "asked" && <span className="badge flagged">asked</span>}
                     {s.status === "running" && <span className="badge">running</span>}
+                    {s.status === "unknown" && <span className="badge flagged">no outcome recorded</span>}
+                    {gatewayOf(s) && s.source !== "gateway" && (
+                      <span className="badge fw" style={{ whiteSpace: "nowrap" }}
+                            title="The tool gateway recorded this same call. It is shown once.">gateway</span>
+                    )}
                   </button>
                   {price && (
                     <span className="timeline-stat mono" title={`${fmtNum(s.tokens_in)} in / ${fmtNum(s.tokens_out)} out · ${price}`}>
@@ -189,12 +222,23 @@ export default function TimelineView({ steps, summary, sessionId, rootName, onOp
                     {s.model && <> · {s.model}</>}
                     {s.tokens_in != null && <> · {fmtNum(s.tokens_in)} in / {fmtNum(s.tokens_out ?? 0)} out</>}
                     {price && <> · {price}</>}
-                    {s.source && <>{" · from "}{s.source === "proxy" ? "the proxy" : s.source === "hook" ? "hooks" : s.source === "otel" ? "telemetry" : s.source}</>}
+                    {s.source && <>{" · from "}{sourceLabel(s.source)}</>}
                     {wire && <> · <span title={WIRE_TITLE}>wire time, issued to answered</span></>}
                     {s.link === "time" && <> · <span className="timeline-note">placed by time, no parent id in the data</span></>}
                     {s.detail?.missing_parent ? <> · <span className="timeline-note">its parent is not in this trace</span></> : null}
                     {s.detail?.derived ? <> · {String(s.detail.derived)}</> : null}
                   </div>
+                  {gatewayOf(s) && (
+                    <div className="timeline-meta muted">
+                      Through the tool gateway · agent {gatewayOf(s)!.agent}
+                      {gatewayOf(s)!.issuer && gatewayOf(s)!.issuer !== "agenticledger" && `, vouched for by ${gatewayOf(s)!.issuer}`}
+                      {!!gatewayOf(s)!.attributes?.roles?.length && ` (${gatewayOf(s)!.attributes!.roles!.join(", ")})`}
+                      {" "}· server {gatewayOf(s)!.server} · {OUTCOME_LABEL[gatewayOf(s)!.outcome] ?? gatewayOf(s)!.outcome}
+                      {decidedBy(gatewayOf(s)!)}
+                      {gatewayOf(s)!.tool_session && ` · kept session ${gatewayOf(s)!.tool_session}`}
+                      {gatewayOf(s)!.truncated && " · a long value was cut short"}
+                    </div>
+                  )}
                   {s.detail?.reason ? <div className="timeline-reason">{String(s.detail.reason)}</div> : null}
                   {s.detail?.error ? <div className="timeline-reason">{String(s.detail.error)}</div> : null}
                   {s.input && <><div className="muted">input</div><pre className="activity-pre">{s.input}</pre></>}

@@ -252,6 +252,35 @@ test("the Timeline joins proxied calls and hook events into one tree", async ({ 
   await expect(page.getByRole("tab", { name: /^Timeline \(2\)/ })).toBeVisible();
 });
 
+test("calls through the tool gateway show in the timeline and in search", async ({ page }) => {
+  // A session known only from its tool calls opens on its Timeline.
+  await page.goto("/app#/traces/tool-gateway-s1");
+  await expect(page.getByRole("tab", { name: /^Timeline \(2\)/ })).toHaveAttribute("aria-selected", "true");
+  const rows = page.locator(".timeline-row");
+  await expect(rows).toHaveCount(3);                  // the root, the draft and the refused send
+  await expect(page.locator(".timeline-summary")).toContainText("from the tool gateway");
+  const refused = rows.filter({ hasText: "mail/send" });
+  await expect(refused.locator(".badge.blocked")).toHaveText("denied");
+  await refused.locator(".timeline-name").click();
+  const body = page.locator(".timeline-body");
+  await expect(body).toContainText("Through the tool gateway · agent drafter · server mail · denied");
+  await expect(body).toContainText("Refused. This agent has no grant for it.");
+  await expect(body.locator(".activity-pre")).toContainText("Quarterly numbers");
+  await rows.filter({ hasText: "mail/draft" }).locator(".timeline-name").click();
+  await expect(page.locator(".timeline-body")).toContainText("Draft saved as d-17");
+  await expect(page.locator(".timeline-body")).toContainText("delivered · kept session 5e55a1c0ffee");
+  // The palette finds what an agent sent, and jumps to its trace.
+  await page.goto("/app");
+  await expect(page.locator(".sidebar .card").first()).toBeVisible();
+  await page.keyboard.press("ControlOrMeta+k");
+  await page.getByRole("textbox", { name: "Search the ledger" }).fill("Quarterly numbers");
+  const hit = page.locator(".palette-item").filter({ hasText: "mail/send · drafter" });
+  await expect(page.locator(".palette-group").filter({ hasText: "Through the tool gateway" })).toBeVisible();
+  await expect(hit.locator(".badge.blocked")).toHaveText("denied");
+  await hit.click();
+  await expect(page).toHaveURL(/#\/traces\/tool-gateway-s1$/);
+});
+
 test("the command palette searches the whole ledger and jumps", async ({ page }) => {
   await page.goto("/app");
   // page.goto can finish before React installs the global key handler.
@@ -1388,6 +1417,8 @@ test("agent permissions keep issued credentials out of storage and support revoc
   await page.route("**/api/agents", route => route.fulfill({ json: {
     enabled: true, preview_only: false, credentials: [],
     agents: [{ id: "support", tools: ["orders/lookup"], handoffs: [], receives: false }],
+    servers: [{ id: "orders", local: false, encrypted: true, timeout_seconds: 30 },
+              { id: "browser", local: true, encrypted: false, timeout_seconds: 120 }],
   } }));
   await page.route("**/api/agents/support/credentials", route => route.fulfill({ status: 201, json: {
     token, token_id: "demo-id", agent: "support", expires_at: Date.now() / 1000 + 86400,
@@ -1398,6 +1429,8 @@ test("agent permissions keep issued credentials out of storage and support revoc
   });
   await page.goto("/app#/settings/agents");
   const panel = page.getByRole("region", { name: "Agent permissions" });
+  await expect(panel.getByText("orders · HTTPS · 30-second limit for each call")).toBeVisible();
+  await expect(panel.getByText("browser · Local, not encrypted · 120-second limit for each call")).toBeVisible();
   await panel.getByText("Manage credentials for support").click();
   await panel.getByRole("button", { name: "Issue 24-hour credential" }).click();
   await expect(panel.getByRole("textbox")).toHaveValue(token);
@@ -1408,6 +1441,179 @@ test("agent permissions keep issued credentials out of storage and support revoc
   await panel.getByRole("button", { name: "Revoke" }).click();
   await expect(panel.getByText("demo-id")).toHaveCount(0);
   expect(revoked).toBe(true);
+});
+
+test("agent permissions check roles, attributes and arguments when a policy file decides", async ({ page }) => {
+  let asked: unknown;
+  let issued: unknown;
+  await page.route("**/api/agents", route => route.fulfill({ json: {
+    enabled: true, preview_only: false,
+    credentials: [{ agent: "lyra", token_id: "cred-1", expires_at: Date.now() / 1000 + 3600,
+                    roles: ["mail-drafter"], attributes: { environment: "prod" } }],
+    agents: [{ id: "lyra", tools: [], resources: [], prompts: [], handoffs: [], receives: false }],
+    servers: [{ id: "mail", local: true, encrypted: false, timeout_seconds: 30 }],
+    policy: {
+      mode: "enforce", differences: 0,
+      rules: [{ id: "mission-sender", effect: "permit" }, { id: "nobody-deletes-mail", effect: "forbid" }],
+      roles: ["mail-drafter", "mail-sender"], attributes: { environment: "string", level: "number" },
+      issuers: [{ id: "team", issuer: "https://identity.example.org", audience: "https://ledger.example.org/agents",
+                  keys: "file", roles_claim: "roles" }],
+    },
+  } }));
+  await page.route("**/api/agents/check", route => {
+    asked = route.request().postDataJSON();
+    return route.fulfill({ json: { allowed: false, stopped: false, mode: "enforce", reason: "forbidden",
+                                   rules: ["nobody-deletes-mail"], errors: [] } });
+  });
+  await page.route("**/api/agents/lyra/credentials", route => {
+    issued = route.request().postDataJSON();
+    return route.fulfill({ status: 201, json: { token: "agla_fake_agent_credential", token_id: "cred-2", agent: "lyra",
+      expires_at: Date.now() / 1000 + 86400, roles: ["mail-sender"], attributes: { level: 3 } } });
+  });
+  await page.goto("/app#/settings/agents");
+  const panel = page.getByRole("region", { name: "Agent permissions" });
+  await expect(panel).toContainText("The policy file decides who may do what.");
+  await expect(panel.getByText("nobody-deletes-mail · forbids")).toBeVisible();
+  await expect(panel.getByText("mission-sender · permits")).toBeVisible();
+  await expect(panel).toContainText("team · https://identity.example.org · tokens made for https://ledger.example.org/agents · keys from a local file");
+  // A configured agent: its credentials show what each one carries, and a new one can carry roles and attributes.
+  await panel.getByText("Manage credentials for lyra").click();
+  await expect(panel.getByText("mail-drafter, environment prod")).toBeVisible();
+  const credentials = panel.locator("details");
+  await credentials.getByRole("checkbox", { name: "mail-sender" }).check();
+  await credentials.getByLabel("Attribute level").fill("three");
+  await credentials.getByRole("button", { name: "Issue 24-hour credential" }).click();
+  await expect(panel.getByRole("alert")).toHaveText("level must be a whole number.");
+  expect(issued).toBeUndefined();
+  await credentials.getByLabel("Attribute level").fill("3");
+  await credentials.getByRole("button", { name: "Issue 24-hour credential" }).click();
+  await expect(panel.getByText("mail-sender, level 3")).toBeVisible();
+  expect(issued).toEqual({ hours: 24, roles: ["mail-sender"], attributes: { level: 3 } });
+  // A caller an identity service vouches for: the check takes its subject, roles, attributes and sample arguments.
+  await panel.getByRole("combobox", { name: "Agent", exact: true }).selectOption({ label: "A caller vouched for by team" });
+  const check = panel.getByRole("button", { name: "Check permission" });
+  await expect(check).toBeDisabled();
+  await panel.getByLabel("Subject").fill("workflow-7");
+  await panel.getByLabel("Tool", { exact: true }).fill("mail/delete");
+  await panel.getByRole("checkbox", { name: "mail-sender" }).check();
+  await panel.getByLabel("Attribute environment").fill("prod");
+  await panel.getByLabel("Arguments, as JSON").fill("{not json");
+  await check.click();
+  await expect(panel.getByRole("alert")).toHaveText("The arguments are not valid JSON.");
+  expect(asked).toBeUndefined();
+  await panel.getByLabel("Arguments, as JSON").fill('{"id": "7"}');
+  await check.click();
+  await expect(panel.getByRole("status")).toContainText(
+    "Denied · workflow-7 has no permission for mail/delete. The rule nobody-deletes-mail forbids it.");
+  expect(asked).toEqual({ agent: "workflow-7", issuer: "team", kind: "tool", target: "mail/delete",
+                          roles: ["mail-sender"], attributes: { environment: "prod" }, arguments: { id: "7" } });
+  await page.setViewportSize({ width: 360, height: 800 });
+  expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+});
+
+test("a tool gateway step names the rule, an outcome that was never recorded, and a value cut short", async ({ page }) => {
+  await page.goto("/app#/traces/tool-gateway-s2");
+  const rows = page.locator(".timeline-row");
+  await expect(rows).toHaveCount(3);
+  // A call still marked sent long after it went out: said once, on the badge.
+  const open = rows.filter({ hasText: "mail/read" });
+  await expect(open.locator(".badge.flagged")).toHaveText("no outcome recorded");
+  await open.locator(".timeline-name").click();
+  const body = page.locator(".timeline-body");
+  await expect(body).toContainText(
+    "Through the tool gateway · agent team:workflow-7, vouched for by team (mail-sender) · server mail · sent · decided by rule drafters");
+  await expect(body).not.toContainText("not recorded");
+  const broken = rows.filter({ hasText: "mail/send" });
+  await expect(broken.locator(".badge.blocked")).toHaveText("denied");
+  await broken.locator(".timeline-name").click();
+  await expect(page.locator(".timeline-body")).toContainText(
+    "server mail · denied · could not evaluate sender · a long value was cut short");
+  // In the list, a session known only from the gateway counts its tool calls.
+  await page.goto("/app#/sessions");
+  await expect(page.locator("tr, .card").filter({ hasText: "tool-gateway-s2" }).first()).toContainText("2 tool calls");
+});
+
+test("agent permissions show a policy file on trial and where it disagrees", async ({ page }) => {
+  await page.route("**/api/agents", route => route.fulfill({ json: {
+    enabled: true, preview_only: false, credentials: [], sessions: [], sessions_per_agent: 8,
+    agents: [{ id: "lyra", tools: ["mail/read"], resources: [], prompts: [], handoffs: [], receives: false }],
+    servers: [{ id: "mail", local: true, encrypted: false, timeout_seconds: 30, sessions: false, session_minutes: null }],
+    policy: { mode: "log_only", differences: 2, rules: [{ id: "drafters", effect: "permit" }],
+              roles: ["mail-drafter"], attributes: {}, issuers: [] },
+  } }));
+  await page.route("**/api/agents/lyra/preview", route => route.fulfill({ json: {
+    allowed: true, stopped: false, mode: "log_only", reason: null, rules: ["grants"], errors: [],
+    rules_would: { allowed: false, reason: "not_granted", rules: [], errors: [] } } }));
+  await page.route("**/api/agents/check", route => route.fulfill({ json: {
+    allowed: true, stopped: false, mode: "log_only", reason: null, rules: ["grants"], errors: [],
+    rules_would: { allowed: false, reason: "not_granted", rules: [], errors: [] } } }));
+  await page.goto("/app#/settings/agents");
+  const panel = page.getByRole("region", { name: "Agent permissions" });
+  await expect(panel).toContainText("The policy file is on trial");
+  await expect(panel).toContainText("Rules in the policy file (on trial)");
+  await expect(panel).toContainText(
+    "Since this ledger started, the lists and the rules disagreed on 2 calls. Each one is in the audit trail as agent_policy_differs.");
+  await panel.getByRole("combobox", { name: "Tool", exact: true }).selectOption("mail/read");
+  await panel.getByRole("button", { name: "Check permission" }).click();
+  await expect(panel.getByRole("status")).toContainText("Allowed · lyra has permission for mail/read.");
+  await expect(panel.getByRole("status")).toContainText("The policy file on trial would refuse it.");
+});
+
+test("agent permissions list open tool server sessions and close one", async ({ page }) => {
+  let closed = "";
+  const session = (ref: string, agent: string, issuer: string, calls: number, busy = false) => ({
+    ref, agent, issuer, server: "browser", opened_at: Date.now() / 1000 - 300, last_used_at: Date.now() / 1000 - 20,
+    calls, busy, idle_seconds: 900 });
+  let open = [session("a1b2c3d4e5f6", "surfer", "agenticledger", 3), session("0f9e8d7c6b5a", "team:workflow-7", "team", 1, true)];
+  await page.route("**/api/agents", route => route.fulfill({ json: {
+    enabled: true, preview_only: false, credentials: [], sessions: open, sessions_per_agent: 8,
+    agents: [{ id: "surfer", tools: ["browser/open"], resources: [], prompts: [], handoffs: [], receives: false }],
+    servers: [{ id: "browser", local: true, encrypted: false, timeout_seconds: 120, sessions: true, session_minutes: 15 },
+              { id: "mail", local: true, encrypted: false, timeout_seconds: 30, sessions: false, session_minutes: null }],
+  } }));
+  let failing = true;
+  await page.route("**/api/agents/sessions/*", route => {
+    if (failing) return route.fulfill({ status: 503, json: { detail: "This action requires audit logging." } });
+    closed = route.request().method() + " " + new URL(route.request().url()).pathname;
+    return route.fulfill({ json: { closed: true } });
+  });
+  await page.goto("/app#/settings/agents");
+  const panel = page.getByRole("region", { name: "Agent permissions" });
+  await expect(panel).toContainText(
+    "browser · Local, not encrypted · 120-second limit for each call · keeps a session open between calls, closed after 15 minutes unused");
+  await expect(panel.getByText("mail · Local, not encrypted · 30-second limit for each call")).toBeVisible();
+  const sessions = panel.getByLabel("Open sessions with tool servers");
+  await expect(sessions).toContainText("Each agent may hold 8 at once.");
+  await expect(sessions).toContainText("surfer · server browser · session a1b2c3d4e5f6");
+  await expect(sessions).toContainText("3 calls · last used");
+  await expect(sessions).toContainText("team:workflow-7, vouched for by team · server browser · session 0f9e8d7c6b5a");
+  await expect(sessions).toContainText("1 call · a call is running now");
+  // Saying no to the question closes nothing.
+  page.once("dialog", dialog => dialog.dismiss());
+  await sessions.getByRole("button", { name: "Close session" }).first().click();
+  await expect(sessions).toContainText("a1b2c3d4e5f6");
+  // A close that fails says so and leaves the session listed.
+  page.once("dialog", dialog => dialog.accept());
+  await sessions.getByRole("button", { name: "Close session" }).first().click();
+  await expect(sessions.getByRole("alert")).toBeVisible();
+  await expect(sessions).toContainText("a1b2c3d4e5f6");
+  expect(closed).toBe("");
+  failing = false;
+  // Closing asks first, names what will be lost, and removes only that session.
+  page.once("dialog", dialog => {
+    expect(dialog.message()).toContain("Close surfer's session with browser?");
+    return dialog.accept();
+  });
+  await sessions.getByRole("button", { name: "Close session" }).first().click();
+  await expect(sessions).not.toContainText("a1b2c3d4e5f6");
+  expect(closed).toBe("DELETE /api/agents/sessions/a1b2c3d4e5f6");
+  await expect(sessions).toContainText("0f9e8d7c6b5a");
+  // Refresh reads the list again.
+  open = [];
+  await sessions.getByRole("button", { name: "Refresh" }).click();
+  await expect(sessions).toContainText("No session is open.");
+  await page.setViewportSize({ width: 360, height: 800 });
+  expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
 });
 
 test("deployment checklist and signed statement download", async ({ page }) => {

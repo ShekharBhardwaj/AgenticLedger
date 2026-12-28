@@ -18,11 +18,11 @@ RUN set -eu; \
         echo "Multiple wheels in dist/. Leave only the candidate wheel." >&2; exit 1; \
     elif [ -f "$1" ]; then \
         case "$1" in \
-            /tmp/dist/agentic_ledger-*.whl) pip install --no-cache-dir "${1}[otel,postgres]" ;; \
+            /tmp/dist/agentic_ledger-*.whl) pip install --no-cache-dir "${1}[otel,postgres,policy]" ;; \
             *) echo "Expected an agentic-ledger wheel in dist/." >&2; exit 1 ;; \
         esac; \
     elif [ "$REQUIRE_WHEEL" = 0 ]; then \
-        pip install --no-cache-dir "agentic-ledger[otel,postgres]${AGENTICLEDGER_VERSION:+==${AGENTICLEDGER_VERSION}}"; \
+        pip install --no-cache-dir "agentic-ledger[otel,postgres,policy]${AGENTICLEDGER_VERSION:+==${AGENTICLEDGER_VERSION}}"; \
     else \
         echo "REQUIRE_WHEEL requires exactly one agentic-ledger wheel in dist/." >&2; exit 1; \
     fi; \

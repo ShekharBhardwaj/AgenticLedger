@@ -521,6 +521,62 @@ def _pricing_reprice(args) -> int:
     return 0
 
 
+def _agents_command(args) -> int:
+    """Read the agent settings the way startup does, without starting anything."""
+    from agenticledger.config import _file_values, find_config
+    from agenticledger.proxy.agent_policy import exported
+    from agenticledger.proxy.agents import AgentGateway
+
+    path = find_config(args.config)
+    # The environment wins over the file, as it does at startup.
+    raw = os.environ.get("AGENTICLEDGER_AGENTS") or (_file_values(path).get("AGENTICLEDGER_AGENTS") if path else None)
+    if not raw:
+        print("No [agents] settings found" + (f" in {path}." if path else ". Run: agenticledger init"), file=sys.stderr)
+        return 1
+    settings = json.loads(raw)
+    # These commands read rules, not secrets, so they also run where the secrets are not kept,
+    # such as a build machine. A secret that is not set here is stood in for, and said so.
+    from agenticledger.proxy.auth import secret_env
+    absent = []
+    for group in ("servers", "identities"):
+        for entry in (settings.get(group) or {}).values() if isinstance(settings.get(group), dict) else ():
+            holder = entry.get("inbox") if group == "identities" and isinstance(entry, dict) else entry
+            name = holder.get("key_env") if isinstance(holder, dict) else None
+            if isinstance(name, str) and re.fullmatch(r"AGENTICLEDGER_AGENT_SECRET_[A-Z0-9_]+", name):
+                try:
+                    missing = not secret_env(name)
+                except (ValueError, OSError):
+                    missing = False
+                if missing:
+                    os.environ[name] = "not-read-by-this-check"
+                    absent.append(name)
+    try:
+        if args.agents_action == "export-policy":
+            # The lists are what is exported, so read them without the policy file.
+            lists_only = {k: v for k, v in settings.items() if k not in ("policy_file", "policy_mode", "issuers")}
+            gateway = AgentGateway(lists_only, True, True)
+            if not any(gateway.grants[f][n] for f in gateway.grants for n in gateway.tools) and not any(
+                    gateway.handoffs.values()):
+                print("The configuration has no lists to export.", file=sys.stderr)
+                return 1
+            print(exported(gateway))
+            return 0
+        gateway = AgentGateway(settings, True, True)
+    except ValueError as error:
+        print(f"Not valid: {error}", file=sys.stderr)
+        return 1
+    if gateway.rules is None:
+        print("Valid. No policy_file is set, so the lists in the configuration decide.")
+    else:
+        print(f"Valid. Rules: {len(gateway.rules.rules)}. Mode: {gateway.mode}. "
+              f"Roles: {len(gateway.roles)}. Identity services: {len(gateway.issuers)}.")
+    if absent:
+        print("Not checked: " + ", ".join(sorted(set(absent))) + (" is" if len(set(absent)) == 1 else " are")
+              + " not set on this machine. The ledger needs " + ("it" if len(set(absent)) == 1 else "them")
+              + " to start.")
+    return 0
+
+
 def main(argv: Optional[list] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="agenticledger",
@@ -667,6 +723,14 @@ def main(argv: Optional[list] = None) -> int:
                          help="Close the tunnel; the old link dies.")
     share_p.add_argument("--name", default=None,
                          help="Share a named instance instead of the everyday ledger.")
+    agents_p = sub.add_parser(
+        "agents", help="Work with the agent gateway's entitlements.")
+    agents_sub = agents_p.add_subparsers(dest="agents_action", required=True)
+    for action, text in (
+            ("export-policy", "Write Cedar rules that decide exactly as the lists in the configuration do."),
+            ("check-policy", "Check the agent settings and the policy file the way startup does. Starts nothing.")):
+        action_p = agents_sub.add_parser(action, help=text)
+        action_p.add_argument("--config", default=None, help="The settings file to read. Default: the one in effect.")
     idp_p = sub.add_parser(
         "idp",
         help="Run a local TEST identity provider on loopback, for trying sign-in. "
@@ -739,6 +803,8 @@ def main(argv: Optional[list] = None) -> int:
             return 0
         cfg_p.print_help()
         return 2
+    if args.subcommand == "agents":
+        return _agents_command(args)
     if args.subcommand == "idp":
         from agenticledger.idp import main as idp_main
         argv_idp = ["--port", str(args.port)]

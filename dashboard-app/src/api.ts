@@ -547,6 +547,26 @@ export interface AgentEvent {
  *  compaction or a plain span, with a start, an end, a status and a parent.
  *  link says how the parent was found: "id" from the data, "time" from the
  *  parent's window, null for a root. */
+// One call the tool gateway recorded: a tool call, a resource read or a prompt request.
+export interface GatewayCall {
+  id: string;
+  timestamp: string;
+  agent: string;
+  server: string;
+  tool: string | null;
+  kind: "tool" | "resource" | "prompt";
+  session_id: string | null;
+  run_id: string | null;
+  outcome: "sent" | "delivered" | "tool_error" | "failed" | "denied" | "stopped";
+  reason: string | null;
+  arguments: unknown;
+  result: unknown;
+  issuer?: string | null;
+  attributes?: { roles: string[]; attributes: Record<string, unknown> } | null;
+  decided_by?: string[] | null;
+  tool_session?: string | null;
+}
+
 export interface Step {
   id: string;
   kind: "call" | "tool" | "agent" | "turn" | "compaction" | "span";
@@ -556,7 +576,7 @@ export interface Step {
   started_at: string | null;
   ended_at: string | null;
   duration_ms: number;
-  status: "ok" | "error" | "blocked" | "denied" | "asked" | "running";
+  status: "ok" | "error" | "blocked" | "denied" | "asked" | "running" | "unknown";
   source: string;
   agent: string | null;
   agent_id: string | null;
@@ -617,6 +637,8 @@ export interface Session {
   call_count: number;
   /** Agent events (hooks, telemetry, transcript); set when the proxy saw no calls. */
   event_count?: number | null;
+  /** "gateway" when the session is known only from calls through the tool gateway. */
+  source?: string | null;
   started_at: string;
   last_call_at: string;
   run_id: string | null;

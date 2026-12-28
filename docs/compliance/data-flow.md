@@ -79,7 +79,7 @@ relayed as the provider sent it.
 
 Other tables: labels (names, pins, projects, ceilings, icons and colors),
 API tokens (a SHA-256 hash of each token, never the token), the audit
-log (who did what, hash-chained), run signatures for loop inference, replay jobs and their steps, evaluation datasets (the expectations, rubrics and questions reviewers enter, kept until the dataset is deleted), answer reviews (reviewer, method, result), queued agent handoffs (encrypted), governance approvals, published gateway rules, and monthly usage counters.
+log (who did what, hash-chained), run signatures for loop inference, replay jobs and their steps, evaluation datasets (the expectations, rubrics and questions reviewers enter, kept until the dataset is deleted), answer reviews (reviewer, method, result), queued agent handoffs (encrypted), tool gateway records (for each call an agent makes through the agent gateway: who called, which server and tool, the outcome, the rules that decided, the caller's roles and attributes, and the session, run and user labels; the arguments and the result are kept at full capture only, after redaction), the roles and attributes given to an agent credential, governance approvals, published gateway rules, and monthly usage counters.
 
 What is never stored: the agent's provider key, the master key, the
 pairing key (it lives in a 0600 file under `~/.agenticledger`, outside
@@ -91,14 +91,17 @@ the database), minted tokens in clear.
 |---|---|---|---|
 | The LLM provider | Every forwarded call | The call, as the agent sent it. One default exception: a streamed chat completion or text completion (`/v1/completions`) that does not say whether it wants token usage is sent with `stream_options.include_usage` added, and the usage event that comes back is recorded and not relayed to the agent. The ledger does not send a request again because of this option. `AGENTICLEDGER_STREAM_USAGE=off` sends every request as written. | No: this is the product |
 | Alert webhook | `AGENTICLEDGER_ALERT_WEBHOOK_URL` set | Alert payloads (type, message, value, threshold, ids) and the daily digest (totals, top models and agents). No prompt content. | Yes |
-| OTLP collector | `AGENTICLEDGER_OTEL_ENDPOINT` set | One span per call carrying metadata only (provider, model, tokens, cost, finish reason, temperature, max_tokens, session, agent, user and handoff ids), never prompt or response content, and audit rows as log records | Yes |
+| OTLP collector | `AGENTICLEDGER_OTEL_ENDPOINT` set | One span per call carrying metadata only (provider, model, tokens, cost, finish reason, temperature, max_tokens, session, agent, user and handoff ids), never prompt or response content, and audit rows as log records. One span per tool gateway call too (server, tool, outcome, reason, agent, session, run and user ids, the rules that decided), never arguments or results | Yes |
+| Agent tool servers and handoff inboxes | `[agents]` configured, and an agent calls through the gateway | The tool call or handoff the agent sent, to the fixed address you named for that server. The agent's own credential is never passed on | Yes |
+| An identity service's key address | `[agents.issuers]` with `keys_url` | A read-only fetch of the service's public signing keys; nothing is sent | Yes |
 | Replay targets | `AGENTICLEDGER_REPLAY_API_KEY` or `AGENTICLEDGER_REPLAY_*` set, and an operator presses Replay | The captured prompt, re-sent to the target the operator chose | Yes |
 | cloudflared | An operator runs `agenticledger share` | Dashboard traffic over an https tunnel the operator opened; ends with `share --stop` | Yes |
 | api.github.com | An operator runs `agenticledger pricing update` | A read-only fetch of pricing packs; nothing is sent | Yes |
 | PyPI, ghcr.io, Docker Hub | Install and upgrade | Downloads only | At install |
 
 There is no telemetry, no crash reporting, no update check, and no
-license server. Block every outbound host except your providers and the
+license server. Block every outbound host except your providers, and
+any tool servers and identity services you configured, and the
 proxy keeps working.
 
 ## Who can read what

@@ -29,6 +29,7 @@ dev = [
     { name = "anthropic" },
     { name = "asyncpg" },
     { name = "botocore" },
+    { name = "cedarpy" },
     { name = "hatch-vcs" },
     { name = "openai" },
     { name = "opentelemetry-proto" },
@@ -40,6 +41,9 @@ dev = [
 otel = [
     { name = "opentelemetry-exporter-otlp-proto-http" },
     { name = "opentelemetry-sdk" },
+]
+policy = [
+    { name = "cedarpy" },
 ]
 postgres = [
     { name = "asyncpg" },
@@ -54,6 +58,8 @@ requires-dist = [
     { name = "asyncpg", marker = "extra == 'postgres'", specifier = ">=0.29" },
     { name = "botocore", marker = "extra == 'bedrock'", specifier = ">=1.34" },
     { name = "botocore", marker = "extra == 'dev'", specifier = ">=1.34" },
+    { name = "cedarpy", marker = "extra == 'dev'", specifier = ">=4.12,<5" },
+    { name = "cedarpy", marker = "extra == 'policy'", specifier = ">=4.12,<5" },
     { name = "cryptography", specifier = ">=42" },
     { name = "fastapi", specifier = ">=0.110" },
     { name = "hatch-vcs", marker = "extra == 'dev'" },
@@ -71,7 +77,7 @@ requires-dist = [
     { name = "tomli", marker = "python_full_version < '3.11'", specifier = ">=2.0" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.29" },
 ]
-provides-extras = ["bedrock", "dev", "otel", "postgres"]
+provides-extras = ["bedrock", "dev", "otel", "policy", "postgres"]
 
 [[package]]
 name = "aiosqlite"
@@ -222,6 +228,56 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/67/71/490aaa384855bf3b69405ded52ae77a0e5f4eeb2165044fa65466c4d3a73/botocore-1.43.78.tar.gz", hash = "sha256:e8238d22c1e1342025d75d2e33d154a375e7caad0fc67f77d77faa2d82668b94", size = 15982895, upload-time = "2026-08-21T19:37:32.402Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/c5/5b/b7c5c22767c0e8eb4bb2bd0a972d77bd0be3dd9908e15d4487094a31fa4b/botocore-1.43.78-py3-none-any.whl", hash = "sha256:ddd020493235e264b3bd12606f239a3d3b2dd7cfb1d25a0691061183c290c228", size = 15677214, upload-time = "2026-08-21T19:37:28.894Z" },
+]
+
+[[package]]
+name = "cedarpy"
+version = "4.12.3"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/c9/b4/c44a439235f6f6832851ff11f20a59ef4a0d0317832b06d1155463385ba7/cedarpy-4.12.3.tar.gz", hash = "sha256:c951784a011f1e009a3ff9be267867eb66b202fa302bad4e72a6b766ab8f1e04", size = 3342909, upload-time = "2026-12-21T14:04:29.796Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/e1/55/f10c03f7e563d194e4cdfbf7818af8fcabe01220346a85ef59cc984efd64/cedarpy-4.12.3-cp310-cp310-macosx_10_12_x86_64.whl", hash = "sha256:1340bed14c593a68cce29ce67a0b00a016f5337122953fc9d854761b77b1c1a9", size = 4513858, upload-time = "2026-12-21T14:04:18.161Z" },
+    { url = "https://files.pythonhosted.org/packages/a1/23/701c45eb475edf2b0035edfaf4125df78f4ca677409e8f3c4d0a89310ca9/cedarpy-4.12.3-cp310-cp310-macosx_11_0_arm64.whl", hash = "sha256:4a7874e3b537e4588276652ceeac821c54ccc80b0e7215f170f22a6017048011", size = 4393936, upload-time = "2026-12-21T14:04:07.823Z" },
+    { url = "https://files.pythonhosted.org/packages/48/e2/1358f9ac79e0f0b2169df4fce08b43a13d0e4f001f7cf4a936cd107f32b4/cedarpy-4.12.3-cp310-cp310-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:e968add2e4679f4f4cf582d4d6ddf6435c25a41de0e283bede9e5749b385e2cd", size = 4956560, upload-time = "2026-12-21T14:03:44.049Z" },
+    { url = "https://files.pythonhosted.org/packages/56/33/1d7fb6497085b48f4f02ceffd927b4b2133f76aec0d17af9110028120f5d/cedarpy-4.12.3-cp310-cp310-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:36e5a50ec8728df31b0c4389557f55ed21862a9754ec4127d6f6e2440b2e431a", size = 4938868, upload-time = "2026-12-21T14:03:55.963Z" },
+    { url = "https://files.pythonhosted.org/packages/5b/90/7ad7d84d99aa4a1bdf7df3f1a46f7aecc168ba50a61cbc56b9ff61636855/cedarpy-4.12.3-cp310-cp310-win_amd64.whl", hash = "sha256:40a02acdfda9b0b4e5105796d77ab20377ae26731f4adcdfa5346931670cc50a", size = 4320428, upload-time = "2026-12-21T14:04:30.884Z" },
+    { url = "https://files.pythonhosted.org/packages/57/01/13d30e0497e7e5590052399ded7ae7499698eeb398d593bacdf333c99a3b/cedarpy-4.12.3-cp311-cp311-macosx_10_12_x86_64.whl", hash = "sha256:02d7b279226cfbd84489d12b8d48cd6db823d7df97e7a46f4fdd2862ad43c094", size = 4512273, upload-time = "2026-12-21T14:04:19.395Z" },
+    { url = "https://files.pythonhosted.org/packages/34/6c/143e6063a2c835ec122778aee11fb863c763586b776703ba8ad669191008/cedarpy-4.12.3-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:4be172acdbc46e508c6b5e22a0b0b8ede0fbd5834e75b96895a4b89a7849a3fc", size = 4393107, upload-time = "2026-12-21T14:04:09.204Z" },
+    { url = "https://files.pythonhosted.org/packages/64/88/5601247bb13de44428ee33ed6e41da129fbae05ba08efb8e474fe5cdc2d2/cedarpy-4.12.3-cp311-cp311-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:d2ba7715312141219fba78a910b558d72ea3d267b00866be3bd64260c5d1c7aa", size = 4955450, upload-time = "2026-12-21T14:03:45.478Z" },
+    { url = "https://files.pythonhosted.org/packages/13/53/080f7b82e58eaf6e343e1eba276e0df0930a8e287d45b53bafd30b8a1cef/cedarpy-4.12.3-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:e2cb27540cf6801ff6a6e63846a473082cb199c0d3e14043c76eb901d216f6dc", size = 4938558, upload-time = "2026-12-21T14:03:57.516Z" },
+    { url = "https://files.pythonhosted.org/packages/77/0e/e96f84a4fb63da60898b1c071f815d99b32b47ff2c06032390fce97d2abc/cedarpy-4.12.3-cp311-cp311-win_amd64.whl", hash = "sha256:15e64966da99d0e2767a3f2de51bce2a670255d83b1f4d78b45a977e07fb207c", size = 4320685, upload-time = "2026-12-21T14:04:32.268Z" },
+    { url = "https://files.pythonhosted.org/packages/c1/7d/560f07392fd29fd60ab72df3f29cf3176cf47179e04c743d4da9bb0f4e68/cedarpy-4.12.3-cp312-cp312-macosx_10_12_x86_64.whl", hash = "sha256:c1c2d4a99dafedb2b5839ae229586406cd520c6f700fa7d0acb31bc437ba9ce7", size = 4515036, upload-time = "2026-12-21T14:04:21.254Z" },
+    { url = "https://files.pythonhosted.org/packages/ef/54/4651a15e3079bbd727df5aea5060deca20c85f0914cdbc4fd0dec76a9193/cedarpy-4.12.3-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:4b9ebc693700202b67bb89148c263615c9514f9591ade170eb05498f8fd5c4d5", size = 4382442, upload-time = "2026-12-21T14:04:10.754Z" },
+    { url = "https://files.pythonhosted.org/packages/85/87/889acd5a99c2f71f1cef36dddb61c985163a93b7d462739af361c88585ce/cedarpy-4.12.3-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:03e2765324ed5b8ad6248cb2f8335a899ad892e6a5f92f93fedbc5a81ab6d19f", size = 4944676, upload-time = "2026-12-21T14:03:46.616Z" },
+    { url = "https://files.pythonhosted.org/packages/88/24/2d465d99ae79f48860ee84b02046508c7482d26bd42df67315b7d0a1a41b/cedarpy-4.12.3-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:be6af19f744a006342baff3df562103a859a01b3c45ee61d1e068471e0e8473c", size = 4930213, upload-time = "2026-12-21T14:03:58.719Z" },
+    { url = "https://files.pythonhosted.org/packages/5a/bc/c86f443984c8c852654676c365c05aa8113fd113be8c1367543ba9aa442a/cedarpy-4.12.3-cp312-cp312-win_amd64.whl", hash = "sha256:2d561186d6da499cc878f7b3742f9c8b926f9b91c5e735d05acd4def19c9431e", size = 4309625, upload-time = "2026-12-21T14:04:33.772Z" },
+    { url = "https://files.pythonhosted.org/packages/5c/3e/6c0d13e8e98bc7b6ba706cbd74d3a71f2f1643d187ca8b09a9e27be16b1b/cedarpy-4.12.3-cp313-cp313-macosx_10_12_x86_64.whl", hash = "sha256:d8d307d25d7661c634ff30b3d6dddc5e071fb6c11134402cfba80b714f2abb68", size = 4514783, upload-time = "2026-12-21T14:04:22.78Z" },
+    { url = "https://files.pythonhosted.org/packages/3f/6a/ace0e8bb16cc1100b95390e0204e3313c5a41ce534ac87222aad223eeb63/cedarpy-4.12.3-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:a71f4207031db1812859f63b328f513ee2dd1e89229f8af3ca0490bb13624f7a", size = 4380880, upload-time = "2026-12-21T14:04:11.959Z" },
+    { url = "https://files.pythonhosted.org/packages/69/9d/dd0d6efa1a6a76a8a749f669c2fdfcb7adfdaf166c441765636bd4665915/cedarpy-4.12.3-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:7ee85bb7891e0786c9aafa848fef1ce655403708cd1b5beb83928592806fc4d9", size = 4946665, upload-time = "2026-12-21T14:03:48.056Z" },
+    { url = "https://files.pythonhosted.org/packages/39/31/33efaa5c3ca1a71a4df83cd0ad7f3ee4876a428d526f3c889a42fc1527ba/cedarpy-4.12.3-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:078f7c8af7917ca17c0109fa7e3a8061fc7aa13eaf22466922db8451f00c79a7", size = 4929139, upload-time = "2026-12-21T14:04:00.033Z" },
+    { url = "https://files.pythonhosted.org/packages/f2/99/8d15de9a00ecc0e8811d76c4b7c931c6d2bdb523d55044cfbdbe6c075481/cedarpy-4.12.3-cp313-cp313-win_amd64.whl", hash = "sha256:92b4f9e6c4059362f7b9e42fb011373d51289b89705aadbe4c9e16b42f78992f", size = 4308205, upload-time = "2026-12-21T14:04:34.973Z" },
+    { url = "https://files.pythonhosted.org/packages/22/c6/8ad41052eb069cece710aea71d97875f1e475898f487985c75eb04e488a5/cedarpy-4.12.3-cp314-cp314-macosx_10_12_x86_64.whl", hash = "sha256:031b2f19c2e0972f181d6abdfbba29045ab5f1adb0a5ccfc349907d4ec305630", size = 4515935, upload-time = "2026-12-21T14:04:24.393Z" },
+    { url = "https://files.pythonhosted.org/packages/e6/2b/ac36344766b1c41bb0e4de48cbc8d722e0fba8b9a42e9cd1cf47c324a93b/cedarpy-4.12.3-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:2ff584ac537ca2e6e40c7bc3b1950d3aa514391302f13fdd9891a3db1eae8ffa", size = 4382382, upload-time = "2026-12-21T14:04:13.232Z" },
+    { url = "https://files.pythonhosted.org/packages/da/20/8c420a4a3017e7cbe032e57d5fafbdd657a7ad199af1554a86d572e6304b/cedarpy-4.12.3-cp314-cp314-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:236e566702349f4679df772aceb48959a81c8d4071ae2f42fef986bf414f82c5", size = 4947077, upload-time = "2026-12-21T14:03:49.51Z" },
+    { url = "https://files.pythonhosted.org/packages/e1/c7/dc49808053ed2ab79ea3e79742f4a4fb33a54fdb459fc7b0cd858640fea4/cedarpy-4.12.3-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:e0977faf8f550ec52eb303e037ccd344f6c889abbb0052285b80635f2da67cfa", size = 4929913, upload-time = "2026-12-21T14:04:01.194Z" },
+    { url = "https://files.pythonhosted.org/packages/69/18/b419c4c32817b253a04be9b3a2c39f5bef31b48c2c5aa43b88f83360a0d4/cedarpy-4.12.3-cp314-cp314-win_amd64.whl", hash = "sha256:7b5ba4606e4e61a1f685a99d610200480257f47c365a8654c028128904b58e1a", size = 4310070, upload-time = "2026-12-21T14:04:36.154Z" },
+    { url = "https://files.pythonhosted.org/packages/e4/b7/b34333ca9cc81f06332f38b5096bb7eca516fdefde1463679c605c54235c/cedarpy-4.12.3-cp314-cp314t-macosx_10_12_x86_64.whl", hash = "sha256:2bec260117c4e184ad03993cdca65852d0bb4322e08445d20d16d4306fab11e2", size = 4510973, upload-time = "2026-12-21T14:04:26.072Z" },
+    { url = "https://files.pythonhosted.org/packages/b4/23/1cba004e0f7cac21dcf688148b5ff711d8ae2059e0be44055d46da90334a/cedarpy-4.12.3-cp314-cp314t-macosx_11_0_arm64.whl", hash = "sha256:2e7cdd09227e50fd5aceb820f746327379824c35ca408dbf3988d6751880995d", size = 4380532, upload-time = "2026-12-21T14:04:14.49Z" },
+    { url = "https://files.pythonhosted.org/packages/07/7d/44bd1e427e5fed75b82587df12d70c6047501e45890da446ecb668436c1e/cedarpy-4.12.3-cp314-cp314t-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:f7b696cf27c56050313211164db44ce91c8686a475c23ad07fe409beec31aec2", size = 4944039, upload-time = "2026-12-21T14:03:50.803Z" },
+    { url = "https://files.pythonhosted.org/packages/ee/3d/d89d7600f07767788a0b4e3c7be4b815029f6f294f73d7c9ced7ff52e183/cedarpy-4.12.3-cp314-cp314t-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:1e9c829260b79d1e4a9800699a95267d6aebacebe35d48a02c3fa338220d2c89", size = 4928350, upload-time = "2026-12-21T14:04:02.573Z" },
+    { url = "https://files.pythonhosted.org/packages/e2/a7/04144c1f892e9fbe9e2bb7dc881e1d1a336a147e502c82c04dff882c2f8b/cedarpy-4.12.3-cp314-cp314t-win_amd64.whl", hash = "sha256:d9f7169d75c52276819064814f3b09dd9bf0225ab7c1181718bba6597223f206", size = 4303556, upload-time = "2026-12-21T14:04:37.335Z" },
+    { url = "https://files.pythonhosted.org/packages/a5/46/d0a7752eea6ce1b0f9a8efd03721529405dfcc060ccd6a74b2fd10934404/cedarpy-4.12.3-cp315-cp315-macosx_10_12_x86_64.whl", hash = "sha256:248889107b135e14be3200ffbf8db1c7a978cbebd91c67c0d49ac1b510a78d20", size = 4515269, upload-time = "2026-12-21T14:04:27.44Z" },
+    { url = "https://files.pythonhosted.org/packages/4c/fc/c89e300495b07b9e7b2185a990002c05f1f6e7ac9243629c5ef6222c4dbc/cedarpy-4.12.3-cp315-cp315-macosx_11_0_arm64.whl", hash = "sha256:dd3887b2ed037bc3cbdb6aba91d93dbed53a5cb541bef512eda4b08bf899878e", size = 4381532, upload-time = "2026-12-21T14:04:15.697Z" },
+    { url = "https://files.pythonhosted.org/packages/ae/79/99ef07e59749696724b0325bf3b271d83f9c177931b2b3343fda6c021fe7/cedarpy-4.12.3-cp315-cp315-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:c2dfd48fe6ff7f6c56d7ddce2f2111e178ef5308083e2373dfc860c8a4dc81fa", size = 4948512, upload-time = "2026-12-21T14:03:52.152Z" },
+    { url = "https://files.pythonhosted.org/packages/44/64/5d17746c6a2916d15071a9109440b68c1f6f0ab1f8253281397c8bf34e44/cedarpy-4.12.3-cp315-cp315-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:d6da7db8e7acba9bbd87b9730ce91d46440140c5a2ec9ebda6ae0acd2b3f4f6a", size = 4931258, upload-time = "2026-12-21T14:04:03.949Z" },
+    { url = "https://files.pythonhosted.org/packages/fa/1e/11e8d9abdc11391ab24b3a7e6fc6b3cc8d4bbbeb8eb52c212b2bd248dcdf/cedarpy-4.12.3-cp315-cp315-win_amd64.whl", hash = "sha256:6646b6b47c3ab97faa8f24f9581bc908924c6e81c292c584b3cdc87aabce8d51", size = 4310232, upload-time = "2026-12-21T14:04:38.982Z" },
+    { url = "https://files.pythonhosted.org/packages/26/8e/3100ed955e9665d9db7ffdad1737fee62ca1ba10f5ea6a4a9f2534d8bd53/cedarpy-4.12.3-cp315-cp315t-macosx_10_12_x86_64.whl", hash = "sha256:d8d86c29e84d5a5c2f81736c8564bf32985c8beb921c699ecbcad5680c6e2d66", size = 4513380, upload-time = "2026-12-21T14:04:28.67Z" },
+    { url = "https://files.pythonhosted.org/packages/ab/34/ea96e603becb6d73c3b15e589683d0255160742f0bf8946e8c7940d5f747/cedarpy-4.12.3-cp315-cp315t-macosx_11_0_arm64.whl", hash = "sha256:922e5c8540719a5e797c6a42afabe1813a9f6371ba6c7b63399a2864d1136e23", size = 4380175, upload-time = "2026-12-21T14:04:16.892Z" },
+    { url = "https://files.pythonhosted.org/packages/57/81/5d0cf7ec3240ecfcb16eca5f8ce3f5e3e56d9d978d2cf2f24a3f1a0ae784/cedarpy-4.12.3-cp315-cp315t-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:75265d49a764d79a248cd8c008886188a3d8c61a7f7be1dbdadf74a2d08f6c5c", size = 4946121, upload-time = "2026-12-21T14:03:53.475Z" },
+    { url = "https://files.pythonhosted.org/packages/e7/b3/13065754fcab5b88b38c6898eb86f891edbcb7774780742568f1b7036ed0/cedarpy-4.12.3-cp315-cp315t-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:aafda0bd3d98c859e350fd305a8e557ad021eccb7ba494590dd14dbed87ebebc", size = 4928943, upload-time = "2026-12-21T14:04:05.317Z" },
+    { url = "https://files.pythonhosted.org/packages/3f/d0/467386f6ff5b63137b794ac7dce7043b0e5a93039e68677b5d8e4bc49a08/cedarpy-4.12.3-cp315-cp315t-win_amd64.whl", hash = "sha256:b5bd66b2091256857f7ff309601a002b670ce28831c1cc09d1b87dc1a3a4f662", size = 4303401, upload-time = "2026-12-21T14:04:40.223Z" },
+    { url = "https://files.pythonhosted.org/packages/43/b9/d54523466a0baeb2fe90d45bc7588dabbb96a7d5ddf0c3a460704b831e7f/cedarpy-4.12.3-pp311-pypy311_pp73-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:fc42a11dc9b9ccd07388eff805f4f3b93c20d258664877444cbe9472f4940ecd", size = 4957381, upload-time = "2026-12-21T14:03:54.748Z" },
+    { url = "https://files.pythonhosted.org/packages/a9/37/077edafbe839b7a946fa6ef74c8313f7091f145255afdca09e10a46baf8a/cedarpy-4.12.3-pp311-pypy311_pp73-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:599e7303a7e108a953e2db871b53fb001ceb5b92781e3777622aa08e218209bb", size = 4938361, upload-time = "2026-12-21T14:04:06.52Z" },
 ]
 
 [[package]]
