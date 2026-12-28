@@ -184,7 +184,9 @@ def test_metadata_only_capture_keeps_no_content(proxy, settings):
     assert tool["arguments"] is None and tool["result"] is None and tool["tool"] == "lookup"
     assert tool["outcome"] == "delivered"
     assert read["arguments"] is None and read["result"] is None and read["tool"] is None
-    assert "7332" not in json.dumps([tool, read])
+    # The value as it was sent and answered. Bare digits can turn up in an ID made at random.
+    kept = json.dumps([tool, read])
+    assert not any(content in kept for content in ("order 7332", "orders/7332", '"7332"'))
 
 
 def test_redaction_runs_before_anything_is_stored(proxy, settings):
@@ -461,7 +463,7 @@ def test_telemetry_span_follows_the_mcp_conventions(proxy, settings, monkeypatch
     # One trace per session, shared with the session's model calls.
     assert ok.context.trace_id == denied.context.trace_id == otel._uuid_to_trace_id("mission-1")
     # Content and resource addresses stay in the ledger.
-    assert read.name == "resources/read" and "7332" not in json.dumps(dict(read.attributes))
+    assert read.name == "resources/read" and "orders/7332" not in json.dumps(dict(read.attributes))
     assert not any("arguments" in key or "result" in key for span in (ok, denied) for key in span.attributes)
 
 

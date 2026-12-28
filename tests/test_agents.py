@@ -145,7 +145,8 @@ def test_discovery_and_execution_are_separate_from_read_access(gateway):
     log = c.get("/api/audit", headers=ADMIN)
     assert "agent_tool_denied" in log.text and "agent_delivered" in log.text
     assert any(e["actor"] == "support" and e["target"] == "shop/lookup" for e in log.json())
-    for secret in ("sensitive-input", "only-shop", "7332", card["token"]):
+    # The whole answer, not its bare digits: an ID made at random can hold any four digits.
+    for secret in ("sensitive-input", "only-shop", "order 7332", card["token"]):
         assert secret not in log.text + c.get(BASE, headers=ADMIN).text + c.get("/api/tokens", headers=ADMIN).text
     assert c.get("/api/audit/verify", headers=ADMIN).json()["ok"]
 
