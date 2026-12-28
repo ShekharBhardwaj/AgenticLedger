@@ -471,11 +471,11 @@ Beside the model calls, a session can carry the agent's own record: `agenticledg
 | Method | Endpoint | Description |
 |---|---|---|
 | `GET` | `/health` | Liveness - `{"status":"ok","version":"..."}`. No auth, never touches the database. |
-| `GET` | `/readyz` | Readiness checks the database. Standbys and unavailable replicas return `503`. Active replicas report `capture_dropped`. |
+| `GET` | `/readyz` | Readiness checks the database. Standbys and unavailable replicas return `503`. Active replicas report `capture_dropped` and `gateway_record_failures`. |
 | `GET` | `/metrics` | Prometheus metrics (captures persisted/dropped, queue depth). |
 | `GET` | `/api/audit` | Audit trail of sensitive actions, newest first, hash-chained; filter by `action`, `actor`, `target`, `since`, `until`, page with `before_seq` (admin). |
 | `GET` | `/api/audit/verify` | Walk the audit hash chain and name the first break, if any (admin). |
-| `DELETE` | `/api/users/{user_id}` | Delete a user's captured calls and tool executions linked to those calls. Requires an admin with access to all projects. |
+| `DELETE` | `/api/users/{user_id}` | Delete a user's captured calls, the tool executions linked to those calls, and the tool gateway records labelled with that user. Requires an admin with access to all projects. |
 | `GET` | `/` | Live dashboard |
 | `WS` | `/ws` | WebSocket stream - powers live dashboard updates |
 | `GET` | `/api/sessions` | Sessions with aggregated stats, newest first. Page with `limit` (1 to 500, default 50) and `cursor` or `offset`. Filter with `project` (a name, `__starred__`, or `run:<id>`), `run_id`, `model`, `since`, `until` (ISO, on the last call) and `q` (id, label or agent). Read `X-Total-Count` and pass `X-Next-Cursor` back as `cursor` for the next page. `X-Next-Offset` is also available. |
@@ -483,6 +483,8 @@ Beside the model calls, a session can carry the agent's own record: `agenticledg
 | `GET` | `/api/runs/{run_id}` | One run's status (`running` / `flagged` / `complete` / `ended` / `stopped`) - poll this from loop scripts |
 | `POST` | `/api/stop` | Stop all calls: the fleet-wide emergency stop. The proxy refuses every POST it would pass on until lifted, recorded model calls and anything else, including replays. Only POST is stopped; `count_tokens` stays open. An in-flight replay may finish. All remaining steps are cancelled, even if the stop is lifted immediately. The stop survives a restart (editor). `DELETE` lifts it, `GET` reports who engaged it and since when. |
 | `GET` | `/api/sessions/{session_id}/tools` | Derived tool executions - each tool call paired with its result, latency, and error status |
+| `GET` | `/api/sessions/{session_id}/gateway-calls` | What the tool gateway recorded for a session: who called which tool, what went in, what came back and how it ended |
+| `GET` | `/api/gateway-calls?q=...` | Newest tool gateway records whose tool, server, agent, arguments or result contain the text. `limit` from 1 to 500, default 50 |
 | `GET` | `/api/sessions/{session_id}/loop-block` | Whether the loop circuit breaker is holding a session, and why. `DELETE` lifts it without a restart and re-arms the guards from now (editor). |
 | `DELETE` | `/api/sessions/{session_id}` | Delete a session and all its calls |
 | `GET` | `/api/reports?days=30` | Spend insights: daily trend, model mix with signed cache savings, latency percentiles, per-agent and per-team totals |
@@ -533,11 +535,14 @@ Beside the model calls, a session can carry the agent's own record: `agenticledg
 | `GET` | `/export/{session_id}/report` | Printable HTML audit report |
 | `GET` | `/api/agents` | Fleet administrator view of agent permissions and active credential IDs |
 | `POST` | `/api/agents/{id}/preview` | Check a tool or handoff permission without dispatching |
-| `POST` | `/api/agents/{id}/credentials` | Issue an expiring agent credential as a fleet administrator |
-| `GET` | `/agents/me` | Authenticated agent identity and grants |
+| `POST` | `/api/agents/check` | The same check for any caller, with its roles, attributes, sample arguments and, for a caller from an identity service, its `issuer`. Names the rule that decided |
+| `POST` | `/api/agents/{id}/credentials` | Issue an expiring agent credential as a fleet administrator, with optional roles and attributes |
+| `DELETE` | `/api/agents/sessions/{ref}` | Close one open session with a tool server as a fleet administrator |
+| `DELETE` | `/agents/mcp/{server}` | An agent closes its own kept session, for a server with `sessions = true` |
+| `GET` | `/agents/me` | Authenticated agent identity, who vouched for it, its roles, attributes and grants |
 | `POST` | `/agents/mcp/{server}` | Discover or invoke authorized MCP tools |
 | `POST` | `/agents/handoff/{recipient}` | Deliver a message to an authorized agent inbox |
-| `POST` | `/mcp` | MCP tool server - `list_sessions`, `explain`, `get_session`, `search`, `list_runs`, `get_run_status` |
+| `POST` | `/mcp` | MCP tool server - `list_sessions`, `explain`, `get_session`, `get_tool_calls`, `search`, `list_runs`, `get_run_status` |
 | `POST` | `/v1/traces` | OTLP/HTTP JSON ingest - GenAI spans from OTel-native tools become ledger calls (`/v1/logs` also ingests Claude Code tool events into tool timings; `/v1/metrics` acked) |
 
 **Examples:**
@@ -559,7 +564,7 @@ open http://localhost:8000/export/run-1/report
 
 ## MCP server
 
-For agents that need to **execute external tools**, configure the [agent gateway](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/agent-governance.md) and use a dedicated agent token at `/agents/mcp/{server}`. Tool execution is opt-in.
+For agents that need to **execute external tools**, configure the [agent gateway](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/agent-governance.md) and use a dedicated agent token at `/agents/mcp/{server}`. Tool execution is opt-in. Rules in a policy file need `pip install 'agentic-ledger[policy]'`. The Docker image includes it.
 
 Agentic Ledger exposes its captured data as an MCP (Model Context Protocol) tool server at `POST /mcp`. Point Claude Desktop, Cursor, or any MCP-compatible client at it to query traces directly from your AI assistant.
 
@@ -571,6 +576,7 @@ Agentic Ledger exposes its captured data as an MCP (Model Context Protocol) tool
 | `explain(action_id)` | Full trace for a single LLM call - prompt, tool calls, output, tokens, cost |
 | `get_session(session_id)` | All calls in a session in chronological order |
 | `search(query)` | Full-text search across all captured calls |
+| `get_tool_calls(session_id or query)` | What agents sent through the tool gateway and what came back, by session or by search text |
 | `list_runs` | Loop runs with iterations, cost, and status |
 | `get_run_status(run_id)` | One run's status - lets an agent inspect its own loop and decide whether to continue |
 
@@ -1029,7 +1035,7 @@ curl -X POST http://localhost:8000/api/tokens \
 
 ## OpenTelemetry export
 
-Agentic Ledger can emit every intercepted LLM call as an OTel span to any OTLP-compatible collector: Grafana Tempo, Jaeger, Honeycomb, Datadog, Dynatrace, or any vendor that supports OTLP/HTTP.
+Agentic Ledger can emit every intercepted LLM call, and every call through the agent tool gateway, as an OTel span to any OTLP-compatible collector: Grafana Tempo, Jaeger, Honeycomb, Datadog, Dynatrace, or any vendor that supports OTLP/HTTP.
 
 **Install the extra** (Docker image includes OTel - no extra step needed when using Docker):
 ```bash

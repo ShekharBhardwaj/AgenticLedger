@@ -59,25 +59,26 @@ class Inbox:
         return {"id": ref, "recipient": recipient, "queued": True}
 
     async def claim(self, store, recipient, senders):
-        if not senders:
+        # `senders` of None means every queued message was permitted when it was sent.
+        if senders is not None and not senders:
             return None
         now, lease = time.time(), str(uuid.uuid4())
-        placeholders = ",".join("?" for _ in senders)
+        allowed = "" if senders is None else f" AND sender IN ({','.join('?' for _ in senders)})"
         # Competing PostgreSQL workers should claim different available
         # messages. SQLite serializes this operation in its write savepoint.
         lock = " FOR UPDATE SKIP LOCKED" if hasattr(store, "_pool") else ""
         row = await write(store, f"""UPDATE agent_inbox SET lease=?,deadline=? WHERE id=(
-            SELECT id FROM agent_inbox WHERE recipient=? AND sender IN ({placeholders})
+            SELECT id FROM agent_inbox WHERE recipient=?{allowed}
             AND ciphertext IS NOT NULL AND deadline<=? ORDER BY created,id LIMIT 1{lock})
             AND deadline<=? AND ciphertext IS NOT NULL RETURNING id,ciphertext""",
-                          [lease, now + 60, recipient, *senders, now, now])
+                          [lease, now + 60, recipient, *(senders or ()), now, now])
         if not row:
             return None
         try:
             envelope = json.loads(self.cipher.decrypt(row["ciphertext"].encode()))
         except InvalidToken:
             raise HTTPException(503, "Unable to decrypt queued delivery.") from None
-        if envelope["to"] != recipient or envelope["id"] != row["id"] or envelope["from"] not in senders:
+        if envelope["to"] != recipient or envelope["id"] != row["id"] or (senders is not None and envelope["from"] not in senders):
             raise HTTPException(503, "Inconsistent queued delivery.")
         return dict(envelope, lease=lease, deadline=now + 60)
 

@@ -22,6 +22,7 @@ import os
 from typing import Any
 
 from .stream import is_stream_error
+from .tool_record import REASONS
 
 
 def _integrity_tag(payload: str) -> str:
@@ -33,10 +34,17 @@ def _integrity_tag(payload: str) -> str:
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
-def build_export(session_id: str, calls: list[dict[str, Any]]) -> dict[str, Any]:
+def build_export(session_id: str, calls: list[dict[str, Any]],
+                 gateway_calls: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Build a structured compliance export for a session."""
-    calls_json = json.dumps(calls, sort_keys=True, default=str)
-    integrity = _integrity_tag(calls_json)
+    gateway_calls = list(gateway_calls or [])
+    # The tag covers everything exported. A session with no tool gateway
+    # records keeps the tag it always had, computed over its calls alone.
+    covered = {"calls": calls, "gateway_tool_calls": gateway_calls} if gateway_calls else calls
+    integrity = _integrity_tag(json.dumps(covered, sort_keys=True, default=str))
+    times = [c["timestamp"] for c in calls]
+    if gateway_calls:
+        times = sorted(str(row["timestamp"]) for row in (*calls, *gateway_calls) if row.get("timestamp"))
 
     # One call counts once: its recorded cost, or its stored estimate when
     # the provider reported no usage. The estimated part is named separately.
@@ -57,12 +65,14 @@ def build_export(session_id: str, calls: list[dict[str, Any]]) -> dict[str, Any]
             "generated_at": datetime.datetime.now(tz=datetime.timezone.utc).isoformat(),
             "generator":    "Agentic Ledger",
             "integrity":    integrity,
+            "integrity_covers": ["calls", "gateway_tool_calls"] if gateway_calls else ["calls"],
         },
         "session": {
             "session_id":      session_id,
-            "started_at":      calls[0]["timestamp"] if calls else None,
-            "ended_at":        calls[-1]["timestamp"] if calls else None,
+            "started_at":      times[0] if times else None,
+            "ended_at":        times[-1] if times else None,
             "call_count":      len(calls),
+            "gateway_tool_call_count": len(gateway_calls),
             "error_count":     len(errors),
             "warning_count":   len(warnings),
             "models":          models,
@@ -75,6 +85,7 @@ def build_export(session_id: str, calls: list[dict[str, Any]]) -> dict[str, Any]
             "estimated_cost_usd": round(sum(estimates), 8),
         },
         "calls": calls,
+        "gateway_tool_calls": gateway_calls,
     }
 
 
@@ -196,6 +207,45 @@ def render_html_report(export: dict[str, Any]) -> str:
 
     calls_html = "".join(render_call(c, i + 1) for i, c in enumerate(calls))
 
+    def render_gateway_call(row: dict, n: int) -> str:
+        refused = row.get("outcome") in ("denied", "stopped", "failed", "tool_error")
+        what = f"{row.get('server')}/{row['tool']}" if row.get("tool") else f"{row.get('server')} {row.get('kind')}"
+        reason = REASONS.get(row.get("reason"), row.get("reason") or "")
+
+        def block(label: str, value: Any) -> str:
+            if value is None:
+                return ""
+            return f"<p class='label'>{label}</p><pre>{esc(json.dumps(value, indent=2, ensure_ascii=False))}</pre>"
+
+        return f"""
+        <div class="call {'call-error' if refused else ''}">
+          <div class="call-header">
+            <span class="call-n">#{n}</span>
+            <span class="call-model">{esc(what)}</span>
+            <span style="margin-left:auto;font-size:11px;color:#555">{esc(row.get("outcome"))} &middot; {fmt_ms(row.get("latency_ms"))}</span>
+          </div>
+          <table class="meta">
+            <tr><td>Record ID</td><td><code>{esc(row.get("id"))}</code></td><td>Timestamp</td><td>{esc(row.get("timestamp"))}</td></tr>
+            <tr><td>Agent</td><td>{esc(row.get("agent"))}</td><td>Credential</td><td><code>{esc(row.get("token_id") or "none")}</code></td></tr>
+            <tr><td>Kind</td><td>{esc(row.get("kind"))}</td><td>Run</td><td>{esc(row.get("run_id") or "none")}</td></tr>
+            <tr><td>Kept session</td><td>{esc(row.get("tool_session") or "none, opened and closed for this call")}</td><td></td><td></td></tr>
+            <tr><td>Vouched for by</td><td>{esc(row.get("issuer") or "none")}</td><td>Decided by</td><td>{esc(", ".join(row.get("decided_by") or []) or "no rule permits it")}</td></tr>
+          </table>
+          {block("Roles and attributes of the caller", row.get("attributes"))}
+          {f'<p class="label">Why</p><pre>{esc(reason)}</pre>' if reason else ""}
+          {block("Arguments", row.get("arguments"))}
+          {block("Result", row.get("result"))}
+          {"<p class='label'>Cut short</p><pre>A value was longer than the stored limit.</pre>" if row.get("truncated") else ""}
+        </div>
+        """
+
+    gateway_calls = export.get("gateway_tool_calls") or []
+    gateway_html = ""
+    if gateway_calls:
+        gateway_html = (f"<h2>Tool gateway records ({len(gateway_calls)})</h2>"
+                        + "".join(render_gateway_call(r, i + 1) for i, r in enumerate(gateway_calls)))
+    covers = "<code>calls</code> and <code>gateway_tool_calls</code>" if gateway_calls else "<code>calls</code>"
+
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -261,11 +311,12 @@ def render_html_report(export: dict[str, Any]) -> str:
 
 <h2>Calls ({esc(session['call_count'])})</h2>
 {calls_html}
+{gateway_html}
 
 <div class="footer">
   Generated by Agentic Ledger &mdash; {esc(meta['generated_at'])}<br>
   Integrity: <code>{esc(meta['integrity'])}</code> &mdash; computed over the canonical
-  <code>calls</code> JSON (keys sorted). A <code>hmac-sha256</code> tag is tamper-evident;
+  {covers} JSON (keys sorted). A <code>hmac-sha256</code> tag is tamper-evident;
   a <code>sha256</code> tag is a corruption checksum only.
 </div>
 

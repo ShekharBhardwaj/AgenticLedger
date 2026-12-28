@@ -497,3 +497,422 @@ def test_mcp_completion_is_limited_to_granted_resource_ids(proxy, settings):
                     argument={"name": "id", "value": "48"})
     assert result["result"]["completion"]["values"] == ["4821"]
     assert invoke("resources/read", uri="order://4822")["error"]["code"] == -32003
+
+
+LOCAL = {
+    "servers": {"shop": {"url": "http://shop:8931/mcp", "local": True,
+                         "key_env": "AGENTICLEDGER_AGENT_SECRET_SHOP"}},
+    "identities": {
+        "support": {"tools": ["shop/lookup"], "handoffs": ["billing"]},
+        "billing": {"tools": ["shop/refund"], "inbox": {
+            "url": "http://billing:9000/inbox", "local": True, "key_env": "AGENTICLEDGER_AGENT_SECRET_BILLING"}},
+    },
+}
+
+
+def test_plain_http_is_only_for_local_destinations(settings):
+    def server(**entry):
+        return dict(CONFIG, servers={"shop": entry})
+
+    for url in ("http://shop:8931/mcp", "http://localhost:8931/mcp", "http://127.0.0.1/mcp", "http://[::1]:9/mcp",
+                "http://10.4.0.7/mcp", "http://172.18.0.5:8931/mcp", "http://192.168.1.20/mcp",
+                "https://shop/mcp", "http://browser.tools.svc.cluster.local:8931/mcp",
+                "http://shop.internal/mcp"):
+        assert AgentGateway(server(url=url, local=True), True, True).servers["shop"].local
+    for bad in (server(url="http://shop:8931/mcp"),                      # http needs the flag
+                server(url="http://shop:8931/mcp", local=False),
+                server(url="http://shop:8931/mcp", local="yes"),
+                server(url="http://shop.example.org/mcp", local=False),
+                server(url="http://93.184.216.34/mcp", local=True),      # a public address
+                server(url="http://169.254.169.254/mcp", local=True),    # link-local, where cloud metadata lives
+                server(url="http://[fe80::1]/mcp", local=True),
+                server(url="http://0.0.0.0/mcp", local=True),
+                server(url="http://-shop/mcp", local=True),
+                server(url="http://shop..internal/mcp", local=True),
+                server(url="http://shop_tools/mcp", local=True),
+                server(url="ftp://shop/mcp", local=True)):
+        with pytest.raises(ValueError):
+            AgentGateway(bad, True, True)
+    with pytest.raises(ValueError, match="local = true"):
+        AgentGateway(server(url="http://shop:8931/mcp"), True, True)
+
+
+def test_timeout_setting_is_bounded(settings):
+    def server(value):
+        return dict(CONFIG, servers={"shop": {"url": "https://shop.invalid/mcp", "timeout_seconds": value}})
+
+    assert AgentGateway(CONFIG, True, True).servers["shop"].timeout == 30
+    for good in (1, 120, 600, 2.5):
+        assert AgentGateway(server(good), True, True).servers["shop"].timeout == good
+    for bad in (0, 601, -1, "30", True, None, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            AgentGateway(server(bad), True, True)
+
+
+def local_gateway(proxy, answers):
+    """A gateway with local destinations, a recorded transport and a name lookup under test control."""
+    client = proxy(agent_config=LOCAL)
+    sent, asked = [], []
+
+    def record(request):
+        if request.method == "DELETE":
+            return httpx.Response(204)
+        sent.append(request)
+        if request.url.path == "/inbox":
+            return httpx.Response(202)
+        return upstream(request)
+
+    async def lookup(host, port):
+        asked.append((host, port))
+        found = answers[host]
+        if isinstance(found, Exception):
+            raise found
+        return found
+
+    client.app.state.agents.transport = httpx.MockTransport(record)
+    client.app.state.agents.resolve = lookup
+    return client, sent, asked
+
+
+def test_local_call_goes_only_to_addresses_that_were_checked(proxy, settings):
+    c, sent, asked = local_gateway(proxy, {"shop": ["fd00::5", "172.18.0.5", "fd00::5"], "billing": ["10.0.0.9"]})
+    h = bearer(grant(c))
+    reply = c.post(MCP, headers=h, json=rpc(name="lookup"))
+    assert "7332" in reply.text
+    assert ("shop", 8931) in asked
+    for request in sent:
+        # The first checked address is used, the name travels as the Host header, and the key is the server's own.
+        assert str(request.url) == "http://[fd00::5]:8931/mcp"
+        assert request.headers["host"] == "shop:8931"
+        assert request.extensions["sni_hostname"] == "shop"
+        assert request.headers["authorization"] == "Bearer only-shop"
+    assert c.post(PEER, headers=h, json={"message": "review"}).status_code == 202
+    assert str(sent[-1].url) == "http://10.0.0.9:9000/inbox" and sent[-1].headers["host"] == "billing:9000"
+    assert sent[-1].headers["authorization"] == "Bearer only-billing"
+    assert "agent_delivered" in c.get("/api/audit", headers=ADMIN).text
+
+
+def test_an_unreachable_address_falls_back_to_the_next_checked_one(proxy, settings):
+    c = proxy(agent_config=LOCAL)
+    tried, served = [], []
+
+    async def lookup(host, port):
+        return ["10.0.0.1", "10.0.0.2", "10.0.0.3"]
+
+    def record(request):
+        tried.append(request.url.host)
+        if request.url.host == "10.0.0.1":
+            raise httpx.ConnectError("refused")
+        if request.method != "DELETE":
+            served.append(request)
+        return httpx.Response(204) if request.method == "DELETE" else upstream(request)
+
+    c.app.state.agents.transport = httpx.MockTransport(record)
+    c.app.state.agents.resolve = lookup
+    assert "7332" in c.post(MCP, headers=bearer(grant(c)), json=rpc(name="lookup")).text
+    # Each request tries the dead address, then the next. The third is never needed.
+    assert set(tried) == {"10.0.0.1", "10.0.0.2"}
+    assert [json.loads(r.content).get("method") for r in served] == [
+        "initialize", "notifications/initialized", "tools/call"]
+
+    def dead(request):
+        tried.append(request.url.host)
+        raise httpx.ConnectError("refused")
+
+    tried.clear()
+    c.app.state.agents.transport = httpx.MockTransport(dead)
+    assert c.post(MCP, headers=bearer(grant(c)), json=rpc(name="lookup")).status_code == 502
+    assert tried == ["10.0.0.1", "10.0.0.2", "10.0.0.3"]
+
+
+def test_local_https_connects_to_the_checked_address_under_its_own_name(proxy, settings):
+    config = json.loads(json.dumps(LOCAL))
+    config["servers"]["shop"]["url"] = "https://shop.tools.internal/mcp"
+    c = proxy(agent_config=config)
+    sent = []
+
+    async def lookup(host, port):
+        assert (host, port) == ("shop.tools.internal", 443)
+        return ["10.0.0.7"]
+
+    def record(request):
+        sent.append(request)
+        return httpx.Response(204) if request.method == "DELETE" else upstream(request)
+
+    c.app.state.agents.transport = httpx.MockTransport(record)
+    c.app.state.agents.resolve = lookup
+    assert "7332" in c.post(MCP, headers=bearer(grant(c)), json=rpc(name="lookup")).text
+    # The certificate is still checked against the name, never against the address.
+    assert str(sent[0].url) == "https://10.0.0.7/mcp"
+    assert sent[0].headers["host"] == "shop.tools.internal"
+    assert sent[0].extensions["sni_hostname"] == "shop.tools.internal"
+
+
+def test_operator_can_add_the_ranges_their_network_uses(proxy, settings):
+    def networks(*values):
+        return dict(LOCAL, local_networks=list(values))
+
+    for bad in (networks("100.64.0.0/10", 5), networks("not-a-range"), networks("100.64.0.1/10"),
+                networks("0.0.0.0/0"), networks("100.0.0.0/7"), networks("::/0"), networks("2001:db8::/15"),
+                networks("169.254.0.0/16"), networks("169.254.169.0/24"), networks("fe80::/64"),
+                dict(LOCAL, local_networks="100.64.0.0/10"), networks(*["10.0.0.0/8"] * 33)):
+        with pytest.raises(ValueError):
+            AgentGateway(bad, True, True)
+    # An address outside the defaults is refused until its range is listed.
+    literal = json.loads(json.dumps(LOCAL))
+    literal["servers"]["shop"]["url"] = "http://100.64.3.4:8931/mcp"
+    with pytest.raises(ValueError, match="local_networks"):
+        AgentGateway(literal, True, True)
+    assert AgentGateway(dict(literal, local_networks=["100.64.0.0/10"]), True, True).servers["shop"].local
+
+    answers = {"shop": ["100.64.3.4"], "billing": ["10.0.0.9"]}
+    for allowed, status in (([], 502), (["100.64.0.0/10", "2001:db8:5::/48"], 200)):
+        c = proxy(agent_config=networks(*allowed))
+        sent = []
+
+        async def lookup(host, port):
+            return answers[host]
+
+        def record(request, sent=sent):
+            sent.append(request)
+            return httpx.Response(204) if request.method == "DELETE" else upstream(request)
+
+        c.app.state.agents.transport = httpx.MockTransport(record)
+        c.app.state.agents.resolve = lookup
+        assert c.post(MCP, headers=bearer(grant(c)), json=rpc(name="lookup")).status_code == status
+        assert bool(sent) is (status == 200)
+
+
+@pytest.mark.parametrize("found", [["93.184.216.34"], ["172.18.0.5", "93.184.216.34"], ["169.254.169.254"],
+                                   ["::ffff:93.184.216.34"], []])
+def test_local_name_pointing_elsewhere_sends_nothing(proxy, settings, found):
+    c, sent, asked = local_gateway(proxy, {"shop": found, "billing": found})
+    h = bearer(grant(c))
+    reply = c.post(MCP, headers=h, json=rpc(name="lookup"))
+    assert reply.status_code == 502 and "Nothing was sent" in reply.text
+    assert c.post(PEER, headers=h, json={"message": "review"}).status_code == 502
+    assert asked and not sent
+    log = c.get("/api/audit", headers=ADMIN)
+    assert "agent_destination_refused" in log.text and "agent_delivered" not in log.text
+    assert "93.184" not in log.text and "169.254" not in log.text
+    assert c.get("/api/audit/verify", headers=ADMIN).json()["ok"]
+
+
+def test_cluster_service_name_is_judged_by_where_it_points(proxy, settings):
+    name = "shop.tools.svc.cluster.local"
+    config = json.loads(json.dumps(LOCAL))
+    config["servers"]["shop"]["url"] = f"http://{name}:8931/mcp"
+    answers = {name: ["10.96.14.2"]}
+    c = proxy(agent_config=config)
+    sent = []
+
+    async def lookup(host, port):
+        return answers[host]
+
+    def record(request):
+        sent.append(request)
+        return httpx.Response(204) if request.method == "DELETE" else upstream(request)
+
+    c.app.state.agents.transport = httpx.MockTransport(record)
+    c.app.state.agents.resolve = lookup
+    h = bearer(grant(c))
+    assert "7332" in c.post(MCP, headers=h, json=rpc(name="lookup")).text
+    assert str(sent[0].url) == "http://10.96.14.2:8931/mcp" and sent[0].headers["host"] == name + ":8931"
+    # The same name, now answering with a public address: nothing more is sent.
+    answers[name] = ["93.184.216.34"]
+    before = len(sent)
+    assert c.post(MCP, headers=h, json=rpc(name="lookup")).status_code == 502
+    assert len(sent) == before
+
+
+def test_local_name_that_cannot_be_looked_up_fails_closed(proxy, settings):
+    c, sent, _ = local_gateway(proxy, {"shop": OSError("no such host")})
+    reply = c.post(MCP, headers=bearer(grant(c)), json=rpc(name="lookup"))
+    assert reply.status_code == 502 and "no such host" not in reply.text and not sent
+    assert "agent_delivery_failed" in c.get("/api/audit", headers=ADMIN).text
+
+
+def test_local_literal_and_https_destinations_are_not_rewritten(proxy, settings):
+    config = json.loads(json.dumps(LOCAL))
+    config["servers"]["shop"]["url"] = "http://127.0.0.1:8931/mcp"
+    c = proxy(agent_config=config)
+    sent = []
+
+    async def never(host, port):
+        raise AssertionError("an address needs no lookup")
+
+    def record(request):
+        sent.append(request)
+        return httpx.Response(204) if request.method == "DELETE" else upstream(request)
+
+    c.app.state.agents.transport = httpx.MockTransport(record)
+    c.app.state.agents.resolve = never
+    assert "7332" in c.post(MCP, headers=bearer(grant(c)), json=rpc(name="lookup")).text
+    assert str(sent[0].url) == "http://127.0.0.1:8931/mcp"
+    # A remote https destination never consults the lookup at all.
+    c2 = proxy(agent_config=CONFIG)
+    c2.app.state.agents.transport = httpx.MockTransport(record)
+    c2.app.state.agents.resolve = never
+    assert "7332" in c2.post(MCP, headers=bearer(grant(c2)), json=rpc(name="lookup")).text
+    assert str(sent[-1].url).startswith("https://shop.invalid/mcp")
+
+
+def test_registry_describes_servers_without_addresses_or_keys(proxy, settings):
+    config = json.loads(json.dumps(LOCAL))
+    config["servers"]["web"] = {"url": "https://web.invalid/mcp", "timeout_seconds": 120}
+    listed = c_text = proxy(agent_config=config).get(BASE, headers=ADMIN)
+    assert listed.json()["servers"] == [
+        {"id": "shop", "local": True, "encrypted": False, "timeout_seconds": 30, "sessions": False,
+         "session_minutes": None},
+        {"id": "web", "local": False, "encrypted": True, "timeout_seconds": 120, "sessions": False,
+         "session_minutes": None}]
+    for secret in ("8931", "web.invalid", "only-shop"):
+        assert secret not in c_text.text
+
+
+def test_real_plain_http_tool_server_on_this_machine(proxy, settings):
+    calls = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_DELETE(self):
+            self.send_response(204)
+            self.end_headers()
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-length"])))
+            calls.append((self.path, self.headers["Host"], self.headers["Authorization"], body.get("method")))
+            if body.get("method") == "notifications/initialized":
+                self.send_response(202)
+                self.end_headers()
+                return
+            result = ({"protocolVersion": VERSION} if body["method"] == "initialize"
+                      else {"content": [{"type": "text", "text": "Draft saved"}]})
+            data = json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": result}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            config = json.loads(json.dumps(LOCAL))
+            # The real name lookup runs here: localhost resolves on this machine.
+            config["servers"]["shop"]["url"] = f"http://localhost:{server.server_port}/mcp"
+            c = proxy(agent_config=config)
+            reply = c.post(MCP, headers=bearer(grant(c)), json=rpc(name="lookup"))
+            assert reply.json()["result"]["content"][0]["text"] == "Draft saved"
+            assert [call[3] for call in calls] == ["initialize", "notifications/initialized", "tools/call"]
+            assert all(call[1] == f"localhost:{server.server_port}" and call[2] == "Bearer only-shop"
+                       for call in calls)
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)
+
+
+def test_time_limit_is_per_server(proxy, settings):
+    import asyncio
+
+    config = json.loads(json.dumps(CONFIG))
+    config["servers"]["shop"]["timeout_seconds"] = 1
+    c = proxy(agent_config=config)
+    sent = []
+
+    async def slow(request):
+        sent.append(request)
+        await asyncio.sleep(5)
+        return upstream(request)
+
+    c.app.state.agents.transport = httpx.MockTransport(slow)
+    began = time.monotonic()
+    reply = c.post(MCP, headers=bearer(grant(c)), json=rpc(name="lookup"))
+    assert reply.status_code == 502 and time.monotonic() - began < 4
+    assert len(sent) == 1
+    assert "agent_delivery_failed" in c.get("/api/audit", headers=ADMIN).text
+
+
+def _answer(request, result=None, **change):
+    data = json.loads(request.content)
+    if data["method"] == "notifications/initialized":
+        return httpx.Response(202)
+    body = {"jsonrpc": "2.0", "id": data["id"],
+            "result": result or {"protocolVersion": VERSION, "capabilities": {}}}
+    body.update(change)
+    return httpx.Response(200, json=body)
+
+
+def _on(method, reply):
+    """A tool server that behaves, except for its answer to one kind of request."""
+    def serve(request):
+        if request.method == "DELETE":
+            return httpx.Response(204)
+        if json.loads(request.content)["method"] == method:
+            return reply(request)
+        return _answer(request, {"content": [{"type": "text", "text": "order 7332"}]}
+                       if json.loads(request.content)["method"] == "tools/call" else None)
+    return serve
+
+
+BAD_REPLIES = {
+    "larger than the gateway reads": _on("tools/call", lambda r: httpx.Response(
+        200, headers={"content-type": "application/json"}, content=b'{"pad": "' + b"x" * (2 * 1024 * 1024) + b'"}')),
+    "an answer to another request": _on("tools/call", lambda r: _answer(r, {"content": []}, id=999)),
+    "an answer with a text ID": _on("tools/call", lambda r: _answer(r, {"content": []}, id="1")),
+    "a protocol error": _on("tools/call", lambda r: _answer(r, error={"code": -32000, "message": "no"})),
+    "not JSON-RPC 2.0": _on("tools/call", lambda r: _answer(r, {"content": []}, jsonrpc="1.0")),
+    "a result that is not an object": _on("tools/call", lambda r: httpx.Response(
+        200, json={"jsonrpc": "2.0", "id": json.loads(r.content)["id"], "result": ["x"]})),
+    "content that is not a list": _on("tools/call", lambda r: _answer(r, {"content": "order 7332"})),
+    "an error flag that is not true or false": _on("tools/call", lambda r: _answer(r, {"content": [], "isError": "no"})),
+    "a web page": _on("tools/call", lambda r: httpx.Response(200, headers={"content-type": "text/html"}, text="<p>hi</p>")),
+    "a redirect": _on("tools/call", lambda r: httpx.Response(307, headers={"location": "https://elsewhere.invalid/mcp"})),
+    "a session ID with a space in it": _on("initialize", lambda r: httpx.Response(
+        200, headers={"mcp-session-id": "two words"},
+        json={"jsonrpc": "2.0", "id": json.loads(r.content)["id"],
+              "result": {"protocolVersion": VERSION, "capabilities": {}}})),
+    "another protocol version": _on("initialize", lambda r: _answer(r, {"protocolVersion": "1999-01-01", "capabilities": {}})),
+}
+
+
+@pytest.mark.parametrize("why", BAD_REPLIES)
+def test_an_answer_the_gateway_cannot_trust_is_never_passed_on(gateway, why):
+    c, _ = gateway
+    seen = []
+
+    def serve(request):
+        seen.append(request)
+        return BAD_REPLIES[why](request)
+
+    c.app.state.agents.transport = httpx.MockTransport(serve)
+    reply = c.post(MCP, headers=bearer(grant(c)), json=rpc(name="lookup", arguments={"order": "7332"}))
+    assert reply.status_code == 502, why
+    assert reply.json()["detail"] == "No confirmed result. Check delivery before retrying."
+    assert "order 7332" not in reply.text and "xxxx" not in reply.text
+    # Nothing was followed elsewhere.
+    assert {request.url.host for request in seen} == {"shop.invalid"}
+    assert any(e["action"] == "agent_delivery_failed" for e in c.get("/api/audit", headers=ADMIN).json())
+
+
+def test_a_tool_list_is_read_for_ten_pages_and_no_further(gateway):
+    c, _ = gateway
+    pages = []
+
+    def endless(request):
+        if request.method == "DELETE":
+            return httpx.Response(204)
+        data = json.loads(request.content)
+        if data["method"] != "tools/list":
+            return _answer(request)
+        pages.append(data["params"].get("cursor"))
+        return _answer(request, {"tools": [{"name": "lookup", "inputSchema": {"type": "object"}}],
+                                 "nextCursor": f"page-{len(pages)}"})
+
+    c.app.state.agents.transport = httpx.MockTransport(endless)
+    reply = c.post(MCP, headers=bearer(grant(c)), json=rpc("tools/list"))
+    assert reply.status_code == 502 and "lookup" not in reply.text
+    assert pages == [None] + [f"page-{n}" for n in range(1, 10)]

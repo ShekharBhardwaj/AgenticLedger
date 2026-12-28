@@ -1,7 +1,7 @@
 import { savingsUrl, settingsTopics } from "./navigation";
 import { costLabel } from "./cost";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AgentMatch, Call, get, getPage, plural, Run, Session } from "./api";
+import { AgentMatch, Call, GatewayCall, get, getPage, plural, Run, Session } from "./api";
 import ProviderMark from "./views/ProviderMark";
 
 /** One bar over everything the ledger knows. Cmd+K (Ctrl+K) opens it;
@@ -17,7 +17,8 @@ type Item =
   | { kind: "run"; run: Run }
   | { kind: "trace"; session: Session }
   | { kind: "agent"; name: string; traces: number }
-  | { kind: "call"; call: Call };
+  | { kind: "call"; call: Call }
+  | { kind: "gateway"; record: GatewayCall };
 
 const PAGES: Array<{ label: string; tab: string; keywords?: string }> = [
   { label: "Runs", tab: "runs" },
@@ -83,6 +84,7 @@ function useMatches(query: Query) {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [agents, setAgents] = useState<AgentMatch[]>([]);
   const [calls, setCalls] = useState<Call[]>([]);
+  const [records, setRecords] = useState<GatewayCall[]>([]);
   const [searching, setSearching] = useState(true);
   const [incomplete, setIncomplete] = useState(false);
 
@@ -91,7 +93,7 @@ function useMatches(query: Query) {
     const { signal } = controller;
     const { text, fields } = query;
     const filtered = !!text || Object.keys(fields).length > 0;
-    setRuns([]); setSessions([]); setAgents([]); setCalls([]);
+    setRuns([]); setSessions([]); setAgents([]); setCalls([]); setRecords([]);
     setSearching(true); setIncomplete(false);
     const t = window.setTimeout(() => {
       const params = new URLSearchParams({ limit: filtered ? "6" : "4", ...fields });
@@ -114,6 +116,14 @@ function useMatches(query: Query) {
         requests.push(get<Call[]>(`/api/search?${search}`, signal).then((matches) => {
           if (!signal.aborted) setCalls(matches.slice(0, 8));
         }));
+        // What agents sent through the tool gateway. A record opens its trace,
+        // so one that names no session has nowhere to go and is left out.
+        if (!Object.keys(fields).length) {
+          const gateway = new URLSearchParams({ q: text, limit: "8" });
+          requests.push(get<GatewayCall[]>(`/api/gateway-calls?${gateway}`, signal).then((matches) => {
+            if (!signal.aborted) setRecords(matches.filter((m) => m.session_id).slice(0, 6));
+          }));
+        }
       }
       Promise.allSettled(requests).then((results) => {
         if (signal.aborted) return;
@@ -123,7 +133,7 @@ function useMatches(query: Query) {
     }, filtered ? 220 : 0);
     return () => { window.clearTimeout(t); controller.abort(); };
   }, [query]);
-  return { runs, sessions, agents, calls, searching, incomplete };
+  return { runs, sessions, agents, calls, records, searching, incomplete };
 }
 
 export default function CommandPalette({ onClose, onGoTab, onOpenRun, onOpenTrace, onOpenCall }: {
@@ -140,7 +150,7 @@ export default function CommandPalette({ onClose, onGoTab, onOpenRun, onOpenTrac
 
   const query = useMemo(() => parseQuery(raw), [raw]);
 
-  const { runs, sessions, agents, calls, searching, incomplete } = useMatches(query);
+  const { runs, sessions, agents, calls, records, searching, incomplete } = useMatches(query);
 
   const items = useMemo<Item[]>(() => {
     const out: Item[] = [];
@@ -155,8 +165,9 @@ export default function CommandPalette({ onClose, onGoTab, onOpenRun, onOpenTrac
     for (const session of sessions) out.push({ kind: "trace", session });
     for (const agent of agents) out.push({ kind: "agent", ...agent });
     for (const call of calls) out.push({ kind: "call", call });
+    for (const record of records) out.push({ kind: "gateway", record });
     return out;
-  }, [query, runs, sessions, agents, calls]);
+  }, [query, runs, sessions, agents, calls, records]);
 
   useEffect(() => { setCursor(0); }, [raw, items.length]);
 
@@ -166,6 +177,7 @@ export default function CommandPalette({ onClose, onGoTab, onOpenRun, onOpenTrac
     if (item.kind === "run") onOpenRun(item.run.run_id);
     if (item.kind === "trace") onOpenTrace(item.session.session_id);
     if (item.kind === "call" && item.call.session_id) onOpenCall(item.call.session_id, item.call.action_id);
+    if (item.kind === "gateway" && item.record.session_id) onOpenTrace(item.record.session_id);
     onClose();
   };
 
@@ -180,7 +192,8 @@ export default function CommandPalette({ onClose, onGoTab, onOpenRun, onOpenTrac
 
   const group = (i: number): string | null => {
     const label = (it: Item) => it.kind === "page" ? "Pages" : it.kind === "run" ? "Runs"
-      : it.kind === "trace" ? "Traces" : it.kind === "agent" ? "Agents" : "Inside the calls";
+      : it.kind === "trace" ? "Traces" : it.kind === "agent" ? "Agents"
+      : it.kind === "gateway" ? "Through the tool gateway" : "Inside the calls";
     const cur = label(items[i]);
     return i === 0 || label(items[i - 1]) !== cur ? cur : null;
   };
@@ -190,7 +203,7 @@ export default function CommandPalette({ onClose, onGoTab, onOpenRun, onOpenTrac
       <div className="palette" role="dialog" aria-label="Search the ledger">
         <div className="palette-input-row">
           <input ref={inputRef} className="palette-input" value={raw} spellCheck={false} autoFocus
-                 placeholder="Search runs, traces, agents, and inside every call…"
+                 placeholder="Search runs, traces, agents, tool calls, and inside every call…"
                  aria-label="Search the ledger"
                  onChange={(e) => setRaw(e.target.value)} onKeyDown={onKey} />
           {searching && <span className="muted palette-wait">searching…</span>}
@@ -232,6 +245,15 @@ export default function CommandPalette({ onClose, onGoTab, onOpenRun, onOpenTrac
                   <ProviderMark model={item.call.model_id} />
                   <span className="palette-text">{snippet(item.call, query.text)}</span>
                   <span className="palette-meta mono">{item.call.session_id?.slice(0, 12)}</span>
+                </>}
+                {item.kind === "gateway" && <>
+                  <span className="palette-kind">⚒</span>
+                  <span className="palette-text">
+                    {item.record.tool ? `${item.record.server}/${item.record.tool}` : `${item.record.server} ${item.record.kind}`}
+                    {" · "}{item.record.agent}
+                  </span>
+                  {item.record.outcome !== "delivered" && <span className="badge blocked">{item.record.outcome.split("_").join(" ")}</span>}
+                  <span className="palette-meta mono">{item.record.session_id?.slice(0, 12)}</span>
                 </>}
               </button>
             </div>

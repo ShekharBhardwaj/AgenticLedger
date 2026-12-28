@@ -108,7 +108,7 @@ for in-app help. The links in this section assume port 8000.
 
 Press **⌘K** on macOS or **Ctrl+K** elsewhere. Try `approvals` to jump to
 Governance. Try `project:demo model:sonnet timeout` to narrow a search.
-Three or more characters of free text also search captured calls. Use the arrow
+Three or more characters of free text also search captured calls and tool gateway records. Use the arrow
 keys and Enter to choose a result. Press Escape to close search.
 
 Copy the URL to share a location with an authorized teammate. A link such as
@@ -171,7 +171,7 @@ or the section picker on smaller screens. Each section has a direct link.
 | Section | Use it for |
 | --- | --- |
 | [Overview](http://127.0.0.1:8000/app#/settings) | Change this browser's appearance, check deployment and view [usage statements](commercial-platform.md). |
-| [Agent permissions](http://127.0.0.1:8000/app#/settings/agents) | [Preview access](agent-governance.md), manage credentials and inspect tools and handoffs. |
+| [Agent permissions](http://127.0.0.1:8000/app#/settings/agents) | [Preview access](agent-governance.md), manage credentials and inspect tools and handoffs. Lists tool servers, open tool server sessions, rules and trusted identity services. |
 | [Governance](http://127.0.0.1:8000/app#/settings/governance) | [Review approvals](enterprise-governance.md), shared budgets and audit exports. |
 | [Gateway](http://127.0.0.1:8000/app#/gateway) | Shortcut to the full Gateway workspace. Existing `#/settings/gateway` links still work. |
 | [Configuration](http://127.0.0.1:8000/app#/settings/config) | Search for a setting such as `circuit breaker` or a variable such as `AGENTICLEDGER_LOOP_ACTION`. Reprice older calls after updating prices. |

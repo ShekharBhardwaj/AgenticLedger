@@ -204,13 +204,27 @@ def history_sql(request: History, columns: str, *, pg: bool) -> tuple[str, list]
             FROM agent_events e
             WHERE NOT EXISTS (SELECT 1 FROM llm_calls c WHERE c.session_id = e.session_id)
             GROUP BY session_id"""
+        # A session an agent labelled on its tool calls alone: no model calls
+        # through the ledger and no hook or telemetry records.
+        gateway_fields = {"run_id": "MAX(run_id)", "agent_name": "MAX(agent)"}
+        gateway_extra = "".join(f", {gateway_fields.get(name, 'NULL')}" for name in fields)
+        first, last = (f"to_timestamp({edge}(timestamp))" if pg else f"{edge}(timestamp)" for edge in ("MIN", "MAX"))
+        groups += f""" UNION ALL
+            SELECT session_id, {last}, {first}, COUNT(*) {gateway_extra}
+            FROM gateway_tool_calls t
+            WHERE session_id IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM llm_calls c WHERE c.session_id = t.session_id)
+              AND NOT EXISTS (SELECT 1 FROM agent_events e WHERE e.session_id = t.session_id)
+            GROUP BY session_id"""
         display = ", p.event_start AS _start, p.event_count AS _events, p.ref AS _ref"
-        if "agent_name" not in fields:
-            # Include source attribution even on an unfiltered page.
-            display += """, (CASE WHEN p.event_count > 0 THEN
-                (SELECT MAX(source) FROM agent_events e WHERE e.session_id = p.ref) END) AS _source"""
-        else:
+        # Include source attribution even on an unfiltered page.
+        display += """, (CASE WHEN p.event_count > 0 THEN COALESCE(
+            (SELECT MAX(source) FROM agent_events e WHERE e.session_id = p.ref), 'gateway') END) AS _source"""
+        if "agent_name" in fields:
             display += ", p.agent_name AS _agent"
+        else:
+            display += """, (CASE WHEN p.event_count > 0 THEN
+                (SELECT MAX(agent) FROM gateway_tool_calls t WHERE t.session_id = p.ref) END) AS _gateway_agent"""
 
     label = f"LEFT JOIN labels l ON l.scope = '{kind}' AND l.ref_id = "
     needs_label = filing or by_star or q.get("q") or (

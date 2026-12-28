@@ -18,7 +18,7 @@ own agreement. For your subprocessor register, they are:
 | An alert webhook (Slack, PagerDuty, your own relay) | `AGENTICLEDGER_ALERT_WEBHOOK_URL` | Alert payloads and daily digests: thresholds, values, ids, totals. No prompt content. |
 | An OpenTelemetry collector or vendor | `AGENTICLEDGER_OTEL_ENDPOINT` | Spans carrying call metadata only (model, tokens, cost, ids), never prompt or response content, and audit rows as logs. |
 | Replay targets | `AGENTICLEDGER_REPLAY_API_KEY` or `AGENTICLEDGER_REPLAY_*` | A captured prompt, when an operator replays it there; for an answer review, the expected text, the rubric and the replayed answer. |
-| Agent tool servers and handoff inboxes | `[agents]` in the config file or `AGENTICLEDGER_AGENTS` | The MCP tool calls and handoffs your agents send through the gateway, to the fixed HTTPS addresses you name. |
+| Agent tool servers and handoff inboxes | `[agents]` in the config file or `AGENTICLEDGER_AGENTS` | The MCP tool calls and handoffs your agents send through the gateway, to the fixed addresses you name: HTTPS, or plain http for a tool server you mark `local = true` on your own network. |
 | Cloudflare (quick tunnel) | An operator runs `agenticledger share` | Dashboard traffic in transit, for as long as the tunnel is open. |
 | GitHub | An operator runs `agenticledger pricing update` | Nothing; a read-only download of pricing packs. |
 

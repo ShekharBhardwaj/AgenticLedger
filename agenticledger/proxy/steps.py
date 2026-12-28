@@ -23,9 +23,11 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import time
 from typing import Any, Optional
 
 from .stream import is_stream_error
+from .tool_record import REASONS
 
 TEXT_CAP = 2000
 
@@ -93,13 +95,13 @@ def _as_dict(value: Any) -> dict:
     return {}
 
 
-def _short(value: Any, cap: int = TEXT_CAP) -> Optional[str]:
+def _short(value: Any, cap: int = TEXT_CAP, where: str = "on the call") -> Optional[str]:
     if value is None:
         return None
     text = value if isinstance(value, str) else json.dumps(value, default=str)
     if len(text) <= cap:
         return text
-    return text[:cap] + f"\n… cut at {cap} characters; the full record is on the call."
+    return text[:cap] + f"\n… cut at {cap} characters; the full record is {where}."
 
 
 def _last_user_text(messages: list) -> Optional[str]:
@@ -203,6 +205,70 @@ def _tool_step_from_event(ev: dict) -> Optional[dict]:
         "detail": {"tool_use_id": ev.get("tool_use_id"), "reason": ev.get("reason")},
         "ref": {"event": ev["id"]},
         "_tool_use_id": ev.get("tool_use_id"),
+        "_args": _args_key(ev.get("tool_input")),
+    }
+
+
+def _args_key(value) -> Optional[str]:
+    """One spelling of a tool's arguments, to tell whether two records carry the same ones."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return None
+    return json.dumps(value, sort_keys=True, ensure_ascii=False) if isinstance(value, dict) else None
+
+
+def _same_tool(model_name: str, tool: str) -> bool:
+    """Agents name a served tool on its own or behind a prefix of their own (mcp__mail__send)."""
+    return model_name == tool or any(model_name.endswith(sep + tool) for sep in ("__", ".", "/"))
+
+
+_GATEWAY_STATUS = {"delivered": "ok", "tool_error": "error", "failed": "error", "denied": "denied",
+                   "stopped": "blocked"}
+
+
+_GATEWAY_FULL = "in this session's tool gateway records"
+
+
+def _gateway_summary(row: dict) -> dict:
+    return {k: row.get(k) for k in ("id", "agent", "server", "tool", "kind", "outcome", "reason",
+                                    "run_id", "decided_by", "truncated", "issuer", "attributes",
+                                    "tool_session")}
+
+
+def _gateway_status(row: dict, t0: float) -> str:
+    if row.get("outcome") == "sent":
+        # In flight for as long as the longest time limit allows. After that the outcome was never recorded.
+        return "running" if time.time() - t0 <= 600 else "unknown"
+    return _GATEWAY_STATUS.get(row.get("outcome"), "unknown")
+
+
+def _gateway_step(row: dict) -> Optional[dict]:
+    """A call the tool gateway recorded itself."""
+    t0 = _epoch(row.get("timestamp"))
+    if t0 is None:
+        return None
+    status = _gateway_status(row, t0)
+    reason = REASONS.get(row.get("reason"))
+    if status == "unknown":
+        reason = "The call went out. Its outcome was never recorded."
+    return {
+        "id": f"gateway:{row['id']}",
+        "kind": "tool",
+        "name": f"{row['server']}/{row['tool']}" if row.get("tool") else f"{row['server']} {row.get('kind')}",
+        "parent_id": None, "link": None,
+        "t0": t0, "t1": t0 + float(row.get("latency_ms") or 0.0) / 1000.0,
+        "status": status,
+        "source": "gateway",
+        "agent": row.get("agent"),
+        "agent_id": None,
+        "model": None,
+        "cost_usd": None, "tokens_in": None, "tokens_out": None,
+        "input": _short(row.get("arguments"), where=_GATEWAY_FULL),
+        "output": _short(row.get("result"), where=_GATEWAY_FULL),
+        "detail": {"gateway": _gateway_summary(row), "reason": reason},
+        "ref": {"gateway_call": row["id"]},
     }
 
 
@@ -239,6 +305,7 @@ def _tool_step_from_execution(ex: dict, results: dict, by_call: Optional[dict] =
                    "derived": "from the tool_use the model issued and the tool_result that answered it"},
         "ref": {"tool_execution": tid},
         "_tool_use_id": tid,
+        "_args": _args_key(ex.get("arguments")),
     }
 
 
@@ -293,12 +360,14 @@ def _tool_results_by_call(calls: list[dict]) -> dict[tuple, Any]:
     return out
 
 
-def build_steps(calls: list[dict], events: list[dict], tool_executions: list[dict]) -> dict:
+def build_steps(calls: list[dict], events: list[dict], tool_executions: list[dict],
+                gateway_calls: Optional[list[dict]] = None) -> dict:
     """Steps for one trace, pre-order with depth, plus a summary.
 
     `calls` are API-shaped llm_calls rows (ISO timestamps are fine),
     `events` are agent_events rows, `tool_executions` the derived tool
-    rows. Returns {"steps": [...], "summary": {...}}.
+    rows, `gateway_calls` what the tool gateway recorded itself.
+    Returns {"steps": [...], "summary": {...}}.
     """
     steps: dict[str, dict] = {}
     order: list[str] = []
@@ -381,6 +450,27 @@ def build_steps(calls: list[dict], events: list[dict], tool_executions: list[dic
             # A reused id: keep both runs, named by the call that issued each.
             st["id"] = f"{st['id']}@{ex.get('issued_by_action_id') or ex.get('resolved_by_action_id')}"
         add(st)
+
+    # What the tool gateway recorded is the same event as the tool step the
+    # model traffic shows, seen from the other side. Show it once: when the
+    # tool, its arguments and the nearest time agree, the gateway's record is
+    # folded into that step. Anything less certain is shown as its own step.
+    for row in sorted(gateway_calls or [], key=lambda r: _epoch(r.get("timestamp")) or 0.0):
+        st = _gateway_step(row)
+        if st is None:
+            continue
+        key = _args_key(row.get("arguments")) if row.get("kind") == "tool" and not row.get("truncated") else None
+        twins = [s for s in steps.values() if key is not None and row.get("tool") and s["kind"] == "tool"
+                 and s.get("_args") == key and "gateway" not in s["detail"] and _same_tool(s["name"], row["tool"])]
+        if not twins:
+            add(st)
+            continue
+        twin = min(twins, key=lambda s: abs(s["t0"] - st["t0"]))
+        twin["detail"]["gateway"] = st["detail"]["gateway"]
+        if st["status"] != "ok":
+            twin["status"] = st["status"]
+            twin["detail"]["reason"] = twin["detail"].get("reason") or st["detail"]["reason"]
+        twin["output"] = twin["output"] or st["output"]
 
     # Compactions: a marker from PreCompact to PostCompact.
     for c in compactions:
@@ -499,7 +589,7 @@ def build_steps(calls: list[dict], events: list[dict], tool_executions: list[dic
             if st["id"] in seen:
                 continue
             seen.add(st["id"])
-            row = {k: v for k, v in st.items() if k not in ("t0", "t1")}
+            row = {k: v for k, v in st.items() if k not in ("t0", "t1", "_args")}
             row["started_at"] = _iso(st["t0"])
             row["ended_at"] = _iso(st["t1"])
             row["duration_ms"] = round((st["t1"] - st["t0"]) * 1000.0, 1)

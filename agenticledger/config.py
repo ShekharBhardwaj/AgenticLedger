@@ -287,6 +287,30 @@ TEMPLATE = '''\
 # key_env = "AGENTICLEDGER_AGENT_SECRET_ORDERS"
 # [agents.identities.support]
 # tools = ["orders/lookup"]
+#
+# A tool server on the private network that keeps a session between calls,
+# such as a browser tool. Every call in a session is still checked.
+# [agents.servers.browser]
+# url = "http://browser:8931/mcp"
+# local = true
+# sessions = true
+# session_minutes = 15                            # closed after this long unused, 1 to 1440
+# timeout_seconds = 120                           # one call's limit, 1 to 600
+#
+# Entitlements by role and attribute, written in Cedar. Needs the policy
+# extra: pip install 'agentic-ledger[policy]'. With a policy file the lists
+# above are removed: the file decides. "log_only" tries the file while the
+# lists still decide. Check a file with: agenticledger agents check-policy
+# [agents]
+# roles = ["order-reader", "refunder"]
+# policy_file = "/etc/agenticledger/agents.cedar"
+# policy_mode = "enforce"                         # or "log_only"
+# [agents.attributes]
+# environment = "string"                          # string, number, boolean or strings
+# [agents.issuers.team]                           # an identity service whose tokens are accepted
+# issuer = "https://identity.example.org"
+# audience = "https://ledger.example.org/agents"
+# keys_file = "/etc/agenticledger/team-keys.json" # or keys_url = "https://.../jwks.json"
 
 # Optional shared budgets and approval rules. See docs/enterprise-governance.md.
 # [governance]

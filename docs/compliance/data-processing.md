@@ -58,9 +58,9 @@ transfer; your LLM providers may, under your agreements with them.
 
 | Mechanism | What it does | Who |
 |---|---|---|
-| `AGENTICLEDGER_RETENTION_DAYS` | A background worker expires calls, events and tools older than N days. Tool records also expire with either linked call. Unset means keep forever. | Configuration |
-| `DELETE /api/users/{user_id}` | Deletes attributed calls, linked tool executions and replay copies. Audited. | Unscoped admin |
-| `DELETE /api/sessions/{session_id}` | Deletes the session's calls, events, tools and linked replay copies. Audited. | Editor |
+| `AGENTICLEDGER_RETENTION_DAYS` | A background worker expires calls, events, tools and tool gateway records older than N days. Tool records also expire with either linked call. Unset means keep forever. | Configuration |
+| `DELETE /api/users/{user_id}` | Deletes attributed calls, linked tool executions, replay copies and the tool gateway records labeled with that user. Audited. | Unscoped admin |
+| `DELETE /api/sessions/{session_id}` | Deletes the session's calls, events, tools, tool gateway records and linked replay copies. Audited. | Editor |
 | `DELETE /api/projects/{name}?purge=true` | Deletes a project and everything filed under it, including sessions inherited from its runs. Audited. | Editor |
 | Database controls | Backups, encryption at rest, and access to the database file or server are yours to manage; the ledger does not encrypt at rest by itself. | You |
 

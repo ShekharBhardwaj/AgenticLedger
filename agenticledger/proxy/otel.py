@@ -234,6 +234,74 @@ def emit_span(
         logger.warning("OTel emit failed: %s", exc)
 
 
+def emit_tool_span(row: dict, method: str, request_id=None) -> None:
+    """One span for a call through the tool gateway. Never raises.
+
+    Names follow the OpenTelemetry conventions for MCP, which are still
+    marked Development. Arguments and results are opt-in there and are
+    not exported here: content stays in the ledger.
+    """
+    if _tracer is None:
+        return
+    try:
+        from opentelemetry import trace
+        from opentelemetry.trace import (
+            NonRecordingSpan,
+            SpanContext,
+            SpanKind,
+            StatusCode,
+            TraceFlags,
+        )
+
+        session_id = row.get("session_id")
+        if session_id:
+            trace_id = _session_traces.setdefault(session_id, _uuid_to_trace_id(session_id))
+        else:
+            trace_id = _uuid_to_trace_id(row["id"])
+        root = SpanContext(trace_id=trace_id, span_id=_uuid_to_span_id(row["id"] + "_root"),
+                           is_remote=True, trace_flags=TraceFlags(TraceFlags.SAMPLED))
+        attrs: dict[str, object] = {
+            "mcp.method.name": method,
+            "network.transport": "tcp",
+            "network.protocol.name": "http",
+            "agenticledger.tool_call_id": row["id"],
+            "agenticledger.agent_name": row["agent"],
+            "agenticledger.tool_server": row["server"],
+            "agenticledger.outcome": row["outcome"],
+            # Who vouched for the caller, and the grants or rules that decided. Names only.
+            "agenticledger.issuer": row.get("issuer") or "",
+            "agenticledger.decided_by": [str(name) for name in row.get("decided_by") or []],
+            # The ledger's own reference for a kept session. Never the session ID a client holds.
+            "agenticledger.tool_session": row.get("tool_session") or "",
+        }
+        if row["kind"] == "tool":
+            attrs["gen_ai.operation.name"] = "execute_tool"
+        if row.get("tool"):
+            attrs["gen_ai.prompt.name" if row["kind"] == "prompt" else "gen_ai.tool.name"] = row["tool"]
+        if request_id is not None:
+            attrs["jsonrpc.request.id"] = str(request_id)
+        for key in ("session_id", "run_id", "user_id", "reason"):
+            if row.get(key):
+                attrs["agenticledger." + key] = row[key]
+        if row.get("latency_ms") is not None:
+            attrs["agenticledger.latency_ms"] = row["latency_ms"]
+        # A tool that answered with an error is "_OTHER" in the convention.
+        failure = {"tool_error": "_OTHER", "failed": "delivery_failed", "denied": "access_denied",
+                   "stopped": "stopped"}.get(row["outcome"])
+        if failure:
+            attrs["error.type"] = failure
+        # Only a tool or prompt name goes in the span name. Resource addresses stay out.
+        name = f"{method} {row['tool']}" if row.get("tool") else method
+        start_ns = int(row["timestamp"] * 1e9)
+        span = _tracer.start_span(name, context=trace.set_span_in_context(NonRecordingSpan(root)),
+                                  kind=SpanKind.SERVER, start_time=start_ns, attributes=attrs)
+        if failure:
+            span.set_status(StatusCode.ERROR, row.get("reason") or row["outcome"])
+        span.end(end_time=start_ns + int((row.get("latency_ms") or 0) * 1e6))
+    except Exception as exc:
+        logger.warning("OTel emit failed: %s", exc)
+
+
 def _uuid_to_trace_id(uid: str) -> int:
     """Convert any string to a 128-bit int for use as an OTel trace ID."""
     import hashlib

@@ -695,7 +695,7 @@ export default function SessionsView({ focusSession, focusCall, onOpenRun, onSel
             )}
             <div className="card-meta-row">
               <span className="dim">{fmtAgo(s.last_call_at ?? s.started_at)}</span>
-              <span className="dim">{s.call_count === 0 && s.event_count ? plural(s.event_count, "event") : plural(s.call_count, "call")}</span>
+              <span className="dim">{s.call_count === 0 && s.event_count ? plural(s.event_count, s.source === "gateway" ? "tool call" : "event") : plural(s.call_count, "call")}</span>
               <span className={`card-cost${costLabel(s).includes("(") || costLabel(s).includes("+") ? " noted" : ""}`}>{costLabel(s)}</span>
             </div>
             <div className="card-sub">

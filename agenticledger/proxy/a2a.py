@@ -25,8 +25,8 @@ def task(ref, state):
 def install(app, gateway, identify, audit, deliver):
     async def sender(request, recipient):
         actor = await identify(request)
-        if not gateway.permits(actor.name, "handoff", recipient):
-            await audit(actor, request, "a2a_denied", actor.token_id)
+        if not gateway.decide(actor, "handoff", None, recipient)[0].allowed:
+            await audit(actor, request, "a2a_denied", actor.ref())
             raise HTTPException(403, "No access to that recipient.")
         return actor
 
@@ -83,7 +83,7 @@ def install(app, gateway, identify, audit, deliver):
         if recipient not in gateway.queued:
             return error(-32001, "Unknown task.")
         store = app.state.store
-        args = [identity, actor.name, recipient, time.time() - 86400]
+        args = [identity, actor.entity, recipient, time.time() - 86400]
         condition = " WHERE id=? AND sender=? AND recipient=? AND created>=?"
         if method == "tasks/cancel":
             await audit(actor, request, "a2a_cancel_requested", recipient, actor.token_id, required=True)

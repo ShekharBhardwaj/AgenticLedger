@@ -13,8 +13,8 @@ The value overrides `upstream_url` under `[proxy]` in the
 
 | Framework | Style | Guide |
 |---|---|---|
-| Claude Code | base URL (+ OTel logs for the on-machine audit trail) | [claude-code.md](claude-code.md) |
-| Codex CLI | base URL or OTel | [codex-cli.md](codex-cli.md) |
+| Claude Code | base URL (+ OTel logs for the on-machine audit trail), tools through the tool gateway | [claude-code.md](claude-code.md) |
+| Codex CLI | base URL or OTel, tools through the tool gateway | [codex-cli.md](codex-cli.md) |
 | opencode | base URL | [opencode.md](opencode.md) |
 | OpenClaw | base URL (provider override) | [openclaw.md](openclaw.md) |
 | BMAD-METHOD | rides its host tool; personas auto-detected | [bmad.md](bmad.md) |

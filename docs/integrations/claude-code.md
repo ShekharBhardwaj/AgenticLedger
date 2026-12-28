@@ -101,6 +101,54 @@ Lens, Sessions, Reports and notifications work on the record as it is.
 Leave `telemetry_calls` off wherever the proxy is in the path, or every
 call is counted twice.
 
+## Tools through the ledger's tool gateway
+
+Claude Code can also reach its tool servers through the ledger. The
+ledger then decides each tool call by the agent's permissions and
+records it. Set the gateway up first with the
+[agent governance guide](../agent-governance.md), and issue the agent a
+credential.
+
+Point Claude Code at the gateway's address for the tool server, here
+one named `browser`, in an MCP configuration file:
+
+```json
+{
+  "mcpServers": {
+    "browser": {
+      "type": "http",
+      "url": "http://localhost:8000/agents/mcp/browser",
+      "headers": {
+        "Authorization": "Bearer <the agent credential>",
+        "x-agenticledger-session-id": "mission-71"
+      }
+    }
+  }
+}
+```
+
+```bash
+claude --mcp-config mcp.json -p "Open the status page and tell me what it says"
+```
+
+The `x-agenticledger-session-id` header is optional. With it, the tool
+calls land in the same session as the model calls that asked for them.
+
+Checked with Claude Code 2.1.339 and a real browser tool server:
+
+- **A refused call.** Claude Code tells the model "Access denied" and
+  does not try again. The session stays open and later calls work.
+- **A tool server that keeps a session.** Claude Code does not close
+  its session when it exits. The ledger closes it after the server's
+  `session_minutes` unused, or an operator closes it in the dashboard.
+- **A session that has ended.** Claude Code starts a new one by itself
+  and sends the call again, without telling the model. For a browser
+  that means a fresh, blank page. Keep `session_minutes` longer than
+  the longest pause you expect inside one task.
+- **The first request.** Claude Code first tries a newer protocol
+  version, gets a 400, and falls back. One 400 at the start of a
+  connection is normal.
+
 ## Loops and guardrails
 
 ```bash

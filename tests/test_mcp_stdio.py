@@ -31,7 +31,7 @@ def test_stdio_transport_answers_initialize_and_tools(tmp_path):
     assert len(lines) == 3
     assert by_id[1]["result"]["serverInfo"]["name"] == "agenticledger"
     tool_names = {t["name"] for t in by_id[2]["result"]["tools"]}
-    assert tool_names == {"list_sessions", "explain", "get_session", "search",
+    assert tool_names == {"list_sessions", "explain", "get_session", "search", "get_tool_calls",
                           "list_runs", "get_run_status"}
     # Empty fresh DB — list_sessions answers cleanly with no data
     assert by_id[3]["result"]["content"][0]["type"] == "text"
@@ -84,7 +84,7 @@ def test_serve_loop_in_process(tmp_path, monkeypatch, capsys):
     assert -32700 in anon_errors                # parse error answered
     assert -32601 in anon_errors                # wrong-shape body answered too
     assert by_id[1]["result"]["serverInfo"]["name"]
-    assert len(by_id[2]["result"]["tools"]) == 6
+    assert len(by_id[2]["result"]["tools"]) == 7
     assert by_id[3]["result"]                                  # tool ran on empty db
     # The transport survived every malformed input and exited cleanly on EOF.
 
