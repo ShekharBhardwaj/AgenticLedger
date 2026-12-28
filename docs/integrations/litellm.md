@@ -51,6 +51,14 @@ Nothing has to change on the LiteLLM side:
   labels it as an estimate. See
   [when no usage comes back](../pricing.md#when-no-usage-comes-back).
 
+- **Slow reasoning models.** The ledger waits 600 seconds while LiteLLM
+  sends nothing, then fails the call with HTTP 502. A call that is not
+  streamed sends nothing until the whole answer is ready, so a model that
+  thinks for longer needs a higher limit: set
+  `AGENTICLEDGER_UPSTREAM_TIMEOUT` (seconds) or `[proxy] upstream_timeout`,
+  and restart. LiteLLM has its own request timeout as well; the shorter
+  of the two wins.
+
 ## LiteLLM as a library
 
 ```python

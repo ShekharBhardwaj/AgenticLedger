@@ -62,6 +62,10 @@ Reads config from environment variables. The main ones (the README has the full 
                                       latency to the call; eventually consistent (default: off)
     AGENTICLEDGER_CAPTURE_QUEUE_MAX     Max queued captures before shedding load (default: 10000)
     AGENTICLEDGER_RELAY_MAX_BYTES       Max request and stream capture size (default: 33554432)
+    AGENTICLEDGER_UPSTREAM_TIMEOUT      Seconds the ledger waits while a model server sends nothing
+                                      (default: 600, from 1 to 86400). A call that keeps sending
+                                      data is never cut. Raise it for models that think for a long
+                                      time. Managed gateway routes keep their own 60 second limit.
     AGENTICLEDGER_STREAM_USAGE          on (default) | keep | off: ask for token usage on streamed
                                       chat and text completion calls that do not say either way. on keeps the extra
                                       usage event out of the client's stream; keep relays it (for
@@ -177,7 +181,14 @@ if __name__ == "__main__" and sys.argv[1:] and Path(sys.argv[0]).resolve() == Pa
 
 import uvicorn  # noqa: E402
 
-from ..config import OPEN_TO_NETWORK, apply_config, database_dsn, database_label
+from ..config import (
+    DEFAULT_UPSTREAM_TIMEOUT,
+    OPEN_TO_NETWORK,
+    apply_config,
+    database_dsn,
+    database_label,
+    parse_upstream_timeout,
+)
 from .alerts import AlertConfig
 from .auth import bind_is_local, secret_env
 from .cluster import serve
@@ -236,6 +247,17 @@ upstream_url  = _upstream_env or "https://api.openai.com"
 dsn          = database_dsn()
 host         = os.environ.get("AGENTICLEDGER_HOST", "").strip() or "127.0.0.1"
 port         = int(os.environ.get("AGENTICLEDGER_PORT", "8000"))
+
+_timeout_env = os.environ.get("AGENTICLEDGER_UPSTREAM_TIMEOUT", "").strip()
+_upstream_timeout = parse_upstream_timeout(_timeout_env) if _timeout_env else DEFAULT_UPSTREAM_TIMEOUT
+if _upstream_timeout is None:
+    # A ledger that will not start does not come back from a restart asked
+    # for in Settings, so a bad value is named and the default is used.
+    print(f"The upstream timeout ([proxy] upstream_timeout in the config file, or "
+          f"AGENTICLEDGER_UPSTREAM_TIMEOUT) is {_timeout_env!r}. It must be a number of "
+          f"seconds from 1 to 86400. Using the default, {DEFAULT_UPSTREAM_TIMEOUT:g}.",
+          file=sys.stderr)
+    _upstream_timeout = DEFAULT_UPSTREAM_TIMEOUT
 
 tenant = os.environ.get("AGENTICLEDGER_TENANT")
 if tenant is not None and os.environ.get("AGENTICLEDGER_TLS", "").lower() in ("1", "true", "auto"):
@@ -302,6 +324,7 @@ app = serve(
     capture_queue_max=int(os.environ.get("AGENTICLEDGER_CAPTURE_QUEUE_MAX", "10000")),
     relay_max_bytes=int(os.environ.get("AGENTICLEDGER_RELAY_MAX_BYTES", "33554432")),
     stream_usage=stream_usage_mode(os.environ.get("AGENTICLEDGER_STREAM_USAGE")),
+    upstream_timeout=_upstream_timeout,
     capture_level=os.environ.get("AGENTICLEDGER_CAPTURE_LEVEL", "full"),
     redactor=build_redactor(
         os.environ.get("AGENTICLEDGER_REDACT", ""),

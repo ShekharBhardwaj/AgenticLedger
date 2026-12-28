@@ -57,6 +57,28 @@ loaded_path: Optional[Path] = None
 # the ledger says it is listening on this machine only.
 OPEN_TO_NETWORK = "agenticledger config set proxy.host 0.0.0.0"
 
+DEFAULT_UPSTREAM_TIMEOUT = 600.0
+MAX_UPSTREAM_TIMEOUT = 86400.0
+UPSTREAM_TIMEOUT_RULE = "proxy.upstream_timeout must be a number of seconds from 1 to 86400"
+
+
+def parse_upstream_timeout(value) -> "float | None":
+    """The upstream timeout setting as seconds, or None when it is not a
+    number from 1 second to 24 hours."""
+    if isinstance(value, bool):
+        return None
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    return seconds if 1 <= seconds <= MAX_UPSTREAM_TIMEOUT else None
+
+
+def upstream_timeout_text(seconds: float) -> str:
+    """The value as written to the config file and shown in Settings."""
+    return str(int(seconds)) if seconds == int(seconds) else repr(seconds)
+
+
 # config key → environment variable. The env pipeline stays the single
 # source of truth; the file is just a friendlier way to fill it.
 _KEY_MAP: dict[str, dict[str, str]] = {
@@ -69,6 +91,7 @@ _KEY_MAP: dict[str, dict[str, str]] = {
         "telemetry_calls": "AGENTICLEDGER_TELEMETRY_CALLS",
         "relay_max_bytes": "AGENTICLEDGER_RELAY_MAX_BYTES",
         "stream_usage": "AGENTICLEDGER_STREAM_USAGE",
+        "upstream_timeout": "AGENTICLEDGER_UPSTREAM_TIMEOUT",
         "db": "AGENTICLEDGER_DSN",
         "completion_promise": "AGENTICLEDGER_COMPLETION_PROMISE",
     },
@@ -170,6 +193,7 @@ TEMPLATE = '''\
 # bedrock_gateway_url = "https://bedrock-gateway.company.example"   # Bedrock through your gateway, forwarded as sent
 # telemetry_calls = true     # record Claude Code's telemetry as calls when the proxy cannot be in the path
 # stream_usage = "off"       # "off": send streamed chat calls exactly as sent. "keep": ask for usage and relay the usage event too
+# upstream_timeout = 600    # seconds the ledger waits while a model server sends nothing; raise it for long reasoning calls
 # db = "sqlite:///agenticledger.db"         # or postgresql://...
 # completion_promise = "COMPLETE"           # lets loops declare victory
 
@@ -681,6 +705,13 @@ def set_value(dotted: str, value: Optional[str], path: Optional[str] = None) -> 
     resolve a different file. An existing ./agenticledger.toml is an
     explicit choice and keeps being edited in place."""
     section, key = _split_key(dotted)
+    if (section, key) == ("proxy", "upstream_timeout") and value is not None:
+        # Checked here so the command line and Settings share one rule, and
+        # written in one plain form the config file always reads back.
+        seconds = parse_upstream_timeout(value)
+        if seconds is None:
+            raise SystemExit(f"{UPSTREAM_TIMEOUT_RULE}, not {value!r}.")
+        value = upstream_timeout_text(seconds)
     target = Path(path).expanduser() if path else (
         find_config() or Path.home() / ".agenticledger" / "config.toml")
     target = target.resolve()
