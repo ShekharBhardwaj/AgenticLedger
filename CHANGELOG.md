@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Long calls
+
+- New setting: how long the ledger waits while a model server sends
+  nothing. `AGENTICLEDGER_UPSTREAM_TIMEOUT`, `[proxy] upstream_timeout`,
+  or Settings, in seconds. Before this the wait was fixed at 120 seconds,
+  which cut off reasoning calls that think for longer before answering.
+- The default is now 600 seconds, up from 120. A call that keeps sending
+  data was never cut and still is not. Connecting to a server is limited
+  to 120 seconds, or to the setting when it is lower. Managed gateway
+  routes keep their own limit of 60 seconds a call.
+- A call that fails because the server stayed silent says so in its
+  record, with the seconds waited and the setting to raise. A streamed
+  call that goes silent partway used to be recorded as the client
+  hanging up. Its record now names the silence too.
+- The value must be from 1 to 86400 seconds. Settings and
+  `agenticledger config set` refuse anything else. A bad value that
+  reaches startup another way is named on the error stream and the
+  default is used.
+
 ## [0.17.0] - 2026-12-23
 
 ### Breaking: a native ledger now listens on this machine only

@@ -70,6 +70,12 @@ from fastapi.responses import (
     StreamingResponse,
 )
 
+from ..config import (
+    DEFAULT_UPSTREAM_TIMEOUT,
+    UPSTREAM_TIMEOUT_RULE,
+    parse_upstream_timeout,
+    upstream_timeout_text,
+)
 from . import bulk_replay, comparisons, optimization, providers, regression, reviews
 from .agents import PREFIX as AGENT_PREFIX
 from .agents import AgentGateway
@@ -428,6 +434,13 @@ class _Broadcaster:
         self._clients -= dead
 
 
+def upstream_timeouts(seconds: float) -> httpx.Timeout:
+    """How long the ledger waits on a model server. The setting is the
+    longest stretch with no data arriving: a call that keeps sending is
+    never cut. Connecting keeps its own, shorter limit."""
+    return httpx.Timeout(seconds, connect=min(seconds, 120.0))
+
+
 def create_app(
     upstream_url: str,
     dsn: str,
@@ -436,6 +449,7 @@ def create_app(
     listen_host: Optional[str] = None,   # the address the server is bound to, when the launcher knows it
     telemetry_calls: bool = False,   # record Claude Code's api_request telemetry as calls
     stream_usage=True,   # on | keep | off: ask for usage on streamed chat calls that do not say either way
+    upstream_timeout: float = 600.0,   # seconds of silence from a model server before the ledger gives up
     budget_session: Optional[float] = None,
     budget_agent: Optional[float] = None,
     budget_daily: Optional[float] = None,
@@ -533,6 +547,10 @@ def create_app(
         raise ValueError("Retention interval must be finite and positive.")
     if type(relay_max_bytes) is not int or relay_max_bytes <= 0:
         raise ValueError("Relay byte limit must be positive.")
+    upstream_timeout = parse_upstream_timeout(upstream_timeout)
+    if upstream_timeout is None:
+        raise ValueError("Upstream timeout must be a number of seconds from 1 to 86400.")
+    _upstream_timeouts = upstream_timeouts(upstream_timeout)
     _retention_days = retention_days
     _retention_interval = retention_interval_seconds
     governance = Governance(governance_config, audit_enabled, budget_action)
@@ -633,7 +651,7 @@ def create_app(
         _loop_tracker.set_persistence(_persist_sig)
         app.state.client = httpx.AsyncClient(
             base_url=upstream_url,
-            timeout=httpx.Timeout(120.0),
+            timeout=_upstream_timeouts,
         )
         # Zero-config routing: with no explicit upstream, Anthropic-format
         # calls go to Anthropic while everything else keeps the OpenAI-format
@@ -641,14 +659,14 @@ def create_app(
         # client, so it always wins.
         app.state.client_anthropic = httpx.AsyncClient(
             base_url="https://api.anthropic.com",
-            timeout=httpx.Timeout(120.0),
+            timeout=_upstream_timeouts,
         ) if upstream_auto else None
         # Direct Bedrock capture: the ledger signs with its own credentials,
         # read from the standard AWS chain. No signer, no Bedrock client;
         # the guard below then refuses Bedrock calls with the fix named.
         app.state.bedrock_signer = BedrockSigner.from_environment()
         app.state.client_bedrock = httpx.AsyncClient(
-            base_url=app.state.bedrock_signer.endpoint, timeout=httpx.Timeout(120.0),
+            base_url=app.state.bedrock_signer.endpoint, timeout=_upstream_timeouts,
         ) if app.state.bedrock_signer else None
         # Gateway mode: the company fronts Bedrock with a gateway that does
         # its own authentication (Claude Code's CLAUDE_CODE_SKIP_BEDROCK_AUTH
@@ -656,10 +674,10 @@ def create_app(
         # them, headers included; the ledger signs nothing and needs no
         # AWS credentials. Found on user zero's company laptop.
         app.state.client_bedrock_gateway = httpx.AsyncClient(
-            base_url=bedrock_gateway_url.rstrip("/"), timeout=httpx.Timeout(120.0),
+            base_url=bedrock_gateway_url.rstrip("/"), timeout=_upstream_timeouts,
         ) if bedrock_gateway_url else None
         app.state.replay_clients = {
-            prov: httpx.AsyncClient(base_url=cfg["url"], timeout=httpx.Timeout(120.0))
+            prov: httpx.AsyncClient(base_url=cfg["url"], timeout=_upstream_timeouts)
             for prov, cfg in (replay_targets or {}).items()
         }
         app.state.leader = leader
@@ -755,6 +773,7 @@ def create_app(
     app.state.capture_truncated = 0
     stream_usage = stream_usage_mode(stream_usage)
     app.state.stream_usage = stream_usage
+    app.state.upstream_timeout = upstream_timeout
     app.state.capture_persisted = 0
     app.state.refusals = {}
     app.state.calls_stopped = None
@@ -2589,6 +2608,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                                 detail=f"{dotted} must be one of: {', '.join(choices)}")
         if text is not None and not text.strip():
             text = None
+        if dotted == "proxy.upstream_timeout" and text is not None and parse_upstream_timeout(text.strip()) is None:
+            raise HTTPException(status_code=400, detail=UPSTREAM_TIMEOUT_RULE)
         from ..config import _KEY_MAP
         env = _KEY_MAP[section][name]
         secret = _is_secret_key(dotted)
@@ -2763,6 +2784,16 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                       "upstream is configured, so each call goes to the "
                       "provider whose wire format it speaks.",
                 key="[proxy] upstream_url"),
+            row("Proxy", "upstream timeout", f"{upstream_timeout_text(upstream_timeout)} seconds",
+                "AGENTICLEDGER_UPSTREAM_TIMEOUT",
+                means="How long the ledger waits while a model server sends "
+                      "nothing. A call that keeps sending data is never cut, "
+                      "however long it runs. A call that stays silent longer "
+                      "than this fails, and its record says so. Raise it for "
+                      "models that think for a long time before answering. "
+                      "From 1 to 86400 seconds. Managed gateway routes keep "
+                      "their own limit of 60 seconds a call.",
+                key="[proxy] upstream_timeout"),
             row("Proxy", "database", masked_dsn(dsn), "AGENTICLEDGER_DSN",
                 means="Where the ledger is stored: a SQLite file or Postgres.",
                 key="[proxy] db"),
@@ -5176,6 +5207,13 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
     return app
 
 
+def _silence_hint(app) -> str:
+    waited = upstream_timeout_text(getattr(app.state, "upstream_timeout", DEFAULT_UPSTREAM_TIMEOUT))
+    return (f"The server sent nothing for {waited} seconds. If this model thinks "
+            f"for longer, raise the upstream timeout (Settings, or "
+            f"AGENTICLEDGER_UPSTREAM_TIMEOUT) and restart")
+
+
 async def _upstream_unreachable(
     request: Request,
     path: str,
@@ -5193,8 +5231,11 @@ async def _upstream_unreachable(
     The flight recorder records the attempt (#106): a 502 capture with the
     failure named, and the same story to the agent — never a bare 500 with
     no record."""
+    reason = f": {exc}" if str(exc).strip() else ""
     detail = (f"upstream_unreachable: {type(exc).__name__} on "
-              f"{request.method} /{path}: {exc}")[:300]
+              f"{request.method} /{path}{reason}")[:300]
+    if isinstance(exc, httpx.ReadTimeout):
+        detail = f"{detail}. {_silence_hint(request.app)}"
     handed_off = False
     if is_llm_call:
         with suppress(Exception):
@@ -5282,7 +5323,7 @@ async def _streaming_proxy(
     except Exception:
         canonical_req = None
 
-    def _build_job(raw: Optional[bytearray], completed: bool) -> _CaptureJob:
+    def _build_job(raw: Optional[bytearray], completed: bool, stalled: bool = False) -> _CaptureJob:
         latency_ms = (time.monotonic() - start) * 1000
         if raw is None:
             # The answer outgrew the capture limit and was not kept, so its
@@ -5301,7 +5342,10 @@ async def _streaming_proxy(
             stream_err = detect_stream_error(raw, path=path)
             if stream_err:
                 parts.append(f"stream_error: {stream_err}")
-            if not completed:
+            if stalled:
+                parts.append(f"partial: the server went silent mid-stream and the ledger "
+                             f"closed the call. {_silence_hint(request.app)}")
+            elif not completed:
                 parts.append("partial: client disconnected before stream completed")
             return _CaptureJob(
                 action_id, canonical_req, canonical_resp, 200,
@@ -5330,6 +5374,7 @@ async def _streaming_proxy(
     async def generator() -> AsyncIterator[bytes]:
         buffer = bytearray() if canonical_req is not None else None
         captured = False
+        stalled = False
         try:
             async for chunk in upstream.aiter_bytes():
                 if buffer is not None:
@@ -5363,6 +5408,11 @@ async def _streaming_proxy(
             else:
                 # Un-normalizable request: never captured, so never recorded.
                 release_reservation(reservation)
+        except httpx.ReadTimeout:
+            # The server stopped sending partway. The client's connection is
+            # cut, since the 200 is already out; the record says why.
+            stalled = True
+            raise
         finally:
             # Abnormal teardown — client disconnect or cancellation — means the
             # inline capture above never ran. Schedule it on a task instead of
@@ -5377,7 +5427,7 @@ async def _streaming_proxy(
                              and stream_finished(buffer))
                     _spawn_capture(
                         request.app, capture,
-                        _build_job(buffer, completed=whole), action_id,
+                        _build_job(buffer, completed=whole and not stalled, stalled=stalled), action_id,
                     )
                 except Exception:
                     _record_capture_drop(request.app, action_id)
@@ -5622,7 +5672,7 @@ def _retry_bedrock_signer(app) -> None:
         return
     app.state.bedrock_signer = signer
     app.state.client_bedrock = httpx.AsyncClient(
-        base_url=signer.endpoint, timeout=httpx.Timeout(120.0))
+        base_url=signer.endpoint, timeout=upstream_timeouts(getattr(app.state, "upstream_timeout", DEFAULT_UPSTREAM_TIMEOUT)))
     if getattr(app.state, "leader", None):
         app.state.client_bedrock.event_hooks["request"].append(app.state.leader.before_dispatch)
 
