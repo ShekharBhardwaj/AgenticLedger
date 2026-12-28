@@ -367,6 +367,8 @@ class LoopTracker:
         executions: list[dict] = []
         for tr in req.tool_results or []:
             call_id = tr.get("tool_call_id") or tr.get("tool_use_id")
+            if not isinstance(call_id, str):
+                continue   # a malformed id must not cost the call its place in the thread
             pending = thread.pending_tools.pop(call_id, None)
             if pending is None:
                 continue

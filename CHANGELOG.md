@@ -26,6 +26,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reaches startup another way is named on the error stream and the
   default is used.
 
+### System prompts
+
+- The system prompt of a call is now recorded in three more shapes that
+  used to leave it empty: sent as a list of text parts, sent under the
+  `developer` role that newer OpenAI models use, and placed inside the
+  `input` list of a Responses API call. Sessions, the call anatomy,
+  compare, export and the prompt-change check all read it.
+- Calls already recorded show their prompt too. Their messages always
+  held it, so the ledger reads it from there. The database is not
+  rewritten. An export of such a session now includes the prompt, so
+  its integrity tag differs from an export taken before.
+- Naming an agent from its prompt reads the same shapes, so a call is
+  named the same way when it arrives and when old records are looked
+  over again. Agents that send their prompt in one of the new shapes
+  may now get a name where they had none.
+- Replaying an OpenAI call on an Anthropic model carries a `developer`
+  prompt across. It used to be dropped. The replay's record states the
+  prompt that was sent.
+- The call anatomy shows a `developer` message as a system card.
+
+### Tool steps in the timeline
+
+- A tool step now shows its answer for OpenAI-style calls. The timeline
+  looked for the tool id under one name only, so the "output" box was
+  missing for every call that was not Anthropic-shaped. Existing traces show
+  their answers too; nothing is rewritten.
+- Tool answers sent through the OpenAI Responses API (`function_call_output`
+  items) are now recorded. Before, they were not saved as tool results, so
+  those traces had no tool steps. This applies to calls recorded from now on,
+  and only when the client resends the conversation with each call.
+- When a model server reuses one id for every tool call (for example
+  `call_0`), the timeline keeps each run with its own answer. Before, the
+  later runs disappeared.
+- A tool answer with a malformed id no longer costs that call its place in
+  the thread.
+
+### Pairing
+
+- "Pair a device" now gives the real reason when it fails. It used to
+  say "Pairing needs dashboard access on this server" for every
+  failure, including a ledger that had stopped answering.
+
 ## [0.17.0] - 2026-12-23
 
 ### Breaking: a native ledger now listens on this machine only

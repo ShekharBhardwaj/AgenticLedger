@@ -130,8 +130,10 @@ from .mcp import handle_mcp
 from .normalize import (
     CanonicalRequest,
     CanonicalResponse,
+    content_text,
     normalize_request,
     normalize_response,
+    system_text,
 )
 from .notify import Notifier, NotifyConfig
 from .oidc import OIDCClient, OIDCConfig, OIDCError, display_name, pkce_pair, signin_row
@@ -3146,8 +3148,10 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             messages=body.get("messages") or [], model_id=model,
             provider=provider or "", timestamp=start,
             tools=original.get("tools"),
-            system_prompt=sent_system if isinstance(sent_system, str)
-                          else original.get("system_prompt"),
+            system_prompt=(sent_system if isinstance(sent_system, str) and sent_system
+                           else content_text(sent_system)
+                           or system_text(body.get("messages"))
+                           or system_text(body.get("input")) or None),
             temperature=original.get("temperature"), max_tokens=original.get("max_tokens"),
         )
         new_id = str(uuid.uuid4())

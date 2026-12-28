@@ -5,7 +5,7 @@ import json
 import re
 from typing import Optional
 
-from ..normalize import CanonicalRequest, CanonicalResponse
+from ..normalize import CanonicalRequest, CanonicalResponse, system_text
 from .base import build_request, iter_sse_json, merge_usage, priced_response, sse_stream_error
 
 
@@ -198,13 +198,7 @@ class OpenAIProvider:
             messages = [{"role": "user", "content": p if isinstance(p, str) else json.dumps(p)}
                         for p in (prompt if isinstance(prompt, list) and all(isinstance(x, str) for x in prompt)
                                   else [prompt])]
-        system_prompt: Optional[str] = None
-        for msg in messages:
-            if isinstance(msg, dict) and msg.get("role") == "system":
-                content = msg.get("content", "")
-                if isinstance(content, str):
-                    system_prompt = content
-                break
+        system_prompt = system_text(messages)
         tools: Optional[list[dict]] = body.get("tools") or body.get("functions") or None
         return build_request(messages=messages, model=model, provider=self.name,
                              system_prompt=system_prompt, body=body, tools=tools)

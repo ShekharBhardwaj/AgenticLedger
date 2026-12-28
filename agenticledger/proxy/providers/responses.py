@@ -4,7 +4,7 @@ because that is the provider being billed."""
 
 from typing import Optional
 
-from ..normalize import CanonicalRequest, CanonicalResponse
+from ..normalize import CanonicalRequest, CanonicalResponse, content_text, system_text
 from .base import build_request, iter_sse_json, priced_response, sse_stream_error
 from .openai import openai_usage
 
@@ -57,8 +57,12 @@ class ResponsesProvider:
             messages = [{"role": "system", "content": instructions}] + messages
 
         tools: Optional[list[dict]] = body.get("tools") or None
+        # Instructions are the usual home; some clients put a system or
+        # developer message inside the input list instead.
+        system_prompt = (instructions if isinstance(instructions, str) and instructions
+                         else content_text(instructions) or system_text(messages))
         return build_request(messages=messages, model=model, provider=self.name,
-                             system_prompt=instructions, body=body,
+                             system_prompt=system_prompt, body=body,
                              max_tokens_key="max_output_tokens", tools=tools)
 
     def normalize_response(self, body: dict, latency_ms: float, model_id: str) -> CanonicalResponse:

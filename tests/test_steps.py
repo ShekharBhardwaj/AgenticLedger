@@ -190,3 +190,102 @@ def test_otlp_span_tree_arrives_whole(proxy):
     assert out["summary"]["placed_by_time"] == 0
     # the model call is still a call row, filed under the same session
     assert len(client.get("/session/conv-tree").json()) == 1
+
+
+def test_tool_output_is_found_under_either_id_name():
+    """Anthropic-shaped calls store the id as tool_use_id, OpenAI-shaped ones
+    as tool_call_id. The timeline must show the tool's answer for both."""
+    t = 1_700_000_000.0
+    for key in ("tool_use_id", "tool_call_id"):
+        calls = [
+            _call("c1", t, tool_calls=[{"id": "call_1", "name": "recall", "arguments": "{}"}]),
+            _call("c2", t + 3, tool_results=[{key: "call_1", "content": "the note"}]),
+        ]
+        execs = [{"tool_call_id": "call_1", "tool_name": "recall", "arguments": '{"query": "x"}',
+                  "issued_by_action_id": "c1", "resolved_by_action_id": "c2", "session_id": SESSION,
+                  "latency_ms": 10, "is_error": 0, "timestamp": t + 0.5}]
+        tool = next(s for s in build_steps(calls, [], execs)["steps"] if s["kind"] == "tool")
+        assert tool["output"] == "the note", key
+        assert tool["input"] == '{"query": "x"}'
+
+
+def test_tool_output_pairing_survives_odd_result_rows():
+    t = 1_700_000_000.0
+    calls = [
+        _call("c1", t, tool_calls=[{"id": "call_1", "name": "recall", "arguments": "{}"}]),
+        _call("c2", t + 3, tool_results=[
+            None, "text", {"content": "no id"}, {"tool_call_id": None, "content": "null id"},
+            {"tool_call_id": 7, "content": "number id"}, {"tool_call_id": "", "content": "empty id"},
+            {"tool_call_id": "call_1", "content": "first"}, {"tool_use_id": "call_1", "content": "second"},
+        ]),
+    ]
+    execs = [{"tool_call_id": "call_1", "tool_name": "recall", "arguments": "{}",
+              "issued_by_action_id": "c1", "resolved_by_action_id": "c2", "session_id": SESSION,
+              "latency_ms": 10, "is_error": 0, "timestamp": t + 0.5}]
+    tool = next(s for s in build_steps(calls, [], execs)["steps"] if s["kind"] == "tool")
+    assert tool["output"] == "first"
+
+
+def test_responses_api_tool_answers_are_recorded():
+    """The Responses API sends a tool's answer as a function_call_output item
+    in the input list, not as a role=tool message."""
+    from agenticledger.proxy.providers.base import extract_tool_results
+    from agenticledger.proxy.providers.responses import ResponsesProvider
+    items = [
+        {"role": "user", "content": "which day?"},
+        {"type": "function_call", "call_id": "call_9", "name": "recall", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "call_9", "output": "Thursday"},
+    ]
+    assert extract_tool_results(items) == [{"tool_call_id": "call_9", "content": "Thursday"}]
+    req = ResponsesProvider().normalize_request({"model": "m", "input": items}, "/v1/responses")
+    assert req.tool_results == [{"tool_call_id": "call_9", "content": "Thursday"}]
+    # chat and Anthropic shapes are unchanged
+    assert extract_tool_results([{"role": "tool", "tool_call_id": "a", "content": "x"}]) == [
+        {"tool_call_id": "a", "content": "x"}]
+    assert extract_tool_results([{"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "b", "content": "y"}]}]) == [
+        {"tool_use_id": "b", "content": "y"}]
+    assert extract_tool_results([{"role": "user", "content": "hi"}]) is None
+
+
+def test_a_reused_tool_id_keeps_both_runs_and_their_own_answers():
+    """Some OpenAI-compatible servers name every tool call call_0."""
+    t = 1_700_000_000.0
+    calls = [
+        _call("c1", t, tool_calls=[{"id": "call_0", "name": "recall", "arguments": "{}"}]),
+        _call("c2", t + 3, tool_results=[{"tool_call_id": "call_0", "content": "first answer"}],
+              tool_calls=[{"id": "call_0", "name": "save", "arguments": "{}"}]),
+        _call("c3", t + 6, tool_results=[{"tool_call_id": "call_0", "content": "second answer"}]),
+    ]
+    execs = [
+        {"tool_call_id": "call_0", "tool_name": "recall", "arguments": "{}", "issued_by_action_id": "c1",
+         "resolved_by_action_id": "c2", "session_id": SESSION, "latency_ms": 10, "is_error": 0,
+         "timestamp": t + 0.5},
+        {"tool_call_id": "call_0", "tool_name": "save", "arguments": "{}", "issued_by_action_id": "c2",
+         "resolved_by_action_id": "c3", "session_id": SESSION, "latency_ms": 10, "is_error": 0,
+         "timestamp": t + 3.5},
+    ]
+    tools = [s for s in build_steps(calls, [], execs)["steps"] if s["kind"] == "tool"]
+    assert [(s["name"], s["parent_id"], s["output"]) for s in tools] == [
+        ("recall", "c1", "first answer"), ("save", "c2", "second answer")]
+    assert len({s["id"] for s in tools}) == 2
+
+
+def test_a_malformed_tool_id_does_not_break_thread_tracking():
+    """A tool answer whose id is not text used to throw inside the pairing and
+    cost that call its thread, step and turn numbers."""
+    from agenticledger.proxy.loops import LoopTracker
+    from agenticledger.proxy.providers.responses import ResponsesProvider
+    provider, tracker = ResponsesProvider(), LoopTracker()
+    user = {"role": "user", "content": "q"}
+    issued = {"type": "function_call", "id": "fc_0", "call_id": "call_0", "name": "recall", "arguments": "{}"}
+    first = tracker.annotate(
+        "a0", provider.normalize_request({"model": "m", "input": [user]}, "/v1/responses"),
+        provider.normalize_response({"output": [issued], "usage": {}}, 1, "m"), {"session_id": "s"})
+    bad = {"type": "function_call_output", "call_id": {"x": 1}, "output": "o"}
+    good = {"type": "function_call_output", "call_id": "call_0", "output": "Thursday"}
+    second = tracker.annotate(
+        "a1", provider.normalize_request({"model": "m", "input": [user, issued, bad, good]}, "/v1/responses"),
+        provider.normalize_response({"output": [], "usage": {}}, 1, "m"), {"session_id": "s"})
+    assert second["thread_id"] == first["thread_id"] and second["step_index"] is not None
+    assert [e["tool_call_id"] for e in second["tool_executions"]] == ["call_0"]

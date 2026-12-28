@@ -32,6 +32,7 @@ import json
 from typing import Any, Optional
 
 from .evaluation import compare_responses, complete_response
+from .normalize import SYSTEM_ROLES
 
 
 class NotTranslatable(Exception):
@@ -201,7 +202,7 @@ def _openai_to_anthropic(record: dict[str, Any], model: str) -> tuple[str, dict[
 
     for msg in record.get("messages") or []:
         role = msg.get("role")
-        if role == "system":
+        if role in SYSTEM_ROLES:
             system_parts.append(_block_text(msg.get("content")))
             continue
         if role == "tool":

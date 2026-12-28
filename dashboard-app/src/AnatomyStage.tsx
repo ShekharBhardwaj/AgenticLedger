@@ -95,12 +95,17 @@ export function cardsFromCall(call: Call): Card[] {
   const cards: Card[] = [];
   if (call.system_prompt) cards.push({ id: "system", kind: "system", title: "system", body: call.system_prompt });
   const messages = Array.isArray(call.messages) ? call.messages as unknown[] : [];
+  // The prompt card already shows the first system or developer message
+  // that has text; any later one is its own card.
+  let folded = !call.system_prompt;
   messages.forEach((m, mi) => {
     if (!m || typeof m !== "object") return;
     const msg = m as Record<string, unknown>;
     const role = String(msg.role ?? "user");
-    if (role === "system") {
-      if (!call.system_prompt) cards.push({ id: `m${mi}`, kind: "system", title: "system", body: textOf(msg.content) });
+    if (role === "system" || role === "developer") {
+      const body = textOf(msg.content);
+      if (!folded && body) { folded = true; return; }
+      if (body) cards.push({ id: `m${mi}`, kind: "system", title: "system", body });
       return;
     }
     if (role === "tool") {
