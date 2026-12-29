@@ -46,8 +46,8 @@ date. Security fixes say so in their entry.
 
 ## Pinning
 
-Pin to a minor and take patches: `agentic-ledger~=0.17.0` on PyPI, or the
-`0.17` image tag family (use the current minor). Pinning to an exact patch is safe within the
+Pin to a minor and take patches: `agentic-ledger~=0.18.0` on PyPI, or the
+`0.18` image tag family (use the current minor). Pinning to an exact patch is safe within the
 window and leaves you one `--upgrade` away from a security fix.
 
 Storage is forward-compatible within the window: every schema change is

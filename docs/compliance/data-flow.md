@@ -69,6 +69,13 @@ relayed as the provider sent it.
    captured content (a session, a call, a search, the reports, an
    export, an MCP tool call) are audited actions.
 
+**Tool calls.** When the agent tool gateway is configured, an agent's
+tool call takes its own path: the agent presents its own credential at
+`/agents/mcp/{server}`, the ledger allows or refuses the call, passes an
+allowed call to the tool server you configured with the ledger's
+credential for that server, and writes an audit row and a record. A
+refused call goes nowhere. See [agent governance](../agent-governance.md).
+
 ## What is stored
 
 | Setting | What the store holds per call |

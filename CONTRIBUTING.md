@@ -29,8 +29,9 @@ python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 ```
 
-The `[dev]` extra pulls in `pytest`, `pytest-asyncio`, `pytest-cov`, `ruff`, and the
-`openai`/`anthropic` SDKs used by tests.
+The `[dev]` extra pulls in `pytest`, `pytest-asyncio`, `pytest-cov`, `ruff`, the
+`openai`/`anthropic` SDKs used by tests, and the policy library the tool gateway's
+rule tests need.
 
 ## Running the checks
 

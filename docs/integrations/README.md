@@ -6,10 +6,15 @@ gateway, set `AGENTICLEDGER_UPSTREAM_URL` on the proxy process and restart it.
 The value overrides `upstream_url` under `[proxy]` in the
 [configuration file](../../README.md#configuration).
 
-- **Base URL** — Route supported model requests through the ledger for
+- **Base URL**: route supported model requests through the ledger for
   prompt and tool capture, usage estimates, budgets and loop guards.
-- **OTLP** — Export trace metadata such as model, token counts and latency.
+- **OTLP**: export trace metadata such as model, token counts and latency.
   The ledger can record these spans without seeing the request bodies.
+
+- **Tool gateway**: point the agent's MCP client at
+  `/agents/mcp/{server}` with the agent's own credential. The ledger
+  allows or refuses each tool call and records it. It is built for any client that
+  speaks MCP over HTTP and has been checked with Claude Code and Codex CLI. See [agent governance](../agent-governance.md#connect-a-tool-client).
 
 | Framework | Style | Guide |
 |---|---|---|
