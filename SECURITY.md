@@ -43,6 +43,13 @@ Recommendations for any non-local deployment:
 - **Set `AGENTICLEDGER_API_KEY`.** This gates the dashboard, `/api/*`, `/session/*`,
   `/export/*`, `/ws`, and `/mcp` endpoints. The proxy path itself fails open so that
   observability never blocks your agent — so the proxy port must be network-restricted.
+- **Give each agent its own credential for tools.** The tool gateway at
+  `/agents/mcp/{server}` is off until configured. Each agent presents an
+  expiring credential of its own, or a signed token from an identity service
+  you name. The ledger's credential for a tool server comes from the
+  environment variable the configuration names and is never sent to an agent.
+  A call that is refused is not sent. See
+  [agent governance](docs/agent-governance.md).
 - **Secure the database.** Captured traffic is stored in SQLite or Postgres. Apply
   the same access controls, encryption-at-rest, and retention policy you would to any
   store of sensitive prompt data.
@@ -75,6 +82,6 @@ attestation the project does not hold.
 
 ## Scope
 
-In-scope: the proxy server, dashboard, API endpoints, MCP server, export, and the
+In-scope: the proxy server, the agent tool gateway, dashboard, API endpoints, MCP server, export, and the
 storage layer in this repository. Out-of-scope: vulnerabilities in upstream LLM
 providers, and misconfigurations of your own deployment environment.

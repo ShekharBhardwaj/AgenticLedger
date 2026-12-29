@@ -5,6 +5,9 @@ to review its model request before it reaches a provider. A grant permits
 one matching retry. It cannot issue a refund, raise a budget or override
 a denial.
 
+This page covers model requests. For which agent may call which tool, see
+[agent governance](agent-governance.md).
+
 ## Try a simulated request
 
 Start the local demo with `python scripts/replay_demo.py --port 8097`.
