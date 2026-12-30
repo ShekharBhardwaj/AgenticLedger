@@ -15,8 +15,11 @@ from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from starlette.datastructures import Headers
 
+from .agent_checks import PIN_MODES, SEARCH_TOOLS, Limits, Over, Pins, best_tools
+from .agent_openapi import Caller as ApiCall
 from .agent_policy import ACTIONS, Decision, Policy, attribute_types, names, typed
 from .agent_sessions import Full, Sessions
+from .agent_stdio import Pipe, Processes
 from .agent_tokens import TokenError, issuers, unverified
 from .agent_transport import (
     VERSION,
@@ -24,14 +27,17 @@ from .agent_transport import (
     DeliveryError,
     Destination,
     NotLocal,
+    Rejected,
     SessionLost,
+    Shared,
+    Withheld,
     local_networks,
     resolve,
 )
 from .auth import ROLE_ADMIN, Principal, hash_token
 from .inbox import Inbox
 from .mcp import _err, _ok
-from .tool_record import ISSUER, labels
+from .tool_record import ISSUER, REASONS, labels, recorded
 
 logger = logging.getLogger("agenticledger.agents")
 
@@ -40,6 +46,13 @@ _TOOL = re.compile(r"[a-zA-Z0-9_.-]{1,128}")
 PREFIX = "agla_"
 _PRIVATE = {"Cache-Control": "no-store"}
 _JTI = re.compile(r"[A-Za-z0-9._~-]{1,128}")
+# Versions the gateway speaks to its own callers. Tool servers may answer with older ones too.
+SERVED = (VERSION, "2025-11-25")
+# Between a server's ID and a tool's name, on the address that serves every server at once.
+JOIN = "__"
+# A server's own failure, inside an answer from the address that serves several.
+_FAILED = -32000
+_VERBS = {"tools": "call", "resources": "read", "prompts": "get"}
 _LISTS = ("tools", "resources", "prompts", "handoffs", "templates")
 _KINDS = {"tools": "tool", "resources": "resource", "prompts": "prompt"}
 _GRANTED = Decision(True, None, ("grants",))
@@ -107,6 +120,39 @@ def _names(raw):
     return set(raw)
 
 
+def _shared_name(server, name):
+    return server + JOIN + name
+
+
+def _shared_uri(server, uri):
+    # An underscore is not allowed in a URI's scheme, and strict clients would drop the whole list.
+    return server.replace("_", ".") + "+" + uri
+
+
+def _owner(servers, name, family):
+    """Which server a name from the shared address belongs to, and what that server calls it."""
+    if family == "resources":
+        server, _, item = name.partition("+")
+        server = server.replace(".", "_")
+        return (server, item) if server in servers else (None, name)
+    # The longest matching ID, so that "shop" and "shop__eu" can sit side by side.
+    server = max((s for s in servers if name.startswith(s + JOIN)), key=len, default=None)
+    return (server, name[len(server) + len(JOIN):]) if server else (None, name)
+
+
+def _shared_links(server, content):
+    """Resources a tool result points at, under the address the caller can read them from."""
+    out = []
+    for part in content:
+        if isinstance(part, dict) and part.get("type") == "resource_link" and isinstance(part.get("uri"), str):
+            part = {**part, "uri": _shared_uri(server, part["uri"])}
+        elif (isinstance(part, dict) and part.get("type") == "resource" and isinstance(part.get("resource"), dict)
+                and isinstance(part["resource"].get("uri"), str)):
+            part = {**part, "resource": {**part["resource"], "uri": _shared_uri(server, part["resource"]["uri"])}}
+        out.append(part)
+    return out
+
+
 def _named_call(body):
     """The tool call, resource read or prompt request a body asks for, if it is one."""
     method, params = body.get("method"), body.get("params")
@@ -145,7 +191,8 @@ class AgentGateway:
             config = {}
         if not isinstance(config, dict) or config.keys() - {
                 "servers", "identities", "preview_only", "a2a_url", "local_networks",
-                "roles", "attributes", "issuers", "policy_file", "policy_mode", "sessions_per_agent"}:
+                "roles", "attributes", "issuers", "policy_file", "policy_mode", "sessions_per_agent",
+                "pin_tools", "limits"}:
             raise ValueError("Invalid agents configuration.")
         self.roles = names(config.get("roles", []), "roles")
         self.attributes = attribute_types(config.get("attributes", {}))
@@ -160,12 +207,23 @@ class AgentGateway:
         self.preview = config.get("preview_only", False)
         if type(self.preview) is not bool:
             raise ValueError("preview_only must be a boolean.")
-        self.servers = {k: Destination.parse(v, networks=self.networks, server=True)
-                        for k, v in _table(config.get("servers", {})).items()}
+        pin, pins = config.get("pin_tools", "warn"), {}
+        servers = dict(_table(config.get("servers", {})))
+        for name, entry in servers.items():
+            if isinstance(entry, dict) and "pin_tools" in entry:
+                pins[name] = entry["pin_tools"]
+                servers[name] = {k: v for k, v in entry.items() if k != "pin_tools"}
+        if any(mode not in PIN_MODES for mode in (pin, *pins.values())):
+            raise ValueError('pin_tools is "off", "warn" or "block".')
+        self.pins = Pins(pin, pins)
+        self.servers = {k: Destination.parse(v, networks=self.networks, server=True) for k, v in servers.items()}
+        self.limits = Limits(config.get("limits", []), self.servers, _table(config.get("identities", {})))
         per_agent = config.get("sessions_per_agent", 8)
         if type(per_agent) is not int or not 1 <= per_agent <= 64:
             raise ValueError("sessions_per_agent must be a whole number from 1 to 64.")
         self.sessions = Sessions(per_agent)
+        self.processes = Processes()
+        self.connections = {}
         identities = _table(config.get("identities", {}))
         self.a2a_url = Destination.parse({"url": config["a2a_url"]}).url.rstrip("/") if "a2a_url" in config else None
         self.a2a_peers = set()
@@ -277,8 +335,9 @@ class AgentGateway:
 
     def server_rows(self):
         """What an operator needs to know about each tool server. No address and no key."""
-        return [dict(id=name, local=d.local, encrypted=d.encrypted, timeout_seconds=d.timeout,
-                     sessions=d.sessions, session_minutes=d.idle / 60 if d.sessions else None)
+        return [dict(id=name, transport=d.transport, local=d.local, encrypted=d.encrypted, timeout_seconds=d.timeout,
+                     sessions=d.sessions, session_minutes=d.idle / 60 if d.sessions else None,
+                     **({"operations": len(d.api.operations), "skipped": d.api.skipped} if d.api else {}))
                 for name, d in sorted(self.servers.items())]
 
     def policy(self, name):
@@ -296,10 +355,28 @@ class AgentGateway:
                 "differences": self.differences}
 
     async def close(self):
-        """Shutdown: end the sessions kept with tool servers."""
+        """Shutdown: end the sessions kept with tool servers, and the ones the gateway started."""
         await self.sessions.close()
+        await self.processes.close()
+        for shared in self.connections.values():
+            await shared.end()
+        self.connections.clear()
 
-    def install(self, app, require, audit, leader, recorder=None, run_stopped=None):
+    def wire(self, destination):
+        """The connections to a destination. A test puts its own transport in place."""
+        if self.transport is not None:
+            return self.transport
+        if destination.url not in self.connections:
+            self.connections[destination.url] = Shared()
+        return self.connections[destination.url]
+
+    def carrier(self, server, destination, owner, guard):
+        """What takes one call to a tool server or an inbox."""
+        if destination.command:
+            return Pipe(self.processes.take(server, owner, destination), guard)
+        return (ApiCall if destination.api else Delivery)(destination, guard, self.wire(destination))
+
+    def install(self, app, require, audit, leader, recorder=None, run_stopped=None, shield=None):
         def record(request, actor, server, kind, item, arguments, marks, ref=None):
             # The tool column is plain data that survives metadata-only capture.
             # A resource address may carry private path segments, so it is content instead.
@@ -425,8 +502,23 @@ class AgentGateway:
             return JSONResponse({"agents": [self.policy(name) for name in sorted(self.tools)],
                                  "servers": self.server_rows(), "policy": self.summary(),
                                  "sessions": self.sessions.rows(), "sessions_per_agent": self.sessions.per_agent,
+                                 "tool_changes": await self.pins.pending(app.state.store),
+                                 "pin_tools": self.pins.default, "limits": self.limits.rules,
                                  "credentials": credentials, "enabled": self.enabled,
                                  "preview_only": self.preview}, headers=_PRIVATE)
+
+        @app.post("/api/agents/tools/accept")
+        async def accept_tool(request: Request):
+            """An operator accepts a changed tool definition: exactly the one they were shown."""
+            actor = await admin(request)
+            data = await _body(request)
+            if data.keys() != {"server", "tool", "hash"} or not all(isinstance(v, str) for v in data.values()):
+                raise HTTPException(400, "Name the server, the tool and the hash of the definition you accept.")
+            await audit(actor, request, "agent_tool_accept", data["server"] + "/" + data["tool"][:256],
+                        "sha256=" + data["hash"][:64], required=True)
+            if not await self.pins.accept(app.state.store, data["server"], data["tool"], data["hash"]):
+                raise HTTPException(409, "That definition is not waiting any more. Look at it again.")
+            return JSONResponse({"accepted": True}, headers=_PRIVATE)
 
         @app.post("/api/agents/{name}/preview")
         async def preview(request: Request, name: str):
@@ -505,7 +597,7 @@ class AgentGateway:
                 raise HTTPException(403, "Agent dispatch stopped.")
 
         async def dispatch(request, actor, kind, target, destination, operation, row=None, run_id=None,
-                           decision=None, session=None):
+                           decision=None, session=None, notes=None):
             generation = app.state.stop_generation
             if app.state.calls_stopped:
                 await audit(actor, request, "agent_stopped", target, actor.ref())
@@ -529,7 +621,7 @@ class AgentGateway:
 
             async def send():
                 if session is None:
-                    delivery = Delivery(destination, guard, self.transport)
+                    delivery = self.carrier(target.partition("/")[0], destination, actor.entity or actor.name, guard)
                     async with delivery.client:
                         await delivery.confine(self.resolve, self.networks)
                         value = await operation(delivery)
@@ -575,6 +667,17 @@ class AgentGateway:
                 if session:
                     await self.sessions.end(session, "not_local", tell=False)
                 raise HTTPException(502, "Nothing was sent. The local destination is not at a local address.") from None
+            except Withheld:
+                await audit(actor, request, "agent_delivered", target, actor.ref())
+                if row:
+                    await row.close("tool_error", "withheld")
+                raise
+            except Rejected:
+                # A confirmed answer: the tool server read the call and did not run it.
+                await audit(actor, request, "agent_tool_error", target, actor.ref())
+                if row:
+                    await row.close("tool_error", "rejected_arguments")
+                raise
             except (DeliveryError, httpx.HTTPError, asyncio.TimeoutError, ValueError, RecursionError):
                 await audit(actor, request, "agent_delivery_failed", target, actor.ref())
                 if row:
@@ -583,7 +686,7 @@ class AgentGateway:
             failed = bool(result and result.get("isError"))
             await audit(actor, request, "agent_tool_error" if failed else "agent_delivered", target, actor.ref())
             if row:
-                await row.close("tool_error" if failed else "delivered", None, result)
+                await row.close("tool_error" if failed else "delivered", (notes or {}).get("reason"), result)
             return result
 
         @app.post("/agents/handoff/{recipient}")
@@ -659,6 +762,245 @@ class AgentGateway:
             await self.inbox.ack(app.state.store, actor.name, ref, lease)
             return {"acknowledged": True}
 
+        async def server_denied(request, actor, server, body=None):
+            """No access to a tool server at all. Written down, with the call that was attempted if there is one."""
+            await audit(actor, request, "agent_server_denied", server if _ID.fullmatch(server) else None, actor.ref())
+            if not _ID.fullmatch(server):
+                return
+            # Best effort: say what was attempted. The refusal does not depend on it.
+            with suppress(HTTPException, ValueError):
+                attempt = _named_call(await _body(request) if body is None else body)
+                if attempt and recorder:
+                    row = record(request, actor, server, *attempt, labels(request.headers))
+                    row.decided(_NOT_GRANTED if self.mode != "enforce" else Decision(False, "not_granted"))
+                    await row.refuse("denied", "no_server_access")
+                if attempt and self.mode == "log_only" and server in self.servers:
+                    kind, item, arguments = attempt
+                    await differs(request, actor, server, _NOT_GRANTED,
+                                  self.rules.decide(actor, kind, server, item, arguments))
+
+        async def message(request):
+            """One JSON-RPC request from a caller: its body, or the finished answer to something else."""
+            if request.headers.get("mcp-protocol-version", VERSION) not in SERVED:
+                raise HTTPException(400, "Unsupported protocol version.")
+            body = await _body(request)
+            if (body.get("jsonrpc") != "2.0" or not isinstance(body.get("params", {}), dict)
+                    or not isinstance(body.get("method"), str)):
+                return None, JSONResponse(_err(None, -32600, "Invalid request"), status_code=400)
+            if body["method"].startswith("notifications/") and "id" not in body:
+                return None, Response(status_code=202)
+            if type(body.get("id")) not in (str, int):
+                return None, JSONResponse(_err(None, -32600, "A request ID is required"), status_code=400)
+            return body, None
+
+        def greeting(body, capabilities, **more):
+            asked = body.get("params", {}).get("protocolVersion")
+            return _ok(body["id"], {"protocolVersion": asked if asked in SERVED else VERSION,
+                                    "capabilities": capabilities,
+                                    "serverInfo": {"name": "agenticledger", "version": "1"}, **more})
+
+        async def open_session(request, actor, server):
+            """A session of the gateway's own, with one at the tool server behind it."""
+            if app.state.calls_stopped:
+                raise HTTPException(403, "Operator stop is active.")
+            try:
+                session = self.sessions.start(actor, server, self.servers[server],
+                                              self.wire(self.servers[server]))
+            except Full:
+                await audit(actor, request, "agent_session_refused", server, " ".join(filter(None, [
+                    actor.ref(), "reason=limit"])))
+                raise HTTPException(429, "Too many open sessions. Close one, then start again.") from None
+            try:
+                await audit(actor, request, "agent_session_open", server, " ".join(filter(None, [
+                    actor.ref(), "session=" + session.ref])), required=True)
+            except BaseException:
+                self.sessions.open.pop(session.id, None)
+                raise
+            self.sessions.watch(sessions_due)
+            return session
+
+        def offered(actor, server, grants):
+            """What a caller may use on a server, and the resource templates it may expand there."""
+            capabilities = {k: {} for k, values in grants.items() if values}
+            templates = self.templates.get(actor.identity, {}).get(server, {})
+            if templates:
+                capabilities["completions"] = {}
+            return capabilities, templates
+
+        async def pinned(request, actor, server, definitions, result):
+            """A fresh tool list, compared with the definitions already accepted."""
+            holds = self.pins.mode(server) == "block"
+            try:
+                waiting, news = await self.pins.check(app.state.store, server, definitions)
+            except Exception:
+                logger.warning("Tool definitions of %s could not be compared", server, exc_info=True)
+                if holds:
+                    raise HTTPException(503, "The tool definitions could not be checked.") from None
+                return result
+            for tool, action, reason in news:
+                await audit(actor, request, action, server + "/" + tool[:256], reason and "reason=" + reason)
+            return {"tools": [t for t in result["tools"] if t["name"] not in waiting]} if holds else result
+
+        async def tool_checks(request, actor, server, item, arguments, target, row, marks):
+            """What can still stop a permitted tool call, or answer it without sending it."""
+            agent = actor.entity or actor.name
+            if held := await self.pins.holds(app.state.store, server, item):
+                await audit(actor, request, "agent_tool_denied", target, actor.ref(Decision(False, held)))
+                if row:
+                    await row.refuse("denied", held)
+                return _err(None, -32003, "This tool has changed and waits for an operator to accept it."
+                            if held == "tool_changed" else
+                            "This tool's definition has not been checked yet. List the tools, then call it again.")
+            kinds = shield.arguments(arguments) if shield else []
+            if kinds:
+                refused = shield.mode == "enforce"
+                await audit(actor, request, "agent_guardrail", target,
+                            f"arguments {'refused' if refused else 'found'} {','.join(kinds)}")
+                if refused:
+                    if row:
+                        row.hide(shield.masked(arguments, free=True))
+                        await row.refuse("denied", "sensitive_arguments")
+                    return _ok(None, {"isError": True, "content": [{"type": "text", "text": (
+                        f"Not sent. The arguments hold {', '.join(kinds)}, which may not be sent to a tool.")}]})
+            source = request.headers.get("x-agenticledger-rehearse")
+            if source is not None and not app.state.calls_stopped:
+                found = recorder and await recorded(app.state.store, source, marks["session_id"], agent, actor.issuer,
+                                                    server, item, arguments, recorder)
+                await audit(actor, request, "agent_rehearsed", target, actor.ref())
+                if row:
+                    await row.answered(found)
+                return _ok(None, found or {"content": [{"type": "text", "text": REASONS["no_recording"]}],
+                                           "isError": True})
+            try:
+                await self.limits.take(app.state.store, agent, server, item, arguments)
+            except Over as over:
+                await audit(actor, request, "agent_tool_limited", target, " ".join(filter(None, [
+                    actor.ref(), "reason=" + over.reason])))
+                if row:
+                    await row.refuse("denied", over.reason)
+                # A result, so that the model itself reads it and stops trying.
+                return _ok(None, {"isError": True, "content": [{"type": "text", "text": (
+                    f"Not sent. The limit is {over.text}. It starts again in {over.seconds} seconds.")}]})
+            except Exception:
+                logger.warning("A tool limit could not be checked", exc_info=True)
+                if row:
+                    await row.refuse("failed", "limit_unavailable")
+                raise HTTPException(503, REASONS["limit_unavailable"]) from None
+            return None
+
+        async def answer(request, actor, server, grants, body, session=None, opener=None):
+            """One request for one tool server: decided, audited, recorded and delivered. Returns the JSON-RPC answer.
+
+            Both addresses come through here, so a call is treated the same whichever one it used.
+            """
+            ref, method, params = body["id"], body["method"], body.get("params", {})
+            capabilities, templates = offered(actor, server, grants)
+            if method == "resources/templates/list" and "resources" in capabilities:
+                return _ok(ref, {"resourceTemplates": [{"name": key, "uriTemplate": key} for key in sorted(templates)]})
+            if method == "completion/complete" and templates:
+                resource, arg = params.get("ref"), params.get("argument")
+                if (not isinstance(resource, dict) or resource.get("type") != "ref/resource"
+                        or not isinstance(resource.get("uri"), str) or not isinstance(arg, dict)
+                        or arg.get("name") != "id" or not isinstance(arg.get("value"), str)):
+                    return _err(ref, -32602, "Expected a resource template and id prefix.")
+                allowed = templates.get(resource["uri"])
+                if allowed is None:
+                    return _err(ref, -32003, "Access denied.")
+                matches = [v for v in allowed if v.startswith(arg["value"])]
+                return _ok(ref, {"completion": {"values": matches[:100], "total": len(matches),
+                                                "hasMore": len(matches) > 100}})
+            family = method.partition("/")[0]
+            if family not in _VERBS or family not in capabilities or method not in (
+                    family + "/list", family + "/" + _VERBS[family]):
+                return _err(ref, -32601, "Unsupported method")
+            item, target, kind, row, decision = None, server, "discover", None, None
+            arguments = params.get("arguments", {})
+            try:
+                marks = labels(request.headers)
+            except ValueError as header:
+                raise HTTPException(400, f"{header} must be at most 256 printable characters.") from None
+            if method != family + "/list":
+                item = params.get("uri" if family == "resources" else "name")
+                if (not isinstance(item, str) or not item or not isinstance(arguments, dict)
+                        or (family == "prompts" and not all(isinstance(v, str) for v in arguments.values()))):
+                    return _err(ref, -32602, "Invalid MCP parameters.")
+                kind = family[:-1]
+                # Resource URIs may contain sensitive path segments. Keep them out of the audit trail.
+                target = server + "/" + item if family != "resources" and _TOOL.fullmatch(item) else server
+                row = record(request, actor, server, kind, item, arguments, marks, ref)
+                if row and session:
+                    # A call refused inside a session still names the session it was made in.
+                    row.within(session.ref)
+                decision, would = self.decide(actor, kind, server, item, arguments)
+                if row:
+                    row.decided(decision)
+                await differs(request, actor, target, decision, would)
+                if not decision.allowed:
+                    # The caller is never told which rule refused it, so it cannot probe the policy.
+                    await audit(actor, request, "agent_" + kind + "_denied", target, actor.ref(decision))
+                    if row:
+                        await row.refuse("denied", decision.reason)
+                    return _err(ref, -32003, "Access denied.")
+                if kind != "tool" and "x-agenticledger-rehearse" in request.headers:
+                    # Only tool calls can be rehearsed. A rehearsal still sends nothing.
+                    await audit(actor, request, "agent_rehearsed", target, actor.ref())
+                    if row:
+                        await row.answered(None)
+                    return _err(ref, _FAILED, "Nothing was sent. A rehearsal only answers tool calls.")
+                if kind == "tool":
+                    refusal = await tool_checks(request, actor, server, item, arguments, target, row, marks)
+                    if refusal is not None:
+                        return dict(refusal, id=ref)
+            if self.servers[server].sessions and session is None:
+                if opener is None:
+                    # Unknown, ended, or another caller's. The answer is the same, so an ID cannot be probed.
+                    await audit(actor, request, "agent_session_refused", target, " ".join(filter(None, [
+                        actor.ref(), "reason=no_such_session"])))
+                    if row:
+                        await row.refuse("failed", "session_ended")
+                    raise HTTPException(404, "The session has ended. Start a new one.")
+                try:
+                    session = await opener()
+                except HTTPException as error:
+                    if row:
+                        await row.refuse(*{404: ("failed", "session_ended"), 429: ("failed", "session_limit")}.get(
+                            error.status_code, ("stopped", "operator_stop")))
+                    raise
+                if row:
+                    row.within(session.ref)
+            listed, notes = [], {}
+
+            async def operation(delivery):
+                once = delivery.within if session else delivery.mcp
+                value = await once(grants[family], item, arguments, family)
+                listed.extend(delivery.definitions)
+                return value if item is None or shield is None else await looked_over(value)
+
+            async def looked_over(value):
+                """The answer after the guardrails: as it came, masked, or withheld. The record keeps the same."""
+                passed, kinds, withheld = shield.result(value)
+                if kinds:
+                    what = "withheld" if withheld else "masked" if passed is not value else "found"
+                    await audit(actor, request, "agent_guardrail", target, f"{what} {','.join(kinds)}")
+                    if what != "found":
+                        notes["reason"] = what
+                if not withheld:
+                    return passed
+                if family != "tools":
+                    raise Withheld
+                return {"content": [{"type": "text", "text": REASONS["withheld"]}], "isError": True}
+
+            try:
+                result = await dispatch(request, actor, kind, target, self.servers[server], operation,
+                                        row, marks["run_id"], decision, session, notes)
+            except Rejected as refusal:
+                return _err(ref, -32602, refusal.message or "The tool server refused the arguments.")
+            except Withheld:
+                return _err(ref, _FAILED, REASONS["withheld"])
+            if method == "tools/list" and self.pins.mode(server) != "off":
+                result = await pinned(request, actor, server, listed, result)
+            return _ok(ref, result)
+
         @app.get("/agents/mcp/{server}")
         async def no_stream(server: str):
             keeps = server in self.servers and self.servers[server].sessions
@@ -679,128 +1021,187 @@ class AgentGateway:
             actor = await identify(request)
             grants = self.reach(actor, server)
             if not any(grants.values()):
-                await audit(actor, request, "agent_server_denied", server if _ID.fullmatch(server) else None,
-                            actor.ref())
-                if _ID.fullmatch(server):
-                    # Best effort: say what was attempted. The refusal does not depend on it.
-                    with suppress(HTTPException, ValueError):
-                        attempt = _named_call(await _body(request))
-                        if attempt and recorder:
-                            row = record(request, actor, server, *attempt, labels(request.headers))
-                            row.decided(_NOT_GRANTED if self.mode != "enforce" else Decision(False, "not_granted"))
-                            await row.refuse("denied", "no_server_access")
-                        if attempt and self.mode == "log_only" and server in self.servers:
-                            kind, item, arguments = attempt
-                            await differs(request, actor, server, _NOT_GRANTED,
-                                          self.rules.decide(actor, kind, server, item, arguments))
+                await server_denied(request, actor, server)
                 raise HTTPException(403, "No access to that MCP server.")
-            if request.headers.get("mcp-protocol-version", VERSION) != VERSION:
-                raise HTTPException(400, "Unsupported protocol version.")
-            body = await _body(request)
-            ref, method, params = body.get("id"), body.get("method"), body.get("params", {})
-            if body.get("jsonrpc") != "2.0" or not isinstance(params, dict) or not isinstance(method, str):
-                return JSONResponse(_err(None, -32600, "Invalid request"), status_code=400)
-            if method.startswith("notifications/") and "id" not in body:
-                return Response(status_code=202)
-            if type(ref) not in (str, int):
-                return JSONResponse(_err(None, -32600, "A request ID is required"), status_code=400)
-            capabilities = {k: {} for k, values in grants.items() if values}
-            templates = self.templates.get(actor.identity, {}).get(server, {})
-            if templates:
-                capabilities["completions"] = {}
+            body, done = await message(request)
+            if done:
+                return done
             keeps, session = self.servers[server].sessions, None
-            if method == "initialize":
-                hello = _ok(ref, {"protocolVersion": VERSION, "capabilities": capabilities,
-                                  "serverInfo": {"name": "agenticledger", "version": "1"}})
+            if body["method"] == "initialize":
+                hello = greeting(body, offered(actor, server, grants)[0])
                 if not keeps:
                     return JSONResponse(hello)
                 # The client gets a session ID of the gateway's own. The tool server's ID never leaves the
                 # gateway, and this one is never sent to the tool server.
-                if app.state.calls_stopped:
-                    raise HTTPException(403, "Operator stop is active.")
-                try:
-                    session = self.sessions.start(actor, server, self.servers[server], self.transport)
-                except Full:
-                    await audit(actor, request, "agent_session_refused", server, " ".join(filter(None, [
-                        actor.ref(), "reason=limit"])))
-                    raise HTTPException(429, "Too many open sessions. Close one, then start again.") from None
-                try:
-                    await audit(actor, request, "agent_session_open", server, " ".join(filter(None, [
-                        actor.ref(), "session=" + session.ref])), required=True)
-                except BaseException:
-                    self.sessions.open.pop(session.id, None)
-                    raise
-                self.sessions.watch(sessions_due)
+                session = await open_session(request, actor, server)
                 return JSONResponse(hello, headers={**_PRIVATE, "Mcp-Session-Id": session.id})
             if keeps:
                 presented = request.headers.get("mcp-session-id")
                 session = self.sessions.find(actor, server, presented)
-                if session is None and presented is None and method != "ping":
+                if session is None and presented is None and body["method"] != "ping":
                     raise HTTPException(400, "This server keeps sessions. Send initialize first, then send the "
                                              "Mcp-Session-Id it returns with every request.")
+            if body["method"] == "ping":
+                return JSONResponse(_ok(body["id"], {}))
+            return JSONResponse(await answer(request, actor, server, grants, body, session), headers=_PRIVATE)
+
+        # Every tool server the caller may use, at one address.
+
+        @app.get("/agents/mcp")
+        async def no_shared_stream():
+            return Response(status_code=405, headers={"Allow": "POST, DELETE"})
+
+        @app.delete("/agents/mcp")
+        async def end_shared_session(request: Request):
+            actor = await identify(request)
+            front = self.sessions.front(actor, request.headers.get("mcp-session-id"))
+            if front is None:
+                raise HTTPException(404, "No such session.")
+            await self.sessions.end_front(front, "client", request=request)
+            return Response(status_code=204)
+
+        @app.post("/agents/mcp")
+        async def shared(request: Request):
+            actor = await identify(request)
+            reached = {server: grants for server in sorted(self.servers)
+                       if any((grants := self.reach(actor, server)).values())}
+            if not reached:
+                await audit(actor, request, "agent_server_denied", None, actor.ref())
+                raise HTTPException(403, "No access to any MCP server.")
+            body, done = await message(request)
+            if done:
+                return done
+            searching = request.headers.get("x-agenticledger-tools", "").lower() == "search"
+            ref, method, params = body["id"], body["method"], body.get("params", {})
+            presented = request.headers.get("mcp-session-id")
+            if method == "initialize":
+                capabilities = {}
+                for server, grants in reached.items():
+                    capabilities |= offered(actor, server, grants)[0]
+                hello = greeting(body, capabilities, instructions=(
+                    f"Tools and prompts are named server{JOIN}name. The servers here are: {', '.join(reached)}."))
+                if not any(self.servers[server].sessions for server in reached):
+                    return JSONResponse(hello, headers=_PRIVATE)
+                if app.state.calls_stopped:
+                    raise HTTPException(403, "Operator stop is active.")
+                # One ID for the caller. A session with each server that keeps one is opened when it is first used.
+                front = await self.sessions.start_front(actor)
+                return JSONResponse(hello, headers={**_PRIVATE, "Mcp-Session-Id": front.id})
+            front = self.sessions.front(actor, presented)
+            if front is None and presented is not None:
+                raise HTTPException(404, "The session has ended. Start a new one.")
             if method == "ping":
                 return JSONResponse(_ok(ref, {}))
-            if method == "resources/templates/list" and "resources" in capabilities:
-                entries = [{"name": key, "uriTemplate": key} for key in sorted(templates)]
-                return JSONResponse(_ok(ref, {"resourceTemplates": entries}), headers=_PRIVATE)
-            if method == "completion/complete" and templates:
-                resource, arg = params.get("ref"), params.get("argument")
-                if (not isinstance(resource, dict) or resource.get("type") != "ref/resource"
-                        or not isinstance(resource.get("uri"), str) or not isinstance(arg, dict)
-                        or arg.get("name") != "id" or not isinstance(arg.get("value"), str)):
-                    return JSONResponse(_err(ref, -32602, "Expected a resource template and id prefix."))
-                allowed = templates.get(resource["uri"])
-                if allowed is None:
-                    return JSONResponse(_err(ref, -32003, "Access denied."), headers=_PRIVATE)
-                matches = [v for v in allowed if v.startswith(arg["value"])]
-                return JSONResponse(_ok(ref, {"completion": {"values": matches[:100], "total": len(matches),
-                                                          "hasMore": len(matches) > 100}}), headers=_PRIVATE)
-            family = method.partition("/")[0]
-            verbs = {"tools": "call", "resources": "read", "prompts": "get"}
-            if family not in capabilities or method not in (family + "/list", family + "/" + verbs[family]):
-                return JSONResponse(_err(ref, -32601, "Unsupported method"))
-            item, target, kind, row, decision = None, server, "discover", None, None
-            arguments = params.get("arguments", {})
-            try:
-                marks = labels(request.headers)
-            except ValueError as header:
-                raise HTTPException(400, f"{header} must be at most 256 printable characters.") from None
-            if method != family + "/list":
-                item = params.get("uri" if family == "resources" else "name")
-                if (not isinstance(item, str) or not item or not isinstance(arguments, dict)
-                        or (family == "prompts" and not all(isinstance(v, str) for v in arguments.values()))):
-                    return JSONResponse(_err(ref, -32602, "Invalid MCP parameters."))
-                kind = family[:-1]
-                # Resource URIs may contain sensitive path segments. Keep them out of the audit trail.
-                target = server + "/" + item if family != "resources" and _TOOL.fullmatch(item) else server
-                row = record(request, actor, server, kind, item, arguments, marks, ref)
-                if row and session:
-                    # A call refused inside a session still names the session it was made in.
-                    row.within(session.ref)
-                decision, would = self.decide(actor, kind, server, item, arguments)
-                if row:
-                    row.decided(decision)
-                await differs(request, actor, target, decision, would)
-                if not decision.allowed:
-                    # The caller is never told which rule refused it, so it cannot probe the policy.
-                    await audit(actor, request, "agent_" + kind + "_denied", target, actor.ref(decision))
-                    if row:
-                        await row.refuse("denied", decision.reason)
-                    return JSONResponse(_err(ref, -32003, "Access denied."), headers=_PRIVATE)
-            if keeps and session is None:
-                # Unknown, ended, or another caller's. The answer is the same, so an ID cannot be probed.
-                await audit(actor, request, "agent_session_refused", target, " ".join(filter(None, [
-                    actor.ref(), "reason=no_such_session"])))
-                if row:
-                    await row.refuse("failed", "session_ended")
-                raise HTTPException(404, "The session has ended. Start a new one.")
-            if session:
-                operation = lambda delivery: delivery.within(grants[family], item, arguments, family)  # noqa: E731
+
+            async def at(server, inner):
+                """The answer from one server. Its own failure is an answer too, not the end of the connection."""
+                session = opener = None
+                if self.servers[server].sessions:
+                    if front is None:
+                        raise HTTPException(400, "A server here keeps sessions. Send initialize first, then send the "
+                                                 "Mcp-Session-Id it returns with every request.")
+                    session = front.inner.get(server)
+                    opener = lambda: front.opened(server, lambda: open_session(request, actor, server))  # noqa: E731
+                try:
+                    return await answer(request, actor, server, reached[server], inner, session, opener)
+                except HTTPException as error:
+                    kept = front.inner.get(server) if front else None
+                    if error.status_code == 404 and kept is not None:
+                        # What the session held is gone. The next call opens a new one.
+                        if kept is session or kept.closed:
+                            del front.inner[server]
+                        return _err(ref, _FAILED, f"The session with {server} had ended, so anything it held is gone "
+                                                  "and nothing was run. Call again to start a new one.")
+                    if error.status_code in (429, 502) or (error.status_code == 503 and method.endswith("/list")):
+                        return _err(ref, _FAILED, f"{server}: {error.detail}")
+                    raise
+
+            async def listing(method):
+                """What every server offers, under names that lead back to it."""
+                family = method.partition("/")[0]
+                asked = [s for s, grants in reached.items() if grants[family]]
+                if not asked:
+                    return _err(ref, -32601, "Unsupported method")
+                answers = await asyncio.gather(*(at(server, dict(body, method=method, params={})) for server in asked),
+                                               return_exceptions=True)
+                for one in answers:
+                    if isinstance(one, BaseException):
+                        raise one
+                key, entries, missing = "resourceTemplates" if "templates" in method else family, [], []
+                for server, one in zip(asked, answers, strict=True):
+                    if "error" in one:
+                        missing.append(server)
+                        continue
+                    for entry in one["result"][key]:
+                        if key == "resourceTemplates":
+                            entry = dict(entry, name=_shared_uri(server, entry["name"]),
+                                         uriTemplate=_shared_uri(server, entry["uriTemplate"]))
+                        elif key == "resources":
+                            entry = dict(entry, uri=_shared_uri(server, entry["uri"]))
+                        else:
+                            name = _shared_name(server, entry["name"])
+                            if _owner(self.servers, name, family) != (server, entry["name"]):
+                                continue    # A call by this name would reach another server, so it is not offered.
+                            entry = dict(entry, name=name)
+                        entries.append(entry)
+                result = {key: entries}
+                if missing:
+                    # Said out loud: a shorter list must not pass for the whole one.
+                    result["_meta"] = {"agenticledger/unavailable": missing}
+                return _ok(ref, result)
+
+            if searching and method in ("tools/list", "tools/call") and any(g["tools"] for g in reached.values()):
+                # The whole catalog would fill the model's context. Two tools stand in for it.
+                if method == "tools/list":
+                    return JSONResponse(_ok(ref, {"tools": SEARCH_TOOLS}), headers=_PRIVATE)
+                given = params.get("arguments", {})
+                if params.get("name") == "find_tools":
+                    query, limit = (given.get("query"), given.get("limit", 5)) if isinstance(given, dict) else (None, 5)
+                    if not isinstance(query, str) or not 0 < len(query) <= 1000 or type(limit) is not int or not 1 <= limit <= 20:
+                        return JSONResponse(_err(ref, -32602, "find_tools takes a query, and a limit from 1 to 20."),
+                                            headers=_PRIVATE)
+                    offer = (await listing("tools/list")).get("result", {"tools": []})
+                    found = {"tools": best_tools(offer["tools"], query, limit), "searched": len(offer["tools"])}
+                    if "_meta" in offer:
+                        found["unavailable"] = offer["_meta"]["agenticledger/unavailable"]
+                    if not found["tools"]:
+                        found["note"] = f"No tool fits these words. Try others. The servers are: {', '.join(reached)}."
+                    return JSONResponse(_ok(ref, {"content": [{"type": "text", "text": json.dumps(found, ensure_ascii=False)}],
+                                                  "structuredContent": found}), headers=_PRIVATE)
+                if params.get("name") == "call_tool":
+                    # From here on it is an ordinary call of that tool, decided and recorded under its own name.
+                    if not isinstance(given, dict) or given.keys() - {"name", "arguments"}:
+                        return JSONResponse(_err(ref, -32602, "call_tool takes a name and arguments."), headers=_PRIVATE)
+                    params = {"arguments": {}, **given}
+
+            family, _, verb = method.partition("/")
+            if method in ("tools/list", "resources/list", "prompts/list", "resources/templates/list"):
+                return JSONResponse(await listing(method), headers=_PRIVATE)
+            if method == "completion/complete":
+                resource = params.get("ref")
+                name, family, field_name = resource.get("uri") if isinstance(resource, dict) else None, "resources", "uri"
+            elif family in _VERBS and verb == _VERBS[family]:
+                field_name = "uri" if family == "resources" else "name"
+                name = params.get(field_name)
             else:
-                operation = lambda delivery: delivery.mcp(grants[family], item, arguments, family)  # noqa: E731
-            result = await dispatch(request, actor, kind, target, self.servers[server], operation,
-                                    row, marks["run_id"], decision, session)
-            return JSONResponse(_ok(ref, result), headers=_PRIVATE)
+                return JSONResponse(_err(ref, -32601, "Unsupported method"), headers=_PRIVATE)
+            if not isinstance(name, str) or not name:
+                return JSONResponse(_err(ref, -32602, "Invalid MCP parameters."), headers=_PRIVATE)
+            server, item = _owner(self.servers, name, family)
+            inner = dict(body, params={**params, "ref": {**params["ref"], "uri": item}} if method == "completion/complete"
+                         else {**params, field_name: item})
+            if server not in reached:
+                await server_denied(request, actor, server or "", inner)
+                return JSONResponse(_err(ref, -32003, "Access denied."), headers=_PRIVATE)
+            reply = await at(server, inner)
+            if "error" in reply and reply["error"]["code"] == _FAILED and family == "tools":
+                # A result the agent can read and act on, where an error would only reach its client.
+                reply = _ok(ref, {"content": [{"type": "text", "text": reply["error"]["message"]}], "isError": True})
+            elif "result" in reply and method == "resources/read":
+                reply["result"]["contents"] = [dict(row, uri=name) for row in reply["result"]["contents"]]
+            elif "result" in reply and method == "tools/call":
+                reply["result"]["content"] = _shared_links(server, reply["result"]["content"])
+            return JSONResponse(reply, headers=_PRIVATE)
 
         # Keep misspelled paths and unsupported methods out of the transparent LLM relay.
         @app.api_route("/agents/{rest:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])

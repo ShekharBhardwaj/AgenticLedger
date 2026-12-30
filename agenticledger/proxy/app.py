@@ -41,6 +41,7 @@ Or via CLI:
 import asyncio
 import csv
 import datetime
+import functools
 import hashlib
 import hmac
 import html as _htmllib
@@ -176,6 +177,7 @@ from .reservations import (
     estimate_missing_usage_cost,
     release_reservation,
 )
+from .shield import Blocked, Restorer, Shield
 from .steps import build_steps
 from .store import Store
 from .stream import (
@@ -189,6 +191,7 @@ from .stream import (
 from .tool_record import Recorder as ToolRecorder
 from .tool_record import visible_search
 from .universal import Universal
+from .universal import events as managed_events
 
 logger = logging.getLogger(__name__)
 
@@ -489,6 +492,7 @@ def create_app(
     managed_transport=None,
     governance_config: Optional[dict | str] = None,
     agent_config: Optional[dict | str] = None,
+    guardrail_config: Optional[dict | str] = None,
     billing_config: Optional[dict | str] = None,
     leader=None,
     relay_max_bytes: int = 32 * 1024 * 1024,
@@ -4326,6 +4330,13 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
     if platform.plan and platform.key in (_api_key, _ingest_key, _audit_hmac_key):
         raise ValueError("Use a dedicated billing signing key.")
     platform.install(app, _require, _audit)
+    shield = Shield(guardrail_config)
+
+    @app.get("/api/guardrails")
+    async def guardrails_summary(request: Request) -> JSONResponse:
+        await _require(request, ROLE_VIEWER)
+        return JSONResponse(shield.summary(), headers={"Cache-Control": "no-store"})
+
     agents = AgentGateway(agent_config, _auth_enabled, audit_enabled)
     if agents.inbox and agents.inbox.key.decode() in (_api_key, _ingest_key, _audit_hmac_key, platform.key):
         raise ValueError("Use a dedicated handoff encryption key.")
@@ -4334,7 +4345,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             app.state.stopped_runs = set(await app.state.store.get_labels("stopped"))
         return run_id in app.state.stopped_runs
 
-    agents.install(app, _require, _audit, leader, ToolRecorder(app, _capture_level, _redactor), _run_is_stopped)
+    agents.install(app, _require, _audit, leader, ToolRecorder(app, _capture_level, _redactor), _run_is_stopped, shield)
     app.state.agents = agents
 
     @app.post("/mcp")
@@ -4729,7 +4740,11 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             await _audit(None, request, "guardrail", team_name, f"{direction} · {reason}",
                          actor_source="ingest", required=True)
 
+        streamed = None
         if managed:
+            if body_json and body_json.get("stream") is True:
+                asked = body_json.get("stream_options")
+                streamed = {"usage": isinstance(asked, dict) and asked.get("include_usage") is True}
             body_json, pool = await universal.prepare(body_json, team_name, incident)
             if distributed:
                 store = request.app.state.store
@@ -4809,6 +4824,57 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                 {"error": {"type": error_type, "message": reason}},
                 status_code=status, headers=headers or {},
             )
+
+        # ── Guardrails ───────────────────────────────────────────────────────
+        # Secrets are swapped for stand-ins before anything else reads the
+        # call: what is judged, routed, sent and recorded is the same body.
+        # The managed endpoint has checks of its own.
+        restorer = None
+        if (shield.active and not is_llm_path and request.method == "POST"
+                and (body_bytes.lstrip()[:1] in (b"{", b"[") or "content-encoding" in request.headers)):
+            # Calls the ledger has no record shape for, such as batches and embeddings, carry secrets too.
+            try:
+                other = json.loads(body_bytes)
+                safe_body, stand_ins = shield.outgoing(other)
+            except (ValueError, RecursionError):
+                return JSONResponse({"error": {"type": "invalid_request", "message":
+                                     "The guardrails cannot read this body, so it was not sent. "
+                                     "Send JSON that is not compressed."}}, status_code=400)
+            except Blocked as reason:
+                await _audit(None, request, "guardrail", team_name, f"/{path} refused · {reason}", actor_source="ingest")
+                return JSONResponse({"error": {"type": "policy_denied", "message": str(reason)}}, status_code=403)
+            if safe_body is not other:
+                await _audit(None, request, "guardrail", team_name, " ".join(
+                    [f"/{path} · masked", *sorted(stand_ins)[:20]]), actor_source="ingest")
+                body_bytes = json.dumps(safe_body, separators=(",", ":")).encode()
+                restorer = Restorer(stand_ins) if shield.restore else None
+        if is_llm_path and not managed and shield.active:
+            try:
+                safe_body, stand_ins = shield.outgoing(body_json)
+            except Blocked as reason:
+                body_json = shield.masked(body_json)
+                await _audit(None, request, "guardrail", team_name, f"model call refused · {reason}",
+                             actor_source="ingest")
+                return await _file_refusal("policy_denied", str(reason), status=403)
+            fresh = shield.news(meta.get("session_id"), stand_ins)
+            if fresh:
+                await _audit(None, request, "guardrail", team_name, " ".join(
+                    ["model call ·", "masked" if safe_body is not body_json else "would mask", *sorted(fresh)[:20]]),
+                    actor_source="ingest")
+            if safe_body is not body_json:
+                body_json = safe_body
+                body_bytes = json.dumps(body_json, separators=(",", ":")).encode()
+            if shield.restore and shield.mode == "enforce" and shield.sensitive == "mask":
+                # Where the provider keeps the conversation, earlier stand-ins are not in this request.
+                caller = [team_name, *(request.headers.get(h, "") for h in (
+                    "authorization", "x-api-key", "api-key", "x-agenticledger-ingest-key"))]
+                thread = body_json.get("conversation")
+                thread = thread.get("id") if isinstance(thread, dict) else thread
+                known = {**shield.conversation(caller, body_json.get("previous_response_id")),
+                         **shield.conversation(caller, thread), **stand_ins}
+                if known:
+                    shield.conversation(caller, thread, known)
+                    restorer = Restorer(known, functools.partial(shield.conversation, caller))
 
         # ── Stop all calls ───────────────────────────────────────────────────
         # The fleet-wide emergency stop: while engaged, every LLM call is
@@ -5145,7 +5211,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         if is_streaming:
             response = await _streaming_proxy(
                 request, path, body_bytes, body_json, forward_headers, action_id,
-                meta, _capture, _budget_warning, reservation, route, stopped, relay_max_bytes,
+                meta, _capture, _budget_warning, reservation, route, stopped, relay_max_bytes, restorer,
             )
             if route:
                 response.headers.update(route.headers())
@@ -5246,13 +5312,22 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         if output_blocked:
             error = ({"type": "policy_denied", "message": "Output failed gateway checks."}
                      if output_blocked == 403 else
+                     {"type": "upstream_error", "message": "The provider's answer could not be used, for example "
+                      "a tool call cut off by max_tokens. It was billed and is in the ledger."}
+                     if output_blocked == 502 else
                      {"type": "gateway_unavailable", "message": "Output withheld. Check the ledger before retrying."})
             return JSONResponse({"error": error}, status_code=output_blocked,
                                 headers={**route.headers(), "x-agenticledger-action-id": action_id})
+        if streamed and upstream_resp.status_code == 200:
+            return Response(managed_events(upstream_resp.json(), streamed["usage"]), media_type="text/event-stream",
+                            headers={**route.headers(), "x-agenticledger-action-id": action_id,
+                                     "cache-control": "no-store"})
         return Response(
-            content=upstream_resp.content,
+            content=restorer.body(upstream_resp.content) if restorer else upstream_resp.content,
             status_code=upstream_resp.status_code,
-            headers={**_response_headers(upstream_resp.headers, action_id, meta),
+            # An answer with its values put back has a length of its own.
+            headers={**{k: v for k, v in _response_headers(upstream_resp.headers, action_id, meta).items()
+                        if not (restorer and k.lower() == "content-length")},
                      **(route.headers() if route else {})},
             media_type=upstream_resp.headers.get("content-type"),
         )
@@ -5330,6 +5405,7 @@ async def _streaming_proxy(
     route=None,
     stopped=None,
     relay_max_bytes=32 * 1024 * 1024,
+    restorer=None,
 ) -> Response:
     client: httpx.AsyncClient = _upstream_client(request.app, path)
     query = dict(request.query_params)
@@ -5440,10 +5516,18 @@ async def _streaming_proxy(
                         buffer.extend(chunk)
                 if usage_filter is not None:
                     chunk = usage_filter.feed(chunk)
+                if restorer is not None:
+                    chunk = restorer.feed(chunk)
                 if chunk:
                     yield chunk
             if usage_filter is not None:
                 rest = usage_filter.flush()
+                if rest and restorer is not None:
+                    rest = restorer.feed(rest)
+                if rest:
+                    yield rest
+            if restorer is not None:
+                rest = restorer.flush()
                 if rest:
                     yield rest
 
@@ -5490,7 +5574,10 @@ async def _streaming_proxy(
             await stream_ctx.__aexit__(None, None, None)
 
     headers = _response_headers(upstream.headers, action_id, meta)
-    if usage_filter is not None:
+    if restorer is not None and "event-stream" not in (content_type or "event-stream").lower() and (
+            "json" not in (content_type or "").lower()):
+        restorer = None     # a binary stream (Bedrock's) is passed on as it is
+    if usage_filter is not None or restorer is not None:
         # The relayed body can be shorter than the upstream's.
         headers = {k: v for k, v in headers.items() if k.lower() != "content-length"}
     return StreamingResponse(

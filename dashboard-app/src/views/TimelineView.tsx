@@ -48,6 +48,7 @@ const OUTCOME_LABEL: Record<string, string> = {
   // from the step's status, so the line below does not say it a second way.
   sent: "sent", delivered: "delivered", tool_error: "the tool answered with an error",
   failed: "failed", denied: "denied", stopped: "stopped",
+  rehearsed: "rehearsed: answered from an earlier recording, the tool did not run",
 };
 
 const WIRE_TITLE = "Measured on the wire: from the model call that issued "

@@ -24,7 +24,7 @@ from collections.abc import AsyncIterator
 from functools import cache
 from typing import Any, Optional
 
-from . import dataset_store, governance_store, inbox, platform_admin
+from . import agent_checks, dataset_store, governance_store, inbox, platform_admin
 from .governance_store import BUDGET_COST
 from .history import Cursor, History, hidden_members, history_sql
 from .normalize import CanonicalRequest, CanonicalResponse, with_system_prompt
@@ -1390,7 +1390,7 @@ class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatase
                 await db.execute(f"ALTER TABLE labels ADD COLUMN {col} TEXT")
         for statement in _HISTORY_INDEXES:
             await db.execute(statement)
-        for statement in _REPLAY_SCHEMA + dataset_store.SCHEMA + governance_store.SCHEMA + inbox.SCHEMA + platform_admin.SCHEMA:
+        for statement in _REPLAY_SCHEMA + dataset_store.SCHEMA + governance_store.SCHEMA + inbox.SCHEMA + agent_checks.SCHEMA + platform_admin.SCHEMA:
             await db.execute(statement)
         async with db.execute("PRAGMA table_info(eval_versions)") as cur:
             upgrade_thresholds = "thresholds" not in {r[1] for r in await cur.fetchall()}
@@ -2452,7 +2452,7 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
                 "WHERE table_schema = current_schema() AND table_name = 'llm_calls' AND column_name = 'action_id'"
             ) != "text":
                 await conn.execute("ALTER TABLE llm_calls ALTER COLUMN action_id TYPE TEXT")
-            for statement in _REPLAY_SCHEMA + dataset_store.SCHEMA + governance_store.SCHEMA + inbox.SCHEMA + platform_admin.SCHEMA:
+            for statement in _REPLAY_SCHEMA + dataset_store.SCHEMA + governance_store.SCHEMA + inbox.SCHEMA + agent_checks.SCHEMA + platform_admin.SCHEMA:
                 await conn.execute(statement)
             await conn.execute("ALTER TABLE eval_versions ADD COLUMN IF NOT EXISTS thresholds TEXT NOT NULL DEFAULT '{}'")
             await conn.execute("ALTER TABLE replay_steps ADD COLUMN IF NOT EXISTS initial_total INTEGER")

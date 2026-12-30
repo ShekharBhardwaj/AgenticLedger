@@ -28,6 +28,25 @@ class Config(Strict):
     probe_seconds: int = Field(default=300, ge=30, le=86400)
 
 
+def events(value, usage):
+    """A finished, checked answer as the stream a client asked for. Nothing leaves before the whole answer
+    has passed the output rules, so the first words arrive when the last ones are known."""
+    choice, = value["choices"]
+    message = choice["message"]
+    head = {k: value[k] for k in ("id", "created", "model")} | {"object": "chat.completion.chunk"}
+
+    def chunk(delta, finish=None):
+        return head | {"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+
+    parts = [chunk({"role": "assistant", "content": message["content"] or ""})]
+    if message.get("tool_calls"):
+        parts.append(chunk({"tool_calls": [{"index": i, **call} for i, call in enumerate(message["tool_calls"])]}))
+    parts.append(chunk({}, choice["finish_reason"]))
+    if usage:
+        parts.append(head | {"choices": [], "usage": value["usage"]})
+    return "".join(f"data: {json.dumps(p)}\n\n" for p in parts) + "data: [DONE]\n\n"
+
+
 class Universal:
     def __init__(self, raw, transport, authenticated, audit_enabled):
         try:
@@ -50,6 +69,8 @@ class Universal:
                 raise ValueError("Each route needs distinct, registered models.")
             if rule.candidate and (not rule.required_text or not rule.required_text.strip()):
                 raise ValueError("Set a required answer phrase before offering a trial.")
+            if rule.tools and rule.candidate:
+                raise ValueError("A trial checks a phrase in the answer, so its route cannot offer tools.")
             self.routes[name] = Decisions(name, rule, hashlib.sha256(cfg.model_dump_json().encode()).hexdigest())
             pool = Pool(dict(provider="openai", model=name, targets=dict.fromkeys(models, 1)))
             pool.rule["providers"] = {m: cfg.models[m].provider for m in models}
@@ -87,31 +108,58 @@ class Universal:
         if alias not in self.routes or team not in self.config.routes[alias].teams:
             await incident("input", "route denied")
             raise HTTPException(403, "Route unavailable for this team.")
-        if body.keys() & {"tools", "tool_choice", "functions", "function_call"}:
+        rule = self.config.routes[alias]
+        if body.keys() & {"functions", "function_call"} or (not rule.tools and body.keys() & {"tools", "tool_choice"}):
             await incident("input", "tool request denied")
-            raise HTTPException(403, "Text chat only. Use the governed MCP endpoint for tools.")
+            raise HTTPException(403, "This route is for text. Set tools = true on it to let models ask for tools.")
         try:
+            if "max_completion_tokens" in body:
+                if "max_tokens" in body:
+                    raise ValueError()
+                body = {("max_tokens" if k == "max_completion_tokens" else k): v for k, v in body.items()}
             chat = Chat.model_validate(body)
             messages = chat.messages
-            for i, m in enumerate(reversed(messages)):
-                if m.role != ("assistant" if i % 2 else "user") and not (
-                        m.role == "system" and i == len(messages) - 1 and i % 2):
-                    raise ValueError()
-                if not m.content.strip():
-                    raise ValueError()
-                m.content.encode()
+            if not rule.tools and (len(messages) > 100 or any(m.role == "tool" or m.tool_calls for m in messages)):
+                raise ValueError()
         except (ValidationError, ValueError):
-            raise HTTPException(400, "Use alternating text messages ending in a user turn. Streaming is disabled.") from None
+            raise HTTPException(400, "Use alternating text messages ending in a user turn or a tool result, and only "
+                                     "the documented options.") from None
         masked = False
-        for m in messages:
-            reason, m.content = self.guard.inspect(m.content, "input")
-            if not m.content:
+
+        async def checked(inspect, text):
+            nonlocal masked
+            if not text:
+                return text
+            reason, text = inspect(text, "input")
+            if not text:
                 await incident("input", reason)
                 raise HTTPException(403, "Input blocked by gateway policy.")
             masked |= reason == "masked"
+            return text
+
+        for m in messages:
+            m.content = await checked(self.guard.inspect, m.content)
+            for call in m.tool_calls or []:
+                call.function.arguments = await checked(self.guard.inspect_json, call.function.arguments)
+        clean = chat.model_dump(exclude_none=True, exclude={"stream", "stream_options"})
+        if chat.tools:
+            clean["tools"] = json.loads(await checked(self.guard.inspect_json, json.dumps(clean["tools"])))
         if masked:
             await incident("input", "masked")
-        return chat.model_dump(exclude_none=True, exclude={"stream"}), self.pools[alias]
+        return clean, self.pools[alias]
+
+    def screen(self, message):
+        """Apply the output rules to an answer in place: its text, and what it asks tools to do."""
+        found = "allowed"
+        if message["content"]:
+            found, message["content"] = self.guard.inspect(message["content"], "output")
+        for call in message.get("tool_calls") or []:
+            if found not in ("allowed", "masked"):
+                break
+            reason, arguments = self.guard.inspect_json(call["function"]["arguments"], "output")
+            call["function"]["arguments"] = arguments
+            found = reason if reason != "allowed" else found
+        return found
 
     async def send(self, plan, body, ref, allowed, incident):
         route = self.routes[body["model"]]
@@ -123,10 +171,11 @@ class Universal:
             body["model"] = model
             status, value, retry, elapsed = await self.transport.attempt(model, body)
             reason = "allowed"
-            if value:
+            unusable = value.pop("unusable", False) if value else False
+            if value and not unusable:
                 message = value["choices"][0]["message"]
-                reason, message["content"] = self.guard.inspect(message["content"], "output")
-            withheld = 403 if reason not in ("allowed", "masked") else None
+                reason = self.screen(message)
+            withheld = 502 if unusable else 403 if reason not in ("allowed", "masked") else None
             # A successful provider response has billable usage even if the audit
             # sink or trial store fails. Preserve usage for capture and fail closed.
             if reason != "allowed":
@@ -149,8 +198,9 @@ class Universal:
                     withheld = 503
                 withheld = withheld or 403
             if value:
-                if withheld:
+                if withheld and not unusable:
                     message["content"] = "[blocked]"
+                    message.pop("tool_calls", None)
                 return httpx.Response(200, json=value), withheld
             if withheld == 503:
                 raise HTTPException(503, "Gateway audit unavailable.")

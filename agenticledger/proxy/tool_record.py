@@ -32,14 +32,26 @@ REASONS = {
     "not_granted": "Refused. This agent has no grant for it.",
     "forbidden": "Refused. A rule forbids it.",
     "policy_error": "Refused. A rule could not be evaluated, so nothing was allowed.",
+    "sensitive_arguments": "Refused. The arguments held sensitive data that may not be sent to a tool.",
+    "withheld": "The tool answered. Its answer was withheld from the agent because of what it contained.",
+    "masked": "Delivered. Sensitive data in the answer was masked.",
+    "limit": "Refused. The agent had used up its limit for this tool.",
+    "repeats": "Refused. The agent kept making the same call with the same arguments.",
+    "limit_unavailable": "Nothing was sent. The limit could not be checked.",
+    "tool_unseen": "Refused. Nobody has listed this tool yet, so its definition could not be checked.",
+    "tool_changed": "Refused. The tool server changed this tool, and no operator has accepted the change yet.",
+    "rehearsal": "Nothing was sent. The answer is the one recorded in the rehearsed session.",
+    "no_recording": "Nothing was sent. The rehearsed session has no recorded answer to this call.",
     "unsafe_arguments": "Refused. An argument name starts with two underscores, which the rules must never see.",
     "no_server_access": "Refused. This agent has no access to that tool server.",
     "operator_stop": "Refused. Stop all calls was on.",
     "run_stopped": "Refused. This run was stopped by the operator.",
     "interrupted": "Stopped while in flight. It may or may not have reached the tool server.",
     "session_ended": "Nothing was sent. The session with the tool server had ended. The agent starts a new one.",
+    "session_limit": "Nothing was sent. The agent already held as many sessions as it may.",
     "session_lost": "The tool server had dropped the session, so the call did not run. The agent starts a new one.",
     "destination_not_local": "Nothing was sent. The tool server's name pointed outside the allowed network ranges.",
+    "rejected_arguments": "The tool server refused the arguments, so the call did not run.",
     "no_confirmed_result": "No confirmed result. The call may or may not have reached the tool server.",
 }
 
@@ -63,6 +75,33 @@ async def visible_search(store, query, limit, scope=None):
             break
         before = (page[-1]["timestamp_unix"], page[-1]["id"])
     return found
+
+
+async def recorded(store, source, own_session, agent, issuer, server, tool, arguments, recorder):
+    """The answer an earlier session recorded for this call, for a rehearsal that sends nothing.
+
+    The first identical call gets the first recorded answer, the second the
+    second, and so on. After the last one, the last is repeated. Returns None
+    when the session holds no such call, or did not keep its content.
+    """
+    kept, _ = stored(arguments, recorder.level, recorder.redactor)
+    if kept is None or kept != stored(arguments, recorder.level, None)[0]:
+        return None     # not kept, or redacted: two different calls could look the same in the record
+
+    def same(row):
+        return ((row["agent"], row["issuer"], row["server"], row["tool"], row["kind"], row["arguments"])
+                == (agent, issuer, server, tool, "tool", kept))
+
+    answers = [row["result"] for row in await store.get_gateway_calls(source)
+               if same(row) and row["outcome"] in ("delivered", "tool_error") and not row["truncated"]
+               and isinstance(row["result"], dict) and isinstance(row["result"].get("content"), list)]
+    if not answers:
+        return None
+    used = 0
+    if own_session and own_session != source:
+        used = sum(1 for row in await store.get_gateway_calls(own_session)
+                   if same(row) and row["outcome"] == "rehearsed")
+    return answers[min(used, len(answers) - 1)]
 
 
 async def visible(store, scope, row):
@@ -147,6 +186,10 @@ class Record:
             "decided_by": ["grants"], "truncated": cut, "tool_session": None,
         }
 
+    def hide(self, arguments):
+        """What the record keeps instead of arguments that held a secret."""
+        self.row["arguments"], self.row["truncated"] = stored(arguments, self.recorder.level, self.recorder.redactor)
+
     def within(self, ref):
         """The kept session this call used. Calls that share one shared the tool server's state."""
         self.row["tool_session"] = ref
@@ -181,6 +224,12 @@ class Record:
         except Exception:
             self._failed("of a refusal could not be written")
         self._emit()
+
+    async def answered(self, result):
+        """A rehearsed call: answered from an earlier recording, or not answered. Nothing was sent."""
+        kept, cut = stored(result, self.recorder.level, self.recorder.redactor)
+        self.row.update(result=kept, truncated=self.row["truncated"] or cut)
+        await self.refuse("rehearsed" if result else "failed", "rehearsal" if result else "no_recording")
 
     async def close(self, outcome, reason=None, result=None):
         """The caller's answer never depends on this write."""

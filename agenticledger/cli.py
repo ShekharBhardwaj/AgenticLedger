@@ -523,6 +523,9 @@ def _pricing_reprice(args) -> int:
 
 def _agents_command(args) -> int:
     """Read the agent settings the way startup does, without starting anything."""
+    if args.agents_action == "import":
+        from agenticledger.agents_import import run
+        return run(args)
     from agenticledger.config import _file_values, find_config
     from agenticledger.proxy.agent_policy import exported
     from agenticledger.proxy.agents import AgentGateway
@@ -541,8 +544,12 @@ def _agents_command(args) -> int:
     for group in ("servers", "identities"):
         for entry in (settings.get(group) or {}).values() if isinstance(settings.get(group), dict) else ():
             holder = entry.get("inbox") if group == "identities" and isinstance(entry, dict) else entry
-            name = holder.get("key_env") if isinstance(holder, dict) else None
-            if isinstance(name, str) and re.fullmatch(r"AGENTICLEDGER_AGENT_SECRET_[A-Z0-9_]+", name):
+            named = [holder.get("key_env")] if isinstance(holder, dict) else []
+            if isinstance(holder, dict) and isinstance(holder.get("env"), dict):
+                named += [v[1:] for v in holder["env"].values() if isinstance(v, str) and v.startswith("$")]
+            for name in named:
+                if not isinstance(name, str) or not re.fullmatch(r"AGENTICLEDGER_AGENT_SECRET_[A-Z0-9_]+", name):
+                    continue
                 try:
                     missing = not secret_env(name)
                 except (ValueError, OSError):
@@ -731,6 +738,13 @@ def main(argv: Optional[list] = None) -> int:
             ("check-policy", "Check the agent settings and the policy file the way startup does. Starts nothing.")):
         action_p = agents_sub.add_parser(action, help=text)
         action_p.add_argument("--config", default=None, help="The settings file to read. Default: the one in effect.")
+    import_p = agents_sub.add_parser(
+        "import", help="Turn existing MCP settings into [agents] settings. Prints them.")
+    import_p.add_argument("file", nargs="?", help="A .mcp.json, claude_desktop_config.json or VS Code "
+                                                  "mcp.json. Default: the first one found.")
+    import_p.add_argument("--agent", default="assistant", help="The ID of the agent that may use the servers.")
+    import_p.add_argument("--discover", action="store_true",
+                          help="Start or reach each server once to list its tools.")
     idp_p = sub.add_parser(
         "idp",
         help="Run a local TEST identity provider on loopback, for trying sign-in. "

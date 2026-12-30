@@ -9,6 +9,19 @@ interface Credential {
 interface Server {
   id: string; local: boolean; encrypted: boolean; timeout_seconds: number;
   sessions?: boolean; session_minutes?: number | null;
+  transport?: "http" | "command" | "openapi"; operations?: number; skipped?: { operation: string; reason: string }[];
+}
+// A tool whose definition is not the one that was accepted: what it said before and what it says now.
+interface ToolChange {
+  server: string; tool: string; reason: string; why: string; since: number; hash: string; held: boolean;
+  before: Record<string, unknown> | null; after: Record<string, unknown>;
+}
+interface Limit {
+  agent?: string; tool?: string; per_minute?: number; per_hour?: number; per_day?: number; repeats?: number;
+}
+interface Guardrails {
+  mode: "enforce" | "observe" | "off"; sensitive: string; restore: boolean; kinds: string[]; deny_terms: number;
+  tool_results: string; tool_arguments: string; injection: string; counts: Record<string, number>;
 }
 // A session the gateway keeps open with a tool server. The reference is the ledger's own: it is not
 // the ID the agent holds, and not the tool server's.
@@ -26,6 +39,7 @@ interface Policy {
 interface Registry {
   agents: Agent[]; servers?: Server[]; enabled: boolean; preview_only: boolean; credentials: Credential[];
   policy?: Policy; sessions?: OpenSession[]; sessions_per_agent?: number;
+  tool_changes?: ToolChange[]; pin_tools?: "off" | "warn" | "block"; limits?: Limit[];
 }
 interface Verdict { allowed: boolean; reason: string | null; rules: string[]; errors: string[] }
 interface Decision extends Verdict { stopped: boolean; mode?: Policy["mode"]; rules_would?: Verdict }
@@ -279,14 +293,89 @@ function Permissions({ registry }: { registry: Registry }) {
     {!!registry.servers?.length && <div className="approval-review">
       <b>Tool servers</b>
       {registry.servers.map(server => <div key={server.id}>
-        {server.id} · {server.encrypted ? (server.local ? "Local, HTTPS" : "HTTPS") : "Local, not encrypted"}
+        {server.id} · {server.transport === "command" ? "A program this ledger starts" :
+          server.encrypted ? (server.local ? "Local, HTTPS" : "HTTPS") : "Local, not encrypted"}
+        {server.transport === "openapi" && ` · ${server.operations} ${server.operations === 1 ? "tool" : "tools"} from an OpenAPI file`}
         {" "}· {server.timeout_seconds}-second limit for each call
         {server.sessions && ` · keeps a session open between calls, closed after ${server.session_minutes} ${server.session_minutes === 1 ? "minute" : "minutes"} unused`}
+        {!!server.skipped?.length && <details><summary>{server.skipped.length} {server.skipped.length === 1 ? "operation" : "operations"} left out</summary>
+          {server.skipped.map(s => <div key={s.operation} className="muted">{s.operation} · {s.reason}</div>)}</details>}
       </div>)}
+      <div className="muted">One address reaches all of them, with the tools this agent may use: <code>{location.origin}/agents/mcp</code></div>
+    </div>}
+    <ToolChanges first={registry.tool_changes ?? []} mode={registry.pin_tools} />
+    {!!registry.limits?.length && <div className="approval-review">
+      <b>Limits on calls</b>
+      {registry.limits.map((limit, i) => <div key={i}>{limitText(limit)}</div>)}
     </div>}
     {registry.servers?.some(server => server.sessions) && <OpenSessions first={registry.sessions ?? []}
       limit={registry.sessions_per_agent ?? 8} />}
   </>;
+}
+
+function limitText(limit: Limit): string {
+  const parts = ([["per_minute", "a minute"], ["per_hour", "an hour"], ["per_day", "a day"]] as const)
+    .filter(([key]) => limit[key] != null).map(([key, text]) => `${limit[key]} ${text}`);
+  if (limit.repeats != null) parts.push(`${limit.repeats} identical ${limit.repeats === 1 ? "call" : "calls"} in ten minutes`);
+  return `${limit.agent ? limit.agent : "Each agent"} · ${limit.tool ? limit.tool : "every tool"} · ${parts.join(", ")}`;
+}
+
+// A tool can say one thing on the day it is approved and another later. Each change waits here, with both
+// texts side by side, until somebody accepts exactly the one they read.
+function ToolChanges({ first, mode }: { first: ToolChange[]; mode?: string }) {
+  const [changes, setChanges] = useState(first);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  if (!mode || (mode === "off" && !changes.length)) return null;
+  async function accept(change: ToolChange) {
+    setBusy(true);
+    setError("");
+    try {
+      await post("/api/agents/tools/accept", { server: change.server, tool: change.tool, hash: change.hash });
+      setChanges(current => current.filter(c => c !== change));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Unable to accept the definition.");
+    } finally { setBusy(false); }
+  }
+  return <div className="approval-review" aria-label="Changed tool definitions">
+    <b>Changed tool definitions</b>
+    {!changes.length && <div className="muted">None. Every tool still describes itself the way it did when it was first seen.</div>}
+    {error && <p role="alert">{error}</p>}
+    {changes.map(change => <details key={change.server + "/" + change.tool} className="tool-change">
+      <summary>{change.server}/{change.tool} · {change.held ? "held back from agents" : "still offered to agents"} · {change.why}</summary>
+      <div className="tool-change-sides">
+        <div><span className="muted">{change.before ? "Accepted before" : "Not accepted before"}</span>
+          <pre className="activity-pre">{change.before ? JSON.stringify(change.before, null, 2) : "This is the first definition seen."}</pre></div>
+        <div><span className="muted">Seen {new Date(change.since * 1000).toLocaleString()}</span>
+          <pre className="activity-pre">{JSON.stringify(change.after, null, 2)}</pre></div>
+      </div>
+      <button className="link-btn" disabled={busy} onClick={() => accept(change)}>Accept this definition</button>
+    </details>)}
+  </div>;
+}
+
+const GUARD_MODE: Record<Guardrails["mode"], string> = {
+  enforce: "On", observe: "On trial. They count what they would do and change nothing", off: "Off",
+};
+
+function GuardrailSummary() {
+  const [guard, setGuard] = useState<Guardrails>();
+  useEffect(() => {
+    const controller = new AbortController();
+    get<Guardrails>("/api/guardrails", controller.signal).then(setGuard).catch(() => { /* the panel stands without it */ });
+    return () => controller.abort();
+  }, []);
+  if (!guard?.mode) return null;
+  const counts = Object.entries(guard.counts ?? {});
+  return <div className="approval-review" aria-label="Guardrails">
+    <b>Guardrails for model calls and tools</b>
+    <div>{GUARD_MODE[guard.mode]}.</div>
+    {guard.mode === "off" ? <div className="muted">Set mode = "enforce" under [guardrails] in the settings file to keep secrets out of what models see.</div> : <>
+      <div>Sensitive text · {guard.sensitive}{guard.sensitive === "mask" && guard.restore && ", and put back in the answer"} · {guard.kinds.join(", ")}</div>
+      <div>Tool results · {guard.tool_results} · tool arguments · {guard.tool_arguments} · attempts to give orders · {guard.injection}</div>
+      <div className="muted">{counts.length ? "Since this ledger started: " + counts.map(([k, n]) => `${k.replace(/_/g, " ")} ${n}`).join(", ") : "Nothing found since this ledger started."}</div>
+    </>}
+  </div>;
 }
 
 // Sessions kept open with tool servers, such as a browser that stays open between calls.
@@ -342,6 +431,7 @@ export default function AgentsPanel() {
   return <section className="governance agent-permissions" aria-label="Agent permissions">
     {error && <p role="alert">{error}</p>}
     {registry && (callers ? <Permissions registry={registry} /> :
-      <p className="muted">Agent execution is off. Configure agents, MCP tools and handoffs in the ledger configuration file.</p>)}
+      <p className="muted">Agent execution is off. Configure agents, MCP tools and handoffs in the ledger configuration file, or turn the MCP servers you already have into settings with <code>agenticledger agents import</code>.</p>)}
+    {registry && <GuardrailSummary />}
   </section>;
 }

@@ -39,13 +39,25 @@ _BUILTIN_PATTERNS = {
     # sk-proj-…), GitHub has five token prefixes plus fine-grained PATs,
     # Google keys are AIza + 35, JWTs are three base64url segments, and a
     # bearer header keeps its scheme and loses only the credential.
-    "api_key":     r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{12,}\b|\bAKIA[0-9A-Z]{16}\b|"
+    "api_key":     r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{12,}\b|\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}\b|\bAKIA[0-9A-Z]{16}\b|"
                    r"\bgh[pousr]_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|"
                    r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b|\bAIza[0-9A-Za-z_-]{35}\b|"
-                   r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b|"
+                   r"\beyJ[A-Za-z0-9_-]{10,1000}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b|"
                    r"(?<=[Bb]earer )[A-Za-z0-9._~+/=-]{20,}",
 }
 BUILTIN_CATEGORIES = tuple(_BUILTIN_PATTERNS)
+# In valid JSON: a whole string, or a whole number.
+JSON_LITERAL = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|-?\d[\d.eE+-]*')
+
+
+def is_card(text):
+    """A payment card's number: the start and length a card network uses, and a right check digit.
+    Without this, one long number in ten, such as a time in milliseconds, would pass for one."""
+    digits = re.sub(r"\D", "", text)
+    if not re.fullmatch(r"4\d{12}(?:\d{3})?|5[1-5]\d{14}|2[2-7]\d{14}|3[47]\d{13}|6(?:011|5\d\d)\d{12}", digits):
+        return False
+    doubled = [int(d) if i % 2 == 0 else sum(divmod(int(d) * 2, 10)) for i, d in enumerate(reversed(digits))]
+    return sum(doubled) % 10 == 0
 
 
 class Redactor:

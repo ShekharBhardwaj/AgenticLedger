@@ -557,7 +557,7 @@ export interface GatewayCall {
   kind: "tool" | "resource" | "prompt";
   session_id: string | null;
   run_id: string | null;
-  outcome: "sent" | "delivered" | "tool_error" | "failed" | "denied" | "stopped";
+  outcome: "sent" | "delivered" | "tool_error" | "failed" | "denied" | "stopped" | "rehearsed";
   reason: string | null;
   arguments: unknown;
   result: unknown;

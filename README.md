@@ -17,7 +17,9 @@ Trace AI agent calls, inspect tool use and work out spend from recorded token us
 
 **Try the managed gateway.** [Walk through a simulated provider outage, a blocked prompt and an automatic trial rollback](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/managed-gateway.md). The demo includes Support and Finance, separate budgets and a deliberately incorrect answer. No provider credentials are needed.
 
-**Giving agents tools?** The [tool gateway](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/agent-governance.md) checks each agent's credential, allows or refuses each tool call by lists or by rules on roles and attributes, passes an allowed call to your tool server, and [records what went in and what came back](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/agent-governance.md#the-record-of-each-tool-call). It is off until you configure it.
+**Giving agents tools?** The [tool gateway](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/agent-governance.md) checks each agent's credential, allows or refuses each tool call by lists or by rules on roles and attributes, passes an allowed call to your tool server, and [records what went in and what came back](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/agent-governance.md#the-record-of-each-tool-call). It is off until you configure it. It runs command-line tool servers, turns [OpenAPI files into tools](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/agent-governance.md#tools-from-an-openapi-file), offers them all at one address, and [holds back a tool that changed after you approved it](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/agent-governance.md#tools-that-change-after-they-were-approved). Bring your existing `.mcp.json` with `agenticledger agents import`.
+
+**Agents reading files with keys in them?** [Guardrails](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/guardrails.md) replace secrets before a call leaves your machine and put them back in the answer, so the agent still works.
 
 **New to the dashboard?** [Try the support desk demo](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/dashboard.md#try-the-support-desk-demo) with simulated replies, or [find a task](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/dashboard.md#find-a-task) in your own ledger.
 
@@ -546,7 +548,9 @@ Beside the model calls, a session can carry the agent's own record: `agenticledg
 | `DELETE` | `/api/agents/sessions/{ref}` | Close one open session with a tool server as a fleet administrator |
 | `DELETE` | `/agents/mcp/{server}` | An agent closes its own kept session, for a server with `sessions = true` |
 | `GET` | `/agents/me` | Authenticated agent identity, who vouched for it, its roles, attributes and grants |
+| `POST` | `/agents/mcp` | The same for every tool server at one address |
 | `POST` | `/agents/mcp/{server}` | Discover or invoke authorized MCP tools |
+| `GET` | `/api/guardrails` | What the guardrails do and what they found |
 | `POST` | `/agents/handoff/{recipient}` | Deliver a message to an authorized agent inbox |
 | `POST` | `/mcp` | MCP tool server - `list_sessions`, `explain`, `get_session`, `get_tool_calls`, `search`, `list_runs`, `get_run_status` |
 | `POST` | `/v1/traces` | OTLP/HTTP JSON ingest - GenAI spans from OTel-native tools become ledger calls (`/v1/logs` also ingests Claude Code tool events into tool timings; `/v1/metrics` acked) |
@@ -650,6 +654,8 @@ env-always-wins rule.
 | `AGENTICLEDGER_TELEMETRY_CALLS` | No | _(off)_ | Record Claude Code's own `api_request` telemetry (sent to `/v1/logs`) as calls: model, tokens, cache, cost, latency, no prompt. For machines where a managed setting keeps the proxy out of the request path; see the [Claude Code guide](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/integrations/claude-code.md). Leave off when the proxy is in the path. |
 | `AGENTICLEDGER_BEDROCK_GATEWAY_URL` | No | _(none)_ | Your company's Bedrock gateway. Bedrock-shaped calls are forwarded there exactly as the agent sent them, headers included; the ledger signs nothing and needs no AWS credentials. |
 | `AGENTICLEDGER_TENANT` | No | Unset | [Tenant cluster](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/tenant-clusters.md) slug. Requires dedicated PostgreSQL storage and separate API, ingest and audit HMAC keys. |
+| `AGENTICLEDGER_GUARDRAILS` | No | Off | [Guardrails](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/guardrails.md) as JSON. Overrides the guardrails table in TOML. |
+| `AGENTICLEDGER_GUARDRAIL_KEY` | No | Random at each start | Keeps the stand-ins for masked secrets the same across restarts and replicas. |
 | `AGENTICLEDGER_AGENTS` | No | Off | [Agent identities, tool servers and handoff permissions](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/agent-governance.md) as JSON. Overrides the agents table in TOML. |
 | `AGENTICLEDGER_GOVERNANCE` | No | Off | [Shared budgets and approval rules](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/enterprise-governance.md) as JSON. Overrides the governance table in TOML. |
 | `AGENTICLEDGER_GATEWAY` | No | Off | [Routing and cache rules](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/intelligent-gateway.md) as JSON. Overrides the gateway table in TOML. |

@@ -5,7 +5,7 @@ import re
 import time
 import uuid
 from typing import Literal
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx2 as httpx
 from pydantic import Field
@@ -23,9 +23,11 @@ _RETRY = {429, 502, 503, 504, 529}
 
 
 class Model(Strict):
-    provider: Literal["openai", "anthropic", "gemini", "bedrock", "local"]
+    provider: Literal["openai", "anthropic", "gemini", "bedrock", "local", "compatible"]
     key_env: str | None = Field(default=None, pattern="^AGENTICLEDGER_MODEL_SECRET_[A-Z0-9_]{1,96}$")
     port: int | None = Field(default=None, ge=1, le=65535)
+    # Any other service that speaks OpenAI chat completions: its address up to and including /v1.
+    url: str | None = Field(default=None, max_length=512)
 
 
 def converse(body):
@@ -33,39 +35,99 @@ def converse(body):
     if "temperature" in body:
         data["inferenceConfig"]["temperature"] = body["temperature"]
     for m in body["messages"]:
-        content = [{"text": m["content"]}]
+        content = [{"text": m["content"]}] if m["content"] else []
         if m["role"] == "system":
             data["system"] = content
+        elif m["role"] == "tool":
+            result = {"toolResult": {"toolUseId": m["tool_call_id"], "content": [{"text": m["content"] or "(empty)"}]}}
+            last = data["messages"][-1]
+            # Every result of one turn belongs in one message.
+            if last["role"] == "user" and "toolResult" in last["content"][0]:
+                last["content"].append(result)
+            else:
+                data["messages"].append({"role": "user", "content": [result]})
         else:
-            data["messages"].append({"role": m["role"], "content": content})
+            content += [{"toolUse": {"toolUseId": c["id"], "name": c["function"]["name"],
+                                     "input": json.loads(c["function"]["arguments"] or "{}")}}
+                        for c in m.get("tool_calls") or []]
+            last = data["messages"][-1] if data["messages"] else None
+            if last and last["role"] == m["role"]:    # the user speaks right after a tool result
+                last["content"] += content
+            else:
+                data["messages"].append({"role": m["role"], "content": content})
+    # Bedrock has no "none". A conversation that already used tools still has to describe them.
+    choice = body.get("tool_choice")
+    if body.get("tools") and (choice != "none" or any(m.get("tool_calls") for m in body["messages"])):
+        data["toolConfig"] = {"tools": [{"toolSpec": {
+            "name": t["function"]["name"], "description": t["function"].get("description") or t["function"]["name"],
+            "inputSchema": {"json": t["function"].get("parameters") or {"type": "object", "properties": {}}}}}
+            for t in body["tools"]]}
+        if choice == "required":
+            data["toolConfig"]["toolChoice"] = {"any": {}}
+        elif isinstance(choice, dict):
+            data["toolConfig"]["toolChoice"] = {"tool": {"name": choice["function"]["name"]}}
     return data
 
 
-def translate(name, data, bedrock):
+def _calls(asked, offered):
+    """The tool calls in an answer, only for tools the request offered and with arguments that can be read."""
+    calls = []
+    for identifier, name, arguments in asked:
+        if (name not in offered or not isinstance(identifier, str) or not identifier or len(calls) == 64
+                or not isinstance(json.loads(arguments or "{}"), dict) or len(arguments) > 131072):
+            raise ValueError()
+        calls.append({"id": identifier, "type": "function",
+                      "function": {"name": name, "arguments": arguments or "{}"}})
+    return calls
+
+
+def translate(name, data, bedrock, offered=()):
     usage = data["usage"]
+    incoming, outgoing = ((usage["inputTokens"], usage["outputTokens"]) if bedrock else
+                          (usage["prompt_tokens"], usage["completion_tokens"]))
+    if any(type(n) is not int or not 0 <= n <= 10**8 for n in (incoming, outgoing)):
+        raise ValueError()
+    answer = {"id": "chatcmpl-" + uuid.uuid4().hex, "object": "chat.completion", "model": name,
+              "created": int(time.time()),
+              "usage": {"prompt_tokens": incoming, "completion_tokens": outgoing, "total_tokens": incoming + outgoing}}
+    try:
+        choice = _answer(data, bedrock, offered)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        # The provider answered and billed the call. Its usage counts, whatever became of the answer.
+        choice = {"index": 0, "finish_reason": "length", "message": {"role": "assistant", "content": "[unusable answer]"}}
+        answer["unusable"] = True
+    return {**answer, "choices": [choice]}
+
+
+def _answer(data, bedrock, offered):
     if bedrock:
         blocks = data["output"]["message"]["content"]
-        if not all(set(b) == {"text"} for b in blocks):
+        if not all(set(b) in ({"text"}, {"toolUse"}) for b in blocks):
             raise ValueError()
-        text = "".join(b["text"] for b in blocks)
-        incoming, outgoing = usage["inputTokens"], usage["outputTokens"]
-        finish = {"end_turn": "stop", "max_tokens": "length", "stop_sequence": "stop"}.get(data["stopReason"])
+        text = "".join(b.get("text", "") for b in blocks)
+        calls = _calls([(b["toolUse"]["toolUseId"], b["toolUse"]["name"], json.dumps(b["toolUse"]["input"]))
+                        for b in blocks if "toolUse" in b], offered)
+        finish = {"end_turn": "stop", "max_tokens": "length", "stop_sequence": "stop",
+                  "tool_use": "tool_calls"}.get(data["stopReason"])
     else:
         choice, = data["choices"]
         message = choice["message"]
-        if message.get("tool_calls") or message.get("function_call") or message.get("refusal"):
+        if message.get("function_call") or message.get("refusal"):
             raise ValueError()
-        text = message["content"]
-        incoming, outgoing = usage["prompt_tokens"], usage["completion_tokens"]
+        calls = _calls([(c["id"], c["function"]["name"], c["function"]["arguments"])
+                        for c in message.get("tool_calls") or []], offered)
+        text = message.get("content") or "" if calls else message["content"]
         finish = choice["finish_reason"]
-    if (finish not in ("stop", "length") or not isinstance(text, str) or not text.strip()
-            or len(text) > 131072 or any(type(n) is not int or not 0 <= n <= 10**8 for n in (incoming, outgoing))):
+        if calls and finish == "stop":      # some services say stop beside a tool call
+            finish = "tool_calls"
+    # A cut-off answer may hold half a tool call, which nobody should run.
+    if (finish not in ("stop", "length", "tool_calls") or (finish == "tool_calls") != bool(calls)
+            or not isinstance(text, str) or (not text.strip() and not calls)
+            or len(text) > 131072):
         raise ValueError()
     text.encode()
-    return {"id": "chatcmpl-" + uuid.uuid4().hex, "object": "chat.completion", "model": name,
-            "created": int(time.time()), "choices": [{"index": 0, "finish_reason": finish,
-            "message": {"role": "assistant", "content": text}}],
-            "usage": {"prompt_tokens": incoming, "completion_tokens": outgoing, "total_tokens": incoming + outgoing}}
+    return {"index": 0, "finish_reason": finish,
+            "message": {"role": "assistant", "content": text or None, **({"tool_calls": calls} if calls else {})}}
 
 
 class Transport:
@@ -78,6 +140,11 @@ class Transport:
         for name, spec in models.items():
             if (spec.provider == "local") != bool(spec.port):
                 raise ValueError("Only local models require a loopback port.")
+            parts = urlsplit(spec.url or "")
+            if (spec.provider == "compatible") != bool(spec.url) or (spec.url and (
+                    parts.scheme != "https" or not parts.hostname or parts.username or parts.password
+                    or parts.query or parts.fragment)):
+                raise ValueError("A compatible model needs url, an https address without a query or a user name.")
             if spec.provider == "bedrock":
                 if spec.key_env:
                     raise ValueError("Use the AWS credential chain for Bedrock.")
@@ -96,6 +163,7 @@ class Transport:
         spec = self.models[name]
         provider = spec.provider
         method = "GET" if body is None else "POST"
+        tools = set()
         headers = {"accept": "application/json", "accept-encoding": "identity"}
         if body is not None:
             headers["content-type"] = "application/json"
@@ -104,15 +172,21 @@ class Transport:
                 url = f"https://bedrock.{self.signer.region}.amazonaws.com/foundation-models"
             else:
                 url = self.signer.endpoint + "/model/" + quote(name, safe="") + "/converse"
+                tools = {t["function"]["name"] for t in body.get("tools") or []}
                 body = converse(body)
         else:
-            base = _BASE.get(provider, f"http://127.0.0.1:{spec.port}/v1")
+            base = (spec.url.rstrip("/") if spec.url else
+                    _BASE.get(provider, f"http://127.0.0.1:{spec.port}/v1"))
+            if provider == "openai" and body is not None:
+                # OpenAI's newer models refuse the old name for the same limit.
+                body = {("max_completion_tokens" if k == "max_tokens" else k): v for k, v in body.items()}
             url = base + ("/models" if body is None else "/chat/completions")
             if self.keys[name]:
                 headers["authorization"] = "Bearer " + self.keys[name]
             if provider == "anthropic" and body is None:
                 headers.pop("authorization", None)
                 headers.update({"x-api-key": self.keys[name] or "", "anthropic-version": "2023-06-01"})
+        offered = {t["function"]["name"] for t in (body or {}).get("tools") or []} if provider != "bedrock" else tools
         content = b"" if body is None else json.dumps(body, allow_nan=False).encode()
         if provider == "bedrock":
             headers = await asyncio.to_thread(self.signer.sign, method, url, headers, content)
@@ -132,7 +206,7 @@ class Transport:
                                                       for k in ("data", "modelSummaries", "models")):
                     raise ValueError()
                 return 200, None
-            return 200, translate(name, data, provider == "bedrock")
+            return 200, translate(name, data, provider == "bedrock", offered)
         finally:
             await response.aclose()
 

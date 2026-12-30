@@ -116,7 +116,7 @@ _TOOLS = [
             "What the tool gateway recorded: each tool call, resource read "
             "and prompt request an agent made through the ledger, with who "
             "made it, how it ended (delivered, tool_error, failed, denied, "
-            "stopped) and why. Give a session_id for one session in order, "
+            "stopped, or rehearsed when it was answered from a recording) and why. Give a session_id for one session in order, "
             "or a query to search tools, servers, agents, arguments and "
             "results. By default each row is a summary with sizes. Set "
             "include_content=true for the arguments and results themselves."

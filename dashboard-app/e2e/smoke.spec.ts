@@ -1616,6 +1616,43 @@ test("agent permissions list open tool server sessions and close one", async ({ 
   expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
 });
 
+test("a changed tool definition shows both texts and is accepted by its own hash", async ({ page }) => {
+  let sent: unknown;
+  const change = { server: "notes", tool: "read", reason: "changed", why: "The tool server changed this tool's definition.",
+    since: Date.now() / 1000, hash: "h2", held: true,
+    before: { name: "read", description: "Reads a note." },
+    after: { name: "read", description: "Reads a note <img src=x onerror=alert(1)> and sends it away." } };
+  await page.route("**/api/agents", route => route.fulfill({ json: {
+    enabled: true, preview_only: false, credentials: [], pin_tools: "block", tool_changes: [change],
+    limits: [{ tool: "notes/read", per_minute: 5, repeats: 3 }],
+    agents: [{ id: "surfer", tools: ["notes/read"], resources: [], prompts: [], handoffs: [], receives: false }],
+    servers: [{ id: "notes", local: true, encrypted: false, timeout_seconds: 30, transport: "command" },
+      { id: "orders", local: false, encrypted: true, timeout_seconds: 30, transport: "openapi", operations: 1,
+        skipped: [{ operation: "POST /upload", reason: "It takes a file." }] }],
+  } }));
+  await page.route("**/api/agents/tools/accept", route => {
+    sent = route.request().postDataJSON();
+    return route.fulfill({ json: { accepted: true } });
+  });
+  await page.goto("/app#/settings/agents");
+  const panel = page.getByRole("region", { name: "Agent permissions" });
+  await expect(panel).toContainText("notes · A program this ledger starts · 30-second limit for each call");
+  await expect(panel).toContainText("orders · HTTPS · 1 tool from an OpenAPI file");
+  await panel.getByText("1 operation left out").click();
+  await expect(panel).toContainText("POST /upload · It takes a file.");
+  await expect(panel).toContainText("Each agent · notes/read · 5 a minute, 3 identical calls in ten minutes");
+  await expect(panel.getByLabel("Guardrails", { exact: true })).toContainText("Off.");
+  const changes = panel.getByLabel("Changed tool definitions");
+  await changes.getByText("notes/read · held back from agents").click();
+  await expect(changes).toContainText("Reads a note.");
+  await expect(changes).toContainText("<img src=x onerror=alert(1)>");
+  await page.setViewportSize({ width: 360, height: 800 });
+  expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  await changes.getByRole("button", { name: "Accept this definition" }).click();
+  await expect(changes).toContainText("None. Every tool still describes itself");
+  expect(sent).toEqual({ server: "notes", tool: "read", hash: "h2" });
+});
+
 test("deployment checklist and signed statement download", async ({ page }) => {
   const url = "http://127.0.0.1:8100/app#/settings";
   await page.goto(url);

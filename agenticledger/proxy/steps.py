@@ -225,7 +225,7 @@ def _same_tool(model_name: str, tool: str) -> bool:
 
 
 _GATEWAY_STATUS = {"delivered": "ok", "tool_error": "error", "failed": "error", "denied": "denied",
-                   "stopped": "blocked"}
+                   "stopped": "blocked", "rehearsed": "ok"}
 
 
 _GATEWAY_FULL = "in this session's tool gateway records"
