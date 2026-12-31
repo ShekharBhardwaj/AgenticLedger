@@ -833,7 +833,8 @@ class AgentGateway:
             try:
                 waiting, news = await self.pins.check(app.state.store, server, definitions)
             except Exception:
-                logger.warning("Tool definitions of %s could not be compared", server, exc_info=True)
+                logger.warning("Tool definitions of %s could not be compared", server.replace("\n", " ").replace("\r", " "),
+                               exc_info=True)
                 if holds:
                     raise HTTPException(503, "The tool definitions could not be checked.") from None
                 return result

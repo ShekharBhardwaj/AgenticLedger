@@ -36,7 +36,13 @@ RATES = {
 }
 OPENAI, CLAUDE = "gpt-6-luna", "claude-haiku-5-5"
 SECRET = "sk-proj-" + "Qm7Rt2Xw9Lk4Vb8Nz3Hd6Jf1" + "Ps5Gy0Ca"      # made up for this test
-HOSTS = {"openai": "https://api.openai.com", "anthropic": "https://api.anthropic.com"}
+# The only addresses a call may go to. Nothing in a request can add one.
+ADDRESSES = {
+    "/v1/chat/completions": "https://api.openai.com/v1/chat/completions",
+    "/v1/responses": "https://api.openai.com/v1/responses",
+    "/v1/messages": "https://api.anthropic.com/v1/messages",
+    "/v1/messages/count_tokens": "https://api.anthropic.com/v1/messages/count_tokens",
+}
 
 
 def rates(model, prompt):
@@ -108,7 +114,7 @@ class Purse:
 def simulated(path, body):
     """An answer in the provider's shape that repeats the last thing it was told, stand-ins included."""
     wanted = json.dumps(body)
-    held = re.search(r"AGL_[A-Z_]+_[0-9a-f]+", wanted)
+    held = re.search(r"AGL_[A-Z_]{1,40}_[0-9a-f]{12}", wanted)
     word = held[0] if held else "7332" if "7332" in wanted else "ok"
     tool = bool(body.get("tools")) and "tool_result" not in wanted and '"tool"' not in wanted and "function_call_output" not in wanted
     arguments = json.dumps({"command": f"deploy {word}"})
@@ -194,9 +200,11 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             body = {}
         gate, model = self.server, body.get("model")
+        if path not in ADDRESSES:
+            return self.do_GET()
         if path.endswith("/count_tokens"):
             most = 0
-        elif model in RATES and path.endswith(("/messages", "/responses", "/chat/completions")):
+        elif model in RATES:
             most = body.get("max_tokens") or body.get("max_completion_tokens") or body.get("max_output_tokens") or 0
             if not most:        # an agent that sets no limit on the answer gets one here
                 most = 16_000
@@ -243,10 +251,10 @@ class Handler(BaseHTTPRequestHandler):
         return 200, raw
 
     def forward(self, raw):
-        provider = "anthropic" if "/messages" in self.path else "openai"
+        address = ADDRESSES[self.path.split("?")[0]] + ("?beta=true" if self.path.endswith("?beta=true") else "")
         keep = {k: v for k, v in self.headers.items() if k.lower() not in (
             "host", "content-length", "connection", "accept-encoding", "transfer-encoding")}
-        request = urllib.request.Request(HOSTS[provider] + self.path, raw, {**keep, "accept-encoding": "identity"})
+        request = urllib.request.Request(address, raw, {**keep, "accept-encoding": "identity"})
         try:
             reply = urllib.request.urlopen(request, timeout=300)
         except urllib.error.HTTPError as error:

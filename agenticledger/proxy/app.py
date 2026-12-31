@@ -4842,7 +4842,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                                      "Send JSON that is not compressed."}}, status_code=400)
             except Blocked as reason:
                 await _audit(None, request, "guardrail", team_name, f"/{path} refused · {reason}", actor_source="ingest")
-                return JSONResponse({"error": {"type": "policy_denied", "message": str(reason)}}, status_code=403)
+                return JSONResponse({"error": {"type": "policy_denied", "message": reason.message}}, status_code=403)
             if safe_body is not other:
                 await _audit(None, request, "guardrail", team_name, " ".join(
                     [f"/{path} · masked", *sorted(stand_ins)[:20]]), actor_source="ingest")
@@ -4855,7 +4855,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                 body_json = shield.masked(body_json)
                 await _audit(None, request, "guardrail", team_name, f"model call refused · {reason}",
                              actor_source="ingest")
-                return await _file_refusal("policy_denied", str(reason), status=403)
+                return await _file_refusal("policy_denied", reason.message, status=403)
             fresh = shield.news(meta.get("session_id"), stand_ins)
             if fresh:
                 await _audit(None, request, "guardrail", team_name, " ".join(

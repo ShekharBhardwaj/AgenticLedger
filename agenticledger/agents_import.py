@@ -45,7 +45,9 @@ def _telling(arguments):
 
 class Found:
     def __init__(self):
-        self.servers, self.secrets, self.skipped = {}, {}, []
+        self.servers, self.skipped = {}, []
+        # Each variable to set: where its value is today, and apart from that, the value itself.
+        self.variables, self.values = {}, {}
 
     def name(self, raw):
         base = re.sub(r"[^a-z0-9_-]+", "-", str(raw).lower()).strip("-_") or "server"
@@ -60,10 +62,11 @@ class Found:
         base = name = "AGENTICLEDGER_AGENT_SECRET_" + re.sub(
             r"[^A-Z0-9]+", "_", f"{server}_{label}".upper()).strip("_")
         count = 2
-        while name in self.secrets:         # two names that differ only in punctuation are two secrets
+        while name in self.variables:         # two names that differ only in punctuation are two secrets
             name, count = f"{base}_{count}", count + 1
         whole = _VARIABLE.fullmatch(value)
-        self.secrets[name] = (os.environ.get(whole[1]) if whole else value, whole[1] if whole else None)
+        self.variables[name] = whole[1] if whole else None
+        self.values[name] = os.environ.get(whole[1]) if whole else value
         return name
 
     def program(self, raw_name, command, arguments, env):
@@ -164,8 +167,8 @@ async def discover(found):
         def __contains__(self, _):
             return True
 
-    tools, before = {}, {name: os.environ.get(name) for name in found.secrets}
-    for name, (value, _) in found.secrets.items():
+    tools, before = {}, {name: os.environ.get(name) for name in found.variables}
+    for name, value in found.values.items():
         if value:
             os.environ[name] = value
 
@@ -231,9 +234,9 @@ def run(args) -> int:
     if found.servers:
         print(f"# From {path}. Add this to the ledger's settings file: agenticledger config path\n")
         print(render(found, args.agent, tools), end="")
-    if found.secrets:
+    if found.variables:
         print("\nSet these before the ledger starts. Their values are in the file you imported:", file=sys.stderr)
-        for name, (_, source) in found.secrets.items():
+        for name, source in found.variables.items():
             print(f"  {name}" + (f"  (the value of {source})" if source else ""), file=sys.stderr)
     for line in found.skipped:
         print(f"Not imported or only partly: {line}", file=sys.stderr)

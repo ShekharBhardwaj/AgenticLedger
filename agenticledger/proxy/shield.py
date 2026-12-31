@@ -51,6 +51,11 @@ _CACHED_CHARS = 32 * 1024 * 1024
 class Blocked(Exception):
     """The request holds something that must not go out. Its text names the kind, never the value."""
 
+    @property
+    def message(self):
+        """Written for the caller: which kind of value was found, never the value."""
+        return self.args[0]
+
 
 def _dump(value):
     try:
