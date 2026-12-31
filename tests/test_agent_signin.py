@@ -7,10 +7,9 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx2 as httpx
 import pytest
-from fastapi.testclient import TestClient
 
 from . import test_agents
-from .conftest import openai_response
+from .conftest import openai_response, visitor
 from .test_agent_reload import apply
 from .test_agent_stdio import SERVER
 from .test_agents import ADMIN, bearer, grant, rpc
@@ -76,7 +75,7 @@ def swap(program, known_as, code, **more):
 
 
 def connect(client, person, **more):
-    program = TestClient(client.app)
+    program = visitor(client)
     client_id = registered(program).json()["client_id"]
     code = answered(allow(person, request_for(client_id), **more)[1])["code"]
     given = swap(program, client_id, code)
@@ -90,7 +89,7 @@ def use(program, card):
 
 def test_the_whole_way_from_a_refusal_to_a_tool_call(ledger):
     c, _ = ledger(helper=["*"])
-    dana, program = joined(c), TestClient(c.app)
+    dana, program = joined(c), visitor(c)
     refused = program.post("/agents/mcp", json=rpc("initialize"))
     where = re.search(r'resource_metadata="([^"]+)"', refused.headers["www-authenticate"])[1]
     assert refused.status_code == 401 and where == BASE + "/.well-known/oauth-protected-resource/agents/mcp"
@@ -119,7 +118,7 @@ def test_the_whole_way_from_a_refusal_to_a_tool_call(ledger):
 
 def test_a_code_works_once_for_the_program_that_asked(ledger):
     c, _ = ledger(helper=["dana"])
-    dana, program = joined(c), TestClient(c.app)
+    dana, program = joined(c), visitor(c)
     client_id = registered(program).json()["client_id"]
     other = registered(program, client_name="Other").json()["client_id"]
 
@@ -141,7 +140,7 @@ def test_a_code_works_once_for_the_program_that_asked(ledger):
     "http://localhost:1/#x", "", 7])
 def test_an_answer_never_leaves_this_computer(ledger, place):
     c, _ = ledger(helper=["*"])
-    dana, program = joined(c), TestClient(c.app)
+    dana, program = joined(c), visitor(c)
     assert registered(program, redirect_uris=[place]).status_code == 400
     forged = base64.urlsafe_b64encode(json.dumps({"n": "x", "r": [place]}).encode()).rstrip(b"=").decode()
     good = registered(program).json()["client_id"]
@@ -152,7 +151,7 @@ def test_an_answer_never_leaves_this_computer(ledger, place):
 
 def test_a_port_may_differ_and_nothing_else(ledger):
     c, _ = ledger(helper=["*"])
-    dana, program = joined(c), TestClient(c.app)
+    dana, program = joined(c), visitor(c)
     client_id = registered(program).json()["client_id"]
     for place, status in (("http://localhost:61000/callback", 200), ("http://localhost:61000/other", 400), ("http://127.0.0.1:50123/callback", 400)):
         assert dana.get("/oauth/authorize", params=request_for(client_id, redirect_uri=place)).status_code == status
@@ -163,27 +162,27 @@ def test_a_port_may_differ_and_nothing_else(ledger):
 
 def test_only_the_person_can_allow_it(ledger):
     c, _ = ledger(helper=["*"])
-    dana, sam, program = joined(c), joined(c, "Sam"), TestClient(c.app)
+    dana, sam, program = joined(c), joined(c, "Sam"), visitor(c)
     client_id = registered(program, client_name="<script>x</script>").json()["client_id"]
     page = dana.get("/oauth/authorize", params=request_for(client_id))
     assert "<script>" not in page.text and "&lt;script&gt;" in page.text
     ticket = re.search(r'name="ticket" value="([^"]+)"', page.text)[1]
     data = {"ticket": ticket, "agent": "helper", "answer": "allow"}
-    hostile = TestClient(c.app, headers={"origin": "https://evil.example", "sec-fetch-site": "cross-site"}, cookies=dict(dana.cookies))
+    hostile = visitor(c, headers={"origin": "https://evil.example", "sec-fetch-site": "cross-site"}, cookies=dict(dana.cookies))
     assert hostile.post("/oauth/authorize", data=data).status_code == 403
     assert sam.post("/oauth/authorize", data=data).status_code == 400
     assert answered(allow(dana, request_for(client_id), answer="deny")[1])["error"] == "access_denied"
     assert answered(allow(dana, request_for(client_id), agent="boss")[1])["error"] == "access_denied"
-    stranger = TestClient(c.app, headers=HERE).get("/oauth/authorize", params=request_for(client_id))
+    stranger = visitor(c, headers=HERE).get("/oauth/authorize", params=request_for(client_id))
     assert stranger.status_code == 401 and "Sign in first" in stranger.text
     # The administrator's key is not a person.
-    assert TestClient(c.app, headers={**HERE, **ADMIN}).get("/oauth/authorize", params=request_for(client_id)).status_code == 401
+    assert visitor(c, headers={**HERE, **ADMIN}).get("/oauth/authorize", params=request_for(client_id)).status_code == 401
 
 
 def test_who_may_connect_and_when_that_ends(ledger):
     c, written = ledger(helper=["DANA"], boss=["sam"])
     dana, sam, erin = joined(c), joined(c, "Sam"), joined(c, "Erin")
-    client_id = registered(TestClient(c.app)).json()["client_id"]
+    client_id = registered(visitor(c)).json()["client_id"]
     assert erin.get("/oauth/authorize", params=request_for(client_id)).status_code == 403
     assert 'value="boss"' not in dana.get("/oauth/authorize", params=request_for(client_id)).text
     (one, hers), (two, his) = connect(c, dana), connect(c, sam)
@@ -201,7 +200,7 @@ def test_who_may_connect_and_when_that_ends(ledger):
 def test_a_company_group_can_be_named(ledger):
     c, _ = ledger(helper=["group:Platform"])
     dana = joined(c)
-    client_id = registered(TestClient(c.app)).json()["client_id"]
+    client_id = registered(visitor(c)).json()["client_id"]
     assert dana.get("/oauth/authorize", params=request_for(client_id)).status_code == 403
     c.portal.call(c.app.state.store._change, "UPDATE people SET groups=? WHERE name=?", ['["platform"]', "Dana"])
     program, card = connect(c, dana)

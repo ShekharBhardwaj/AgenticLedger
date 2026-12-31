@@ -7,13 +7,12 @@ import httpx2 as httpx
 import pytest
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
-from fastapi.testclient import TestClient
 
 from agenticledger import backup
 from agenticledger.proxy.joining import accounts, invites_allowed
 from agenticledger.proxy.oidc import OIDCConfig, b64url_encode
 
-from .conftest import openai_response
+from .conftest import openai_response, visitor
 
 HERE = {"sec-fetch-site": "same-origin"}
 ADMIN = {"x-agenticledger-api-key": "master"}
@@ -68,7 +67,7 @@ def ledger(proxy, monkeypatch):
 
 
 def browser(client):
-    return TestClient(client.app, headers=HERE)
+    return visitor(client, headers=HERE)
 
 
 def invite(client, admin=ADMIN, **body):
@@ -193,7 +192,7 @@ def test_access_changes_at_once(ledger):
 def test_another_site_cannot_use_a_link(ledger):
     c, _ = ledger()
     made = invite(c, who="Dana")
-    hostile = TestClient(c.app, headers={"origin": "https://evil.example", "sec-fetch-site": "cross-site"})
+    hostile = visitor(c, headers={"origin": "https://evil.example", "sec-fetch-site": "cross-site"})
     for path in ("/auth/join", "/auth/join/accept", "/auth/github/join"):
         assert hostile.post(path, json=link(made)).status_code == 403
 

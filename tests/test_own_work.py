@@ -10,7 +10,7 @@ from agenticledger.idp import DEFAULT_CLIENT_ID, LocalIdP
 from agenticledger.proxy.oidc import OIDCConfig, parse_role_map, parse_scope_map
 from agenticledger.proxy.people import members_see
 
-from .conftest import openai_response
+from .conftest import openai_response, visitor
 from .test_oidc import ISSUER, sign_in
 
 SAME = {"sec-fetch-site": "same-origin"}
@@ -34,7 +34,7 @@ class World:
         self.alice = self.person("alice")
 
     def person(self, name):
-        browser = TestClient(self.client.app, headers=SAME)
+        browser = visitor(self.client, headers=SAME)
         assert sign_in(browser, TestClient(self.idp_app), name).status_code == 302
         browser.who = browser.get("/api/whoami").json()
         browser.key = browser.post("/api/me/keys", json={"name": "k"}).json()["token"]

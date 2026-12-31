@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from agenticledger.idp import DEFAULT_CLIENT_ID, ROLE_MAP, LocalIdP
 from agenticledger.proxy.oidc import OIDCConfig, parse_role_map
 
-from .conftest import openai_response
+from .conftest import openai_response, visitor
 from .test_oidc import ISSUER, sign_in
 
 HERE = {"sec-fetch-site": "same-origin"}
@@ -30,7 +30,7 @@ def team(proxy):
         client.app.state.oidc.transport = httpx.ASGITransport(app=idp_app)
 
         def person(name):
-            browser = TestClient(client.app, headers=HERE)
+            browser = visitor(client, headers=HERE)
             done = sign_in(browser, TestClient(idp_app), name)
             return browser, done
         return client, person
@@ -159,7 +159,7 @@ def test_when_a_person_leaves_everything_of_theirs_ends(team):
     assert {"person_remove", "person_restore", "personal_key_issue", "auth_refused"} <= set(actions)
 
 
-async def test_a_key_made_while_its_owner_is_removed_does_not_work(team):
+def test_a_key_made_while_its_owner_is_removed_does_not_work(team):
     client, person = team()
     alice, _ = person("alice")
     carol, _ = person("carol")

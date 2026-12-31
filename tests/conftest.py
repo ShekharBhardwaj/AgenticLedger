@@ -147,6 +147,14 @@ class ProxyClient(TestClient):
         return super().websocket_connect(urljoin("ws://localhost", url), *args, **kwargs)
 
 
+def visitor(client: TestClient, **kwargs: Any) -> TestClient:
+    """Another browser or program at the same ledger. It shares the ledger's
+    event loop, because Postgres connections belong to the loop that opened them."""
+    other = TestClient(client.app, **kwargs)
+    other.portal = client.portal
+    return other
+
+
 @pytest.fixture
 def proxy() -> Callable[..., ProxyClient]:
     """Factory: build a wired proxy TestClient backed by a mock upstream.
