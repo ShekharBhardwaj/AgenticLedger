@@ -838,7 +838,7 @@ AGENTICLEDGER_GOOGLE_CLIENT_ID=...          # redirect address: https://ledger.e
 AGENTICLEDGER_GOOGLE_CLIENT_SECRET_FILE=/run/secrets/google
 ```
 
-An account without an invite is refused. No password is kept anywhere. **Change access** sets a new role or projects from the person's next request, and **Remove** ends everything. Where an identity provider is configured, invites are off unless you set `AGENTICLEDGER_INVITES=on`, so nobody gets in past your groups by accident.
+An account without an invite is refused, and the page says which account was used and what to do next. No password is kept anywhere. **Change access** sets a new role or projects from the person's next request, and **Remove** ends everything. Where an identity provider is configured, invites are off unless you set `AGENTICLEDGER_INVITES=on`, so nobody gets in past your groups by accident.
 
 **Scoped access.** `AGENTICLEDGER_OIDC_SCOPE_MAP=team-alpha=alpha,team-alpha=alpha-infra` makes anyone in `team-alpha` see exactly those projects: the lists, single sessions and runs, search, reports, exports, what-if, replay and the MCP tools all answer inside the scope, and anything outside it reads as not found. Work filed under no project is invisible to a scoped person until someone files it. A person in no mapped group is unscoped and sees everything their role allows, as before. Scoped editors can file work only under their own projects.
 

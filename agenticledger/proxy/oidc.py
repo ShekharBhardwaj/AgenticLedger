@@ -200,7 +200,7 @@ class OIDCClient:
                       if k.get("kty") == "RSA"}
 
     async def authorize_url(self, redirect_uri: str, state: str, nonce: str,
-                            challenge: str) -> str:
+                            challenge: str, **more: str) -> str:
         doc = await self.discovery()
         params = {
             "response_type": "code",
@@ -211,6 +211,7 @@ class OIDCClient:
             "nonce": nonce,
             "code_challenge": challenge,
             "code_challenge_method": "S256",
+            **more,
         }
         sep = "&" if "?" in doc["authorization_endpoint"] else "?"
         return doc["authorization_endpoint"] + sep + urlencode(params)

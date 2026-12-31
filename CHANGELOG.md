@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with `AGENTICLEDGER_INVITES=off`.
 - People can sign in with their own Google or GitHub account
   (`AGENTICLEDGER_GOOGLE_CLIENT_ID`, `AGENTICLEDGER_GITHUB_CLIENT_ID`). An
-  account without an invite is refused.
+  account without an invite is refused, on a page that says which account
+  was used, what to do next, and how to pick another.
 - `POST /api/people/{id}/access` changes what an invited person may do.
 
 ### Tool clients that sign in

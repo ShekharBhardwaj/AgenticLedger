@@ -1,5 +1,8 @@
 """People join by an invite: with their own Google or GitHub account, or with the link alone."""
+import base64
+import hashlib
 import json
+import re
 import time
 from urllib.parse import parse_qs, urlsplit
 
@@ -204,7 +207,8 @@ def test_an_account_and_an_invite(ledger, way):
     c, outside = ledger(account_config=KEYS)
     dana = browser(c)
     refused = with_account(dana, way, outside)
-    assert refused.status_code == 403 and "Ask an administrator for an invite" in refused.text
+    assert refused.status_code == 403 and "You need an invite" in refused.text and "dana@example.org" in refused.text
+    assert f'href="/auth/{way}/login?choose=1&amp;next=%2Fapp"' in refused.text      # and can try another account
     made = invite(c, who="Dana@example.org", role="editor", projects=["alpha"])
     assert [a["id"] for a in dana.post("/auth/join", json=link(made)).json()["accounts"]] == ["google", "github"]
     assert dana.post("/auth/join/accept", json=link(made)).status_code == 409   # the link alone is not enough here
@@ -256,7 +260,59 @@ def test_one_name_is_one_person(ledger):
     c, outside = ledger(account_config=KEYS)
     assert with_account(browser(c), "google", outside, link(invite(c))).status_code == 302
     clash = with_account(browser(c), "github", outside, link(invite(c)))
-    assert clash.status_code == 409 and "another way to sign in" in clash.text
+    assert clash.status_code == 409 and "Sign in with Google instead" in clash.text
+
+
+def test_the_same_address_is_sent_to_the_account_that_has_access(ledger):
+    c, outside = ledger(account_config=KEYS)
+    assert with_account(browser(c), "github", outside, link(invite(c))).status_code == 302
+    made = invite(c)
+    for body in (None, link(made)):
+        sent = with_account(browser(c), "google", outside, body)
+        assert sent.status_code == 409 and "Sign in with GitHub instead" in sent.text and "/auth/github/login" in sent.text
+    assert "need an invite" not in sent.text
+    # Someone who only took the address as a name does not get named as an account.
+    outside.google["email"] = "erin@example.org"
+    person = c.get("/api/people", headers=ADMIN).json()[0]["id"]
+    c.portal.call(c.app.state.store._change, "UPDATE people SET name=? WHERE id=?", ["erin@example.org", person])
+    clash = with_account(browser(c), "google", outside)
+    assert clash.status_code == 409 and "already in use here" in clash.text and "GitHub" not in clash.text
+
+
+def test_an_invite_that_is_over_says_what_to_do(ledger):
+    c, outside = ledger(account_config=KEYS)
+    made, dana = invite(c), browser(c)
+    urls = [dana.post("/auth/google/join", json=link(made)).json()["url"] for _ in range(2)]
+
+    def finish(url):
+        asked = {k: v[0] for k, v in parse_qs(urlsplit(url).query).items()}
+        assert asked["prompt"] == "select_account"      # an invite is for good, so the account is always asked for
+        outside.nonce = asked["nonce"]
+        dana.cookies.set("agenticledger_state", asked["state"])
+        return dana.get("/auth/google/callback", params={"code": "good", "state": asked["state"]}, follow_redirects=False)
+    assert finish(urls[0]).status_code == 302
+    dana.cookies.clear()
+    again = finish(urls[1])
+    assert again.status_code == 404 and "already used" in again.text and "sign in without an invite" in again.text
+
+
+def test_what_a_refusal_page_can_do(ledger):
+    c, outside = ledger(account_config=KEYS)
+    outside.google["email"] = '"><img src=x onerror=alert(1)>@example.org'
+    page = with_account(browser(c), "google", outside)
+    assert page.status_code == 403 and "<img src=x" not in page.text and "&lt;img src=x" in page.text
+    rules = page.headers["content-security-policy"]
+    script = re.search(r"<script>(.*?)</script>", page.text, re.S)[1]
+    assert "default-src 'none'" in rules and "unsafe-inline" not in rules.split("script-src")[1]
+    assert base64.b64encode(hashlib.sha256(script.encode()).digest()).decode() in rules
+    assert page.headers["x-frame-options"] == "DENY" and page.headers["cache-control"] == "no-store"
+    who = browser(c)
+    for path, asked in (("/auth/google/login", False), ("/auth/google/login?choose=1", True), ("/auth/github/login?choose=1", True)):
+        assert ("prompt=select_account" in who.get(path, follow_redirects=False).headers["location"]) is asked
+    stopped = who.get("/auth/github/login", follow_redirects=False).headers["location"]
+    state = parse_qs(urlsplit(stopped).query)["state"][0]
+    page = who.get("/auth/github/callback", params={"error": "access_denied", "state": state})
+    assert page.status_code == 400 and "stopped at GitHub" in page.text and "Try again" in page.text
 
 
 def test_only_the_browser_that_started_can_finish(ledger):
