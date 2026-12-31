@@ -191,6 +191,7 @@ import uvicorn  # noqa: E402
 from ..config import (
     DEFAULT_UPSTREAM_TIMEOUT,
     OPEN_TO_NETWORK,
+    agent_settings,
     apply_config,
     database_dsn,
     database_label,
@@ -280,6 +281,7 @@ app = serve(
     governance_config=os.environ.get("AGENTICLEDGER_GOVERNANCE") or None,
     guardrail_config=os.environ.get("AGENTICLEDGER_GUARDRAILS") or None,
     agent_config=os.environ.get("AGENTICLEDGER_AGENTS") or None,
+    agent_source=agent_settings,
     billing_config=os.environ.get("AGENTICLEDGER_BILLING") or None,
     listen_host=host,
     bedrock_gateway_url=os.environ.get("AGENTICLEDGER_BEDROCK_GATEWAY_URL") or None,

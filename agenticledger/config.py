@@ -701,6 +701,21 @@ def apply_config(explicit: Optional[str] = None) -> Optional[Path]:
     return path
 
 
+def agent_settings() -> Optional[str]:
+    """The [agents] settings as the file has them now. A value set in the environment still wins."""
+    name = "AGENTICLEDGER_AGENTS"
+    if name in os.environ and name not in applied_from_file:
+        return os.environ[name] or None
+    path = loaded_path or find_config()
+    if path is None:
+        return None
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Could not read {path}: {exc}") from None
+    return json.dumps(data["agents"]) if "agents" in data else None
+
+
 def restart_environment() -> dict[str, str]:
     """Rebuild file settings before exec, including those read during imports."""
     env = {key: value for key, value in os.environ.items() if key not in applied_from_file}

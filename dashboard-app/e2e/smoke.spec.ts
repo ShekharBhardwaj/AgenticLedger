@@ -1997,3 +1997,27 @@ test("an administrator removes a person and lets them back in", async ({ page })
   await everyone.getByRole("button", { name: "Let carol@example.test back in" }).click();
   await expect(everyone.getByRole("button", { name: "Remove carol@example.test" })).toBeVisible();
 });
+
+test("agent settings are looked at first and then applied without a restart", async ({ page }) => {
+  const asked: unknown[] = [];
+  let agents = ["support"];
+  await page.route("**/api/agents", route => route.fulfill({ json: { enabled: true, preview_only: false, can_reload: true,
+    credentials: [], servers: [], agents: agents.map(id => ({ id, tools: [], handoffs: [], receives: false })) } }));
+  await page.route("**/api/agents/reload", route => {
+    const body = route.request().postDataJSON();
+    asked.push(body);
+    if (body.apply) agents = ["support", "billing"];
+    return route.fulfill({ json: { mark: "m1", applied: Boolean(body.apply),
+      changes: { servers: { changed: ["orders"] }, agents: { added: ["billing"] }, other: ["policy_file"] } } });
+  });
+  await page.goto("/app#/settings/agents");
+  const file = page.getByRole("group", { name: "Settings file" });
+  await expect(file.getByRole("button", { name: "Apply these changes" })).toHaveCount(0);
+  await file.getByRole("button", { name: "Look for changes" }).click();
+  await expect(file.getByText("Agents added: billing")).toBeVisible();
+  await expect(file.getByText("Tool servers changed: orders")).toBeVisible();
+  await file.getByRole("button", { name: "Apply these changes" }).click();
+  await expect(file.getByRole("status")).toContainText("Applied.");
+  await expect(page.getByText("Manage credentials for support")).toBeVisible();
+  expect(asked).toEqual([{}, { apply: "m1" }]);
+});

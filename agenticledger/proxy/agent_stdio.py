@@ -38,12 +38,16 @@ class Process:
         self.waiting, self.serial = {}, 0
         self.established, self.ended = False, False
         self.starting = asyncio.Lock()
-        self.used, self.calls = time.time(), 0
+        self.used, self.calls, self.users = time.time(), 0, 0
         self.errors = deque(maxlen=20)
 
     @property
     def alive(self):
         return self.child is not None and self.child.returncode is None and not self.ended
+
+    @property
+    def busy(self):
+        return bool(self.users or self.waiting or self.starting.locked())
 
     async def start(self):
         if self.alive:
@@ -169,14 +173,19 @@ class Process:
                     await task
 
 
-class _Nothing:
-    """Stands where the HTTP carrier keeps its client. There is no connection to open or close."""
+class _Use:
+    """Stands where the HTTP carrier keeps its client. There is no connection to open or close, but
+    while a call holds it, its program is not ended under it."""
+
+    def __init__(self, process):
+        self.process = process
 
     async def __aenter__(self):
+        self.process.users += 1
         return self
 
     async def __aexit__(self, *_):
-        return None
+        self.process.users -= 1
 
     async def aclose(self):
         return None
@@ -188,7 +197,7 @@ class Pipe(Mcp):
     def __init__(self, process, guard, *, owned=False):
         # `owned`: the process belongs to a kept session and ends with it.
         self.process, self.guard, self.owned = process, guard, owned
-        self.client, self.definitions = _Nothing(), []
+        self.client, self.definitions = _Use(process), []
 
     @property
     def established(self):
@@ -250,13 +259,12 @@ class Processes:
     def take(self, server, owner, destination):
         key = (server, owner)
         process = self.held.get(key)
-        if process is None or process.ended:
+        if process is None or process.ended or process.destination != destination:
             if process:
-                self._close(process)
-                del self.held[key]
+                self._retire(self.held.pop(key))
             if len(self.held) >= MOST:
                 # The one unused for longest makes room. One with a call in flight is never taken away.
-                idle = [k for k, p in self.held.items() if not p.waiting and not p.starting.locked()]
+                idle = [k for k, p in self.held.items() if not p.busy]
                 if not idle:
                     raise DeliveryError
                 self._close(self.held.pop(min(idle, key=lambda k: self.held[k].used)))
@@ -266,8 +274,25 @@ class Processes:
         process.used = time.time()
         return process
 
+    def keep(self, servers):
+        """New settings: let go of every program whose entry changed or is gone."""
+        for key, process in list(self.held.items()):
+            if servers.get(key[0]) != process.destination:
+                self._retire(self.held.pop(key))
+
+    def _retire(self, process):
+        """End a program that takes no new calls, once the calls it already has are answered."""
+        async def last():
+            until = time.time() + process.destination.timeout + 5
+            while not process.ended and process.busy and time.time() < until:
+                await asyncio.sleep(0.05)
+            await process.close()
+        self._track(asyncio.create_task(last()))
+
     def _close(self, process):
-        task = asyncio.create_task(process.close())
+        self._track(asyncio.create_task(process.close()))
+
+    def _track(self, task):
         self.closing.add(task)
         task.add_done_callback(self.closing.discard)
 
@@ -275,8 +300,7 @@ class Processes:
         while self.held:
             await asyncio.sleep(5)
             for key, process in list(self.held.items()):
-                quiet = not process.waiting and not process.starting.locked()
-                if process.ended or (quiet and time.time() - process.used > IDLE_SECONDS):
+                if process.ended or (not process.busy and time.time() - process.used > IDLE_SECONDS):
                     del self.held[key]
                     self._close(process)
 

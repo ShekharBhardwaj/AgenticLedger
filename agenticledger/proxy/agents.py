@@ -1,5 +1,6 @@
 """Agent identities, exact MCP grants and directed agent-to-agent handoffs."""
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -7,6 +8,7 @@ import secrets
 import time
 import uuid
 from contextlib import suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -186,12 +188,16 @@ async def _body(request):
     raise HTTPException(400, "Expected a single JSON object.")
 
 
-class AgentGateway:
+class Settings:
+    """Everything the [agents] settings decide, read and checked in one go. Never changed afterwards:
+    new settings are a new object, so a request that started under one never sees half of another."""
+
     def __init__(self, config, authenticated, audit_enabled):
         if isinstance(config, str):
             config = json.loads(config)
         if config is None:
             config = {}
+        self.config, rules_text = config, ""
         if not isinstance(config, dict) or config.keys() - {
                 "servers", "identities", "preview_only", "a2a_url", "local_networks",
                 "roles", "attributes", "issuers", "policy_file", "policy_mode", "sessions_per_agent",
@@ -224,9 +230,7 @@ class AgentGateway:
         per_agent = config.get("sessions_per_agent", 8)
         if type(per_agent) is not int or not 1 <= per_agent <= 64:
             raise ValueError("sessions_per_agent must be a whole number from 1 to 64.")
-        self.sessions = Sessions(per_agent)
-        self.processes = Processes()
-        self.connections = {}
+        self.per_agent = per_agent
         identities = _table(config.get("identities", {}))
         self.a2a_url = Destination.parse({"url": config["a2a_url"]}).url.rstrip("/") if "a2a_url" in config else None
         self.a2a_peers = set()
@@ -282,10 +286,7 @@ class AgentGateway:
             raise ValueError("Agent execution requires dashboard authentication and auditing.")
         self.enabled = bool(identities or self.issuers) and not self.preview
         self.inbox = Inbox() if self.enabled and self.queued else None
-        self.transport = None
-        self.keys_transport = None
-        self.resolve = resolve
-        self.rules, self.differences = None, 0
+        self.rules = None
         if policy_file is not None:
             path = Path(policy_file).expanduser() if isinstance(policy_file, str) else None
             if path is None or not path.is_absolute():
@@ -296,8 +297,32 @@ class AgentGateway:
                 text = path.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError) as error:
                 raise ValueError(f"Cannot read the policy file {path}: {error}") from None
+            rules_text = text
             self.rules = Policy(text, roles=self.roles, attributes=self.attributes, servers=self.servers,
                                 identities=identities, issuers=self.issuers)
+        described = [[name, d.api.described] for name, d in sorted(self.servers.items()) if d.api]
+        # Names exactly these settings, the rules and API descriptions they point at included.
+        self.mark = hashlib.sha256(json.dumps([config, rules_text, described], sort_keys=True).encode()).hexdigest()
+
+    def changes(self, new):
+        """What another version of the settings would change, by name. No address and no key."""
+        def named(old, new):
+            return {word: names for word, names in (
+                ("added", sorted(new.keys() - old.keys())), ("removed", sorted(old.keys() - new.keys())),
+                ("changed", sorted(k for k in old.keys() & new.keys() if old[k] != new[k]))) if names}
+
+        def servers(settings):
+            raw = settings.config.get("servers", {})
+            return {k: (raw[k], d, d.api and d.api.described) for k, d in settings.servers.items()}
+
+        apart = ("servers", "identities")
+        other = {k for k in self.config.keys() | new.config.keys()
+                 if k not in apart and self.config.get(k) != new.config.get(k)}
+        if (self.rules and self.rules.text) != (new.rules and new.rules.text):
+            other.add("policy_file")
+        return {"servers": named(servers(self), servers(new)),
+                "agents": named(self.config.get("identities", {}), new.config.get("identities", {})),
+                "other": sorted(other)}
 
     def local(self, name):
         """A caller for a configured identity, as the permission check builds one."""
@@ -350,6 +375,41 @@ class AgentGateway:
     def permits(self, name, kind, target):
         return target in (self.handoffs if kind == "handoff" else self.grants[kind + "s"]).get(name, ())
 
+
+# The settings a request started under. It keeps them to its end, whatever is applied meanwhile.
+_HELD: ContextVar[Settings | None] = ContextVar("agent_settings", default=None)
+
+
+class AgentGateway:
+    def __init__(self, config, authenticated, audit_enabled, source=None):
+        self.proven = (authenticated, audit_enabled)
+        self.current = Settings(config, *self.proven)
+        self.source = source            # reads the settings as they are written now
+        self.applying = asyncio.Lock()
+        self.sessions = Sessions(self.current.per_agent)
+        self.processes = Processes()
+        self.connections = {}
+        self.transport = None
+        self.keys_transport = None
+        self.resolve = resolve
+        self.differences = 0
+
+    def __getattr__(self, name):
+        # Only for what is not the gateway's own: the settings answer.
+        if name in ("current", "proven"):
+            raise AttributeError(name)
+        return getattr(_HELD.get() or self.current, name)
+
+    async def apply(self, new):
+        """Put new settings in force for every request from here on. Calls in flight finish under the old ones."""
+        self.current, self.sessions.per_agent = new, new.per_agent
+        for session in list(self.sessions.open.values()):
+            actor = session.actor
+            known = actor.name in new.tools if actor.issuer == ISSUER else actor.issuer in new.issuers
+            if not new.enabled or not known or new.servers.get(session.server) != session.delivery_to:
+                await self.sessions.end(session, "settings")
+        self.processes.keep(new.servers)
+
     def summary(self):
         """How access is decided, for the operator's page. No rule text and no key."""
         return {"mode": self.mode, "rules": self.rules.rules if self.rules else [],
@@ -379,7 +439,7 @@ class AgentGateway:
             return Pipe(self.processes.take(server, owner, destination), guard)
         return (ApiCall if destination.api else Delivery)(destination, guard, self.wire(destination))
 
-    def install(self, app, require, audit, leader, recorder=None, run_stopped=None, shield=None):
+    def install(self, app, require, audit, leader, recorder=None, run_stopped=None, shield=None, own_keys=()):
         def record(request, actor, server, kind, item, arguments, marks, ref=None):
             # The tool column is plain data that survives metadata-only capture.
             # A resource address may carry private path segments, so it is content instead.
@@ -392,7 +452,41 @@ class AgentGateway:
                 raise HTTPException(403, "Agent management requires fleet access.")
             return actor
 
+        def own_inbox_key(settings):
+            if settings.inbox and settings.inbox.key.decode() in own_keys:
+                raise ValueError("Use a dedicated handoff encryption key.")
+            return settings
+
+        own_inbox_key(self.current)
+
+        @app.post("/api/agents/reload")
+        async def reload(request: Request):
+            """Read the settings again. Without `apply`, say what would change. With it, put exactly those in force."""
+            actor = await admin(request)
+            data = await _body(request)
+            if data.keys() - {"apply"} or ("apply" in data and not isinstance(data["apply"], str)):
+                raise HTTPException(400, "Send nothing to look, or apply with the mark you were shown.")
+            if self.source is None:
+                raise HTTPException(409, "This ledger was started without a settings file it can read again.")
+            async with self.applying:
+                try:
+                    new = own_inbox_key(await asyncio.to_thread(lambda: Settings(self.source(), *self.proven)))
+                except (ValueError, OSError) as error:
+                    # The settings in force stay as they are.
+                    raise HTTPException(400, f"Nothing was changed. {error}") from None
+                changes = self.current.changes(new)
+                answer = {"mark": new.mark, "changes": changes, "applied": False}
+                if "apply" not in data:
+                    return JSONResponse(answer, headers=_PRIVATE)
+                if data["apply"] != new.mark:
+                    raise HTTPException(409, "The settings changed again since you looked. Look at them once more.")
+                await audit(actor, request, "agent_settings_apply", new.mark[:16], json.dumps(changes), required=True)
+                await self.apply(new)
+            return JSONResponse(dict(answer, applied=True), headers=_PRIVATE)
+
         async def identify(request):
+            if _HELD.get() is None:
+                _HELD.set(self.current)
             if not self.enabled:
                 raise HTTPException(404, "Agent execution is disabled.")
             if "origin" in request.headers or request.url.query:
@@ -510,7 +604,7 @@ class AgentGateway:
                                  "tool_changes": await self.pins.pending(app.state.store),
                                  "pin_tools": self.pins.default, "limits": self.limits.rules,
                                  "credentials": credentials, "enabled": self.enabled,
-                                 "preview_only": self.preview}, headers=_PRIVATE)
+                                 "preview_only": self.preview, "can_reload": self.source is not None}, headers=_PRIVATE)
 
         @app.post("/api/agents/tools/accept")
         async def accept_tool(request: Request):
@@ -739,9 +833,8 @@ class AgentGateway:
             await dispatch(request, actor, "handoff", recipient, self.inboxes[recipient], transfer, decision=decision)
             return {"id": envelope["id"], "recipient": recipient}
 
-        if self.a2a_url:
-            from . import a2a
-            a2a.install(app, self, identify, audit, deliver)
+        from . import a2a
+        a2a.install(app, self, identify, audit, deliver)
 
         @app.post("/agents/inbox/claim")
         async def claim(request: Request):

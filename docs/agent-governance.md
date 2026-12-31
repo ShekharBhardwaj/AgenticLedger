@@ -379,6 +379,27 @@ python examples/tool-gateway/try_it.py
 starts a ledger of its own with a small tool program and a small web API,
 and checks each claim above that it can. It needs no provider key.
 
+## Change settings without a restart
+
+Edit the `[agents]` section or the rules file, then open **Settings → Agent
+permissions → Settings file**. **Look for changes** names what is different.
+**Apply these changes** puts exactly that in force. If the file changed again
+in between, nothing is applied and you look once more. A file with a mistake
+changes nothing, and the page says what is wrong.
+
+- Calls that are running finish under the earlier settings. The next call uses
+  the new ones. A permission you removed is gone at once.
+- Tool servers that did not change keep their programs and open sessions.
+  A session with a changed or removed server ends, and the agent starts a new one.
+- A key for a new tool server is read from the environment, so a new variable
+  still needs a restart. The page says when one is missing.
+- With several copies of the ledger, apply the change on each copy.
+
+The same through the API: `POST /api/agents/reload` with `{}` returns the
+changes and a `mark`. Send `{"apply": "<mark>"}` to apply them. Settings are
+never accepted in the request itself, because they can name programs to run.
+Only a person with access to the file can change what it says.
+
 ## Issue and revoke agent credentials
 
 Use **Settings → Agent permissions**, select an agent, expand **Manage

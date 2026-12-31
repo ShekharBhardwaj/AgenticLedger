@@ -162,6 +162,7 @@ class Policy:
     """A checked policy file, ready to decide."""
 
     def __init__(self, text, *, roles, attributes, servers, identities, issuers):
+        self.text = text
         cedar = _cedar()
         self.roles, self.attributes = tuple(roles), dict(attributes)
         self.servers, self.identities, self.issuers = set(servers), set(identities), set(issuers)

@@ -36,6 +36,7 @@ ENDINGS = {
     "credential": "The credential that opened it was revoked or expired.",
     "stop": "Stop all calls was switched on.",
     "operator": "An operator closed it.",
+    "settings": "New settings changed or removed its tool server or its agent.",
     "lost": "The tool server had dropped its side.",
     "not_local": "The tool server's name pointed outside the allowed network ranges.",
     "replaced": "The agent opened more connections than it may hold, and this was the oldest.",
@@ -91,6 +92,7 @@ class Session(Owned):
         # what the audit trail, the record and the operator's page show instead.
         self.id, self.ref = secrets.token_urlsafe(32), secrets.token_hex(6)
         self.actor, self.server, self.idle = actor, server, destination.idle
+        self.delivery_to = destination
         self.opened = self.used = time.time()
         self.calls, self.closed, self.guard = 0, False, None
         # One operation at a time: a browser does one thing at a time too.

@@ -59,7 +59,7 @@ from collections import Counter
 from contextlib import ExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import AsyncIterator, Optional
+from typing import AsyncIterator, Callable, Optional
 from urllib.parse import quote, urlparse
 
 import httpx2 as httpx
@@ -495,6 +495,7 @@ def create_app(
     managed_transport=None,
     governance_config: Optional[dict | str] = None,
     agent_config: Optional[dict | str] = None,
+    agent_source: Optional[Callable] = None,   # reads the agent settings again, for a change without a restart
     guardrail_config: Optional[dict | str] = None,
     billing_config: Optional[dict | str] = None,
     leader=None,
@@ -4384,15 +4385,14 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         await _require(request, ROLE_VIEWER)
         return JSONResponse(shield.summary(), headers={"Cache-Control": "no-store"})
 
-    agents = AgentGateway(agent_config, _auth_enabled, audit_enabled)
-    if agents.inbox and agents.inbox.key.decode() in (_api_key, _ingest_key, _audit_hmac_key, platform.key):
-        raise ValueError("Use a dedicated handoff encryption key.")
+    agents = AgentGateway(agent_config, _auth_enabled, audit_enabled, agent_source)
     async def _run_is_stopped(run_id: str) -> bool:
         if distributed:
             app.state.stopped_runs = set(await app.state.store.get_labels("stopped"))
         return run_id in app.state.stopped_runs
 
-    agents.install(app, _require, _audit, leader, ToolRecorder(app, _capture_level, _redactor), _run_is_stopped, shield)
+    agents.install(app, _require, _audit, leader, ToolRecorder(app, _capture_level, _redactor), _run_is_stopped, shield,
+                   (_api_key, _ingest_key, _audit_hmac_key, platform.key))
     app.state.agents = agents
 
     @app.post("/mcp")

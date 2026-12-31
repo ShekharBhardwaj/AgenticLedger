@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Tool settings without a restart
+
+- Changes to `[agents]` and the rules file can be looked at and applied
+  from Settings, or with `POST /api/agents/reload`. Running calls finish
+  under the earlier settings.
+
 ### People and their keys
 
 - A key can belong to a person: `person_id` on a team card or an agent
