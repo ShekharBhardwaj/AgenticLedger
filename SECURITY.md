@@ -50,6 +50,13 @@ Recommendations for any non-local deployment:
   environment variable the configuration names and is never sent to an agent.
   A call that is refused is not sent. See
   [agent governance](docs/agent-governance.md).
+- **Give each person their own way in.** Invite people, or let them sign in
+  with an account, instead of sharing `AGENTICLEDGER_API_KEY`. Send an invite
+  link privately: where no Google or GitHub sign-in is set up, whoever opens
+  it first gets in. Removing a person ends their sign-ins and keys at once.
+  See [setting up for a team](docs/teams.md).
+- **Protect backups like the database.** `agenticledger backup` writes one
+  file with every captured prompt and reply in it, and does not encrypt it.
 - **Secure the database.** Captured traffic is stored in SQLite or Postgres. Apply
   the same access controls, encryption-at-rest, and retention policy you would to any
   store of sensitive prompt data.

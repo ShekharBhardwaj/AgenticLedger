@@ -85,7 +85,7 @@ refused call goes nowhere. See [agent governance](../agent-governance.md).
 | `AGENTICLEDGER_REDACT=all` or a list (`email,ssn,credit_card,ip,api_key`), plus `AGENTICLEDGER_REDACT_PATTERNS` | Content fields are scrubbed before the write. Redaction is applied to stored data only; the call itself is forwarded untouched. |
 
 Other tables: labels (names, pins, projects, ceilings, icons and colors),
-API tokens (a SHA-256 hash of each token, never the token), the audit
+API tokens (a SHA-256 hash of each token, never the token, and the person who owns it), people who signed in (account identifier, email address, name, role, projects), invites (a hash of each link, never the link), the audit
 log (who did what, hash-chained), run signatures for loop inference, replay jobs and their steps, evaluation datasets (the expectations, rubrics and questions reviewers enter, kept until the dataset is deleted), answer reviews (reviewer, method, result), queued agent handoffs (encrypted), tool gateway records (for each call an agent makes through the agent gateway: who called, which server and tool, the outcome, the rules that decided, the caller's roles and attributes, and the session, run and user labels; the arguments and the result are kept at full capture only, after redaction), the roles and attributes given to an agent credential, governance approvals, published gateway rules, and monthly usage counters.
 
 What is never stored: the agent's provider key, the master key, the
@@ -101,6 +101,7 @@ the database), minted tokens in clear.
 | OTLP collector | `AGENTICLEDGER_OTEL_ENDPOINT` set | One span per call carrying metadata only (provider, model, tokens, cost, finish reason, temperature, max_tokens, session, agent, user and handoff ids), never prompt or response content, and audit rows as log records. One span per tool gateway call too (server, tool, outcome, reason, agent, session, run and user ids, the rules that decided), never arguments or results | Yes |
 | Agent tool servers and handoff inboxes | `[agents]` configured, and an agent calls through the gateway | The tool call or handoff the agent sent, to the fixed address you named for that server. The agent's own credential is never passed on | Yes |
 | An identity service's key address | `[agents.issuers]` with `keys_url` | A read-only fetch of the service's public signing keys; nothing is sent | Yes |
+| Google or GitHub | `AGENTICLEDGER_GOOGLE_CLIENT_ID` or `AGENTICLEDGER_GITHUB_CLIENT_ID` set, and a person signs in | The one-time sign-in code and the ledger's client ID and secret. The account's identifier, verified email address and name come back. No captured data | Yes |
 | Replay targets | `AGENTICLEDGER_REPLAY_API_KEY` or `AGENTICLEDGER_REPLAY_*` set, and an operator presses Replay | The captured prompt, re-sent to the target the operator chose | Yes |
 | cloudflared | An operator runs `agenticledger share` | Dashboard traffic over an https tunnel the operator opened; ends with `share --stop` | Yes |
 | api.github.com | An operator runs `agenticledger pricing update` | A read-only fetch of pricing packs; nothing is sent | Yes |

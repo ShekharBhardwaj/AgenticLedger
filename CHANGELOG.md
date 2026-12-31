@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-31
+
 ### Joining without a company sign-in
 
 - An administrator invites a person with a link that works once, for a role
@@ -105,11 +107,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrading from 0.18.0
 
-- Nothing to run. Two tables are added at the first start, and existing
-  records are not changed. 0.18.0 can still open the ledger afterwards.
-- Guardrails, tool limits and the single address are off or unused until
-  you configure or call them. The one new default is `pin_tools = "warn"`,
-  which reports a changed tool and stops nothing.
+- Nothing to run. Three tables and a few columns are added at the first
+  start, and existing records are not changed. 0.18.0 can still open the
+  ledger afterwards.
+- Two new defaults. `pin_tools = "warn"` reports a changed tool and stops
+  nothing. Administrators can make invites when `AGENTICLEDGER_API_KEY` is
+  set and no identity provider is. Nobody gets in without one, and
+  `AGENTICLEDGER_INVITES=off` turns it off.
+- Everything else here is off or unused until you configure or call it.
 
 ## [0.18.0] - 2026-12-28
 
@@ -2622,7 +2627,8 @@ Older releases predate this changelog. See the GitHub Releases page for history:
 https://github.com/ShekharBhardwaj/AgenticLedger/releases
 -->
 
-[Unreleased]: https://github.com/ShekharBhardwaj/AgenticLedger/compare/v0.18.0...HEAD
+[Unreleased]: https://github.com/ShekharBhardwaj/AgenticLedger/compare/v0.19.0...HEAD
+[0.19.0]: https://github.com/ShekharBhardwaj/AgenticLedger/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/ShekharBhardwaj/AgenticLedger/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/ShekharBhardwaj/AgenticLedger/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/ShekharBhardwaj/AgenticLedger/compare/v0.15.0...v0.16.0
