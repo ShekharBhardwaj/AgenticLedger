@@ -347,6 +347,37 @@ def test_a_whole_tool_conversation(tools):
     assert "example.net" not in json.dumps(sent[1]) and "REDACTED:email" in json.dumps(sent[1])
 
 
+def test_an_option_that_a_model_refuses_is_left_out(proxy):
+    sent = []
+
+    def handle(req):
+        if req.method == "GET":
+            return httpx.Response(200, json={"data": []})
+        body = json.loads(req.content)
+        sent.append(body)
+        said = ("set 'reasoning_effort' to 'none'" if body.get("tools") and body.get("reasoning_effort") != "none" else
+                "'temperature' does not support 0.2" if "temperature" in body else
+                "temperature and reasoning_effort are not the problem" if "broken" in json.dumps(body) else None)
+        if said:
+            return httpx.Response(400, json={"error": {"message": said}})
+        message = wants('{"order": 7}') if body.get("tools") else dict(content="Hello")
+        return httpx.Response(200, json=dict(
+            choices=[dict(message=message, finish_reason="tool_calls" if body.get("tools") else "stop")],
+            usage=dict(prompt_tokens=100, completion_tokens=30)))
+    client = proxy(managed_gateway=TOOLS, managed_transport=httpx.MockTransport(handle))
+    auth = issue(client)
+
+    def tries(**more):
+        before = len(sent)
+        return chat(client, auth, more.pop("text", "Hi"), **more).status_code, len(sent) - before
+
+    assert tries(text="broken", tools=[TOOL], temperature=0.2) == (502, 3)      # an end to it, and nothing learned
+    assert tries() == (200, 1) and "reasoning_effort" not in sent[-1]
+    assert tries(tools=[TOOL], temperature=0.2) == (200, 3)
+    assert tries(tools=[TOOL], temperature=0.2) == (200, 1)                     # remembered
+    assert tries(temperature=0.2) == (200, 1) and "reasoning_effort" not in sent[-1]
+
+
 def test_what_a_model_asks_tools_to_do_is_checked(tools):
     client, auth, sent, replies = tools
     replies += [wants('{"note": "classified"}'), wants('{"to": "amy@example.net"}'), wants("{}", name="wipe"),

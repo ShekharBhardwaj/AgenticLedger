@@ -136,6 +136,7 @@ class Transport:
         self.mock = mock
         self.keys = {}
         self.health = {}
+        self.refused = {}       # what a model was found not to take: "reasoning" beside tools, "temperature"
         self.signer = None
         for name, spec in models.items():
             if (spec.provider == "local") != bool(spec.port):
@@ -159,8 +160,8 @@ class Transport:
                     raise ValueError("Invalid provider credential.")
                 self.keys[name] = key
 
-    async def request(self, name, body=None):
-        spec = self.models[name]
+    async def request(self, name, body=None, without=frozenset()):
+        spec, sent = self.models[name], body
         provider = spec.provider
         method = "GET" if body is None else "POST"
         tools = set()
@@ -187,12 +188,38 @@ class Transport:
                 headers.pop("authorization", None)
                 headers.update({"x-api-key": self.keys[name] or "", "anthropic-version": "2023-06-01"})
         offered = {t["function"]["name"] for t in (body or {}).get("tools") or []} if provider != "bedrock" else tools
+        if body is not None and provider != "bedrock":
+            without = without | self.refused.get(name, frozenset())
+            if "reasoning" in without and offered:
+                body = {**body, "reasoning_effort": "none"}
+            if "temperature" in without:
+                body = {k: v for k, v in body.items() if k != "temperature"}
         content = b"" if body is None else json.dumps(body, allow_nan=False).encode()
         if provider == "bedrock":
             headers = await asyncio.to_thread(self.signer.sign, method, url, headers, content)
         request = httpx.Request(method, url, headers=headers, content=content)
         response = await self.client.send(request, stream=True)
         try:
+            if response.status_code == 400 and body is not None and provider in ("openai", "anthropic"):
+                # Newer models refuse a temperature, and OpenAI's refuse tools beside reasoning in chat
+                # completions. A refused request was not run, so asking again without it is safe.
+                # Remembered once it worked, so the next request is not refused first.
+                said = bytearray()
+                async for chunk in response.aiter_bytes():
+                    said.extend(chunk[:65536])
+                    if len(said) > 65536:
+                        break
+                named = set()
+                if provider == "openai" and offered and "reasoning_effort" not in body and b"reasoning_effort" in said:
+                    named.add("reasoning")
+                if "temperature" in body and b"temperature" in said:
+                    named.add("temperature")
+                if named:
+                    await response.aclose()
+                    status, value = await self.request(name, sent, without | named)
+                    if status == 200:
+                        self.refused[name] = self.refused.get(name, frozenset()) | named
+                    return status, value
             if response.status_code != 200:
                 return response.status_code, None
             buf = bytearray()

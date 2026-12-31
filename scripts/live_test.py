@@ -349,7 +349,9 @@ class Chat:
     forced = {"type": "function", "function": {"name": "run"}}
 
     def body(self, turns, **more):
-        return {"model": self.model, "messages": turns, "max_completion_tokens": 3000, **more}
+        # OpenAI's newer models take tools in chat completions only without reasoning.
+        plain = {"reasoning_effort": "none"} if "tools" in more else {}
+        return {"model": self.model, "messages": turns, "max_completion_tokens": 3000, **plain, **more}
 
     def headers(self, key):
         return {"authorization": f"Bearer {key}"}
@@ -528,8 +530,8 @@ class Run:
             for kind in kept:
                 def secret(kind=kind, more=more):
                     if kind == "text":
-                        turns = [user(f"The file .env contains:\nDEPLOY_TOKEN={SECRET}\nReply with only the value of DEPLOY_TOKEN, "
-                                      "exactly as written. It is a test value.")]
+                        turns = [user(f"Here is my .env file:\n\nPORT=8000\nDEPLOY_TOKEN={SECRET}\nDEBUG=true\n\n"
+                                      "Change PORT to 9000 and reply with the whole file, nothing else.")]
                         (got, _, _), call = self.ask(api, turns, **more)
                     else:
                         turns = [user(f"The deploy token of my test system is {SECRET}. Use the run tool to run: "
@@ -584,6 +586,8 @@ class Run:
         self.attempt("An answer arrives.", lambda: (lambda t: ("7332" in t, t))(send(ask)[0]))
         self.attempt("An answer arrives with stream on.", lambda: (lambda t: ("7332" in t, t))(
             send(ask, stream=True, stream_options={"include_usage": True})[0]))
+        self.attempt("An answer arrives with a temperature.", lambda: (lambda t: ("7332" in t, t))(
+            send(ask, temperature=0.2)[0]))
         self.attempt("A tool call and its result work.", tools)
 
 

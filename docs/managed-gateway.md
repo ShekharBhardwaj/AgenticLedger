@@ -81,6 +81,12 @@ The supported options are `temperature` from 0 to 1, `max_tokens` (or
 `stream_options` and, on routes that allow them, tools. Provider limits still
 apply. Images, extra options, browser origins and query strings are rejected.
 
+**Options a model does not take.** Some newer OpenAI and Anthropic models
+refuse a temperature, and some of OpenAI's take tools here only without
+reasoning. When a model refuses a request for that reason, the gateway asks
+once more without the temperature, or with reasoning off, and remembers it
+for that model until the restart. So one app works with old and new models.
+
 **Streaming.** With `stream: true` the answer has the streaming format, but
 it is sent only after the whole answer has passed the output rules. Clients
 that need the format work. The first words do not arrive earlier.

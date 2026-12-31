@@ -43,6 +43,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `provider = "compatible"` for any service that speaks OpenAI chat
   completions over https.
 - OpenAI models get `max_completion_tokens`, which its newer models need.
+- Newer models that refuse a temperature, or tools beside reasoning, are
+  asked again without it. The app got HTTP 502 before.
 
 ### Fixed
 
