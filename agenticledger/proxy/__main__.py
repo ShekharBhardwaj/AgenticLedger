@@ -34,6 +34,8 @@ Reads config from environment variables. The main ones (the README has the full 
     AGENTICLEDGER_OIDC_CLIENT_SECRET    The client secret, if the provider issued one; _FILE accepted
     AGENTICLEDGER_OIDC_ROLE_MAP         group=role pairs, comma separated; a person whose groups
                                         map to nothing is refused (default: none, so everyone is)
+    AGENTICLEDGER_PERSONAL_KEYS         on lets each signed-in person make keys for their own agents
+                                        (default: off, so only an administrator hands out keys)
     AGENTICLEDGER_OIDC_SCOPE_MAP        group=project pairs, comma separated (a group may repeat):
                                         a person in a mapped group sees only those projects,
                                         unfiled work included in nothing; a person in no mapped
@@ -317,6 +319,7 @@ app = serve(
         max_seconds=float(os.environ.get("AGENTICLEDGER_SESSION_MAX_HOURS", "168")) * 3600,
         provider_name=os.environ.get("AGENTICLEDGER_OIDC_PROVIDER_NAME") or None,
     ),
+    personal_keys=os.environ.get("AGENTICLEDGER_PERSONAL_KEYS", "").lower() in ("1", "true", "yes", "on"),
     notify_config=NotifyConfig(
         webhook_url=os.environ.get("AGENTICLEDGER_ALERT_WEBHOOK_URL"),
         format=os.environ.get("AGENTICLEDGER_ALERT_FORMAT", "auto"),

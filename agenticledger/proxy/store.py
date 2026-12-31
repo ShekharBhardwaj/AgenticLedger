@@ -61,6 +61,10 @@ _MIGRATION_COLUMNS = [
     ("iteration",          "INTEGER"),
     ("loop_flags",         "TEXT"),   # JSON list of flags raised by THIS call
     ("team",               "TEXT"),   # ingest-token (team card) attribution
+    # Whose key made the call. With it, user_id is that person's own name, and what
+    # the caller wrote instead is kept beside it. Without it, user_id is only a claim.
+    ("person_id",          "TEXT"),
+    ("user_label",         "TEXT"),
 ]
 
 # One meaning of "spend" for every total, the same one the budget walls use:
@@ -304,6 +308,10 @@ def _record_deletes(*, user: bool, pg: bool) -> dict[str, str]:
     if not user:
         statements["events_deleted"] = f"DELETE FROM agent_events WHERE {sessions}"
     statements["calls_deleted"] = f"DELETE FROM llm_calls WHERE action_id IN ({actions})"
+    if user:
+        # Someone else's call that named this user stays, without the name.
+        statements["labels_cleared"] = f"UPDATE llm_calls SET user_label = NULL WHERE user_label = {param}"
+        statements["gateway_labels_cleared"] = f"UPDATE gateway_tool_calls SET user_label = NULL WHERE user_label = {param}"
     return statements
 
 
@@ -516,6 +524,27 @@ def _iteration_row(d: dict) -> dict:
     return d
 
 
+# A key with the person it belongs to, when it belongs to one.
+_OWNED_TOKEN = """SELECT t.*, p.email AS person_email, p.name AS person_name, p.removed_at AS person_removed_at
+    FROM api_tokens t LEFT JOIN people p ON p.id = t.person_id """
+
+
+def _leaving(now: float, *, pg: bool) -> dict[str, str]:
+    """What ends when a person leaves. One transaction, so there is no moment with half of it done."""
+    who, at = "$1" if pg else "?1", repr(float(now))
+    return {
+        "removed": f"UPDATE people SET removed_at = {at} WHERE id = {who} AND removed_at IS NULL",
+        "signins_ended": f"UPDATE signins SET revoked_at = {at} WHERE person_id = {who} AND revoked_at IS NULL",
+        "keys_ended": f"UPDATE api_tokens SET revoked_at = {at} WHERE person_id = {who} AND revoked_at IS NULL",
+    }
+
+
+def _listed_token(row: dict[str, Any]) -> dict[str, Any]:
+    """A key as lists show it: never its hash."""
+    row.pop("token_hash", None)
+    return row
+
+
 def _signin_scope(row: dict[str, Any]) -> dict[str, Any]:
     """The projects column back to a list (None stays None: unscoped)."""
     raw = row.get("projects")
@@ -536,7 +565,7 @@ def _person_row(row: dict[str, Any]) -> dict[str, Any]:
             row["groups"] = json.loads(raw)
         except ValueError:
             row["groups"] = []
-    for col in ("created_at", "last_login_at"):
+    for col in ("created_at", "last_login_at", "removed_at"):
         val = row.get(col)
         if isinstance(val, (int, float)):
             row[col] = datetime.datetime.fromtimestamp(val, tz=datetime.timezone.utc).isoformat()
@@ -688,6 +717,8 @@ class Store(ABC):
         loop_flags: Optional[str] = None,
         team: Optional[str] = None,
         budget_estimate_usd: Optional[float] = None,
+        person_id: Optional[str] = None,
+        user_label: Optional[str] = None,
     ) -> None: ...
 
     @abstractmethod
@@ -1097,6 +1128,17 @@ class Store(ABC):
     async def revoke_signin(self, signin_id: str, now: float) -> int: ...
 
     @abstractmethod
+    async def remove_person(self, person_id: str, now: float) -> dict[str, int]:
+        """The person leaves: their sign-ins and every key they own end in one
+        step, and they cannot sign in until they are let back in."""
+        ...
+
+    @abstractmethod
+    async def restore_person(self, person_id: str) -> int:
+        """Let a removed person sign in again. Their old keys stay ended."""
+        ...
+
+    @abstractmethod
     async def revoke_signins_for(self, person_id: str, now: float) -> int:
         """Sign a person out everywhere. Returns how many sign-ins ended."""
         ...
@@ -1277,6 +1319,8 @@ class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatase
         """)
         with contextlib.suppress(Exception):
             await db.execute("ALTER TABLE people ADD COLUMN projects TEXT")
+        with contextlib.suppress(Exception):
+            await db.execute("ALTER TABLE people ADD COLUMN removed_at REAL")
         await db.execute("""
             CREATE TABLE IF NOT EXISTS signins (
                 id           TEXT PRIMARY KEY,
@@ -1375,12 +1419,15 @@ class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatase
             await db.execute("ALTER TABLE api_tokens ADD COLUMN budget_daily REAL")
         # 0.15 fleet refusal controls: a team card's own allow and deny lists.
         # entitlements: the roles and attributes an agent credential carries.
-        for col in ("allow_models", "deny_models", "allow_providers", "deny_providers", "entitlements"):
+        for col in ("allow_models", "deny_models", "allow_providers", "deny_providers", "entitlements", "person_id"):
             with contextlib.suppress(Exception):
                 await db.execute(f"ALTER TABLE api_tokens ADD COLUMN {col} TEXT")
         # The kept tool server session a gateway call used, on a table made before sessions.
         with contextlib.suppress(Exception):
             await db.execute("ALTER TABLE gateway_tool_calls ADD COLUMN tool_session TEXT")
+        for col in ("person_id", "user_label"):
+            with contextlib.suppress(Exception):
+                await db.execute(f"ALTER TABLE gateway_tool_calls ADD COLUMN {col} TEXT")
         # 0.11 spend meter: a run's cost ceiling rides its label row.
         with contextlib.suppress(Exception):
             await db.execute("ALTER TABLE labels ADD COLUMN budget_usd REAL")
@@ -1412,7 +1459,8 @@ class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatase
                    status_code=200, error_detail=None, framework=None,
                    thread_id=None, step_index=None, turn_index=None,
                    prev_action_id=None, run_id=None, iteration=None,
-                   loop_flags=None, team=None, billing=None, budget_estimate_usd=None) -> None:
+                   loop_flags=None, team=None, billing=None, budget_estimate_usd=None,
+                   person_id=None, user_label=None) -> None:
         args = (
             """
             INSERT INTO llm_calls
@@ -1425,8 +1473,9 @@ class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatase
                  status_code, error_detail,
                  cache_read_tokens, cache_write_tokens, thinking, framework,
                  thread_id, step_index, turn_index, prev_action_id,
-                 run_id, iteration, loop_flags, team, cache_write_1h_tokens, reasoning_tokens, pricing_evidence, budget_estimate_usd)
-            VALUES (?,?,?,?,?, ?,?,?,?,?, ?,?,?, ?,?,?,?,?, ?,?,?, ?,?,?,?, ?,?, ?,?,?,?, ?,?,?,?, ?,?,?,?, ?,?,?,?)
+                 run_id, iteration, loop_flags, team, cache_write_1h_tokens, reasoning_tokens, pricing_evidence, budget_estimate_usd,
+                 person_id, user_label)
+            VALUES (?,?,?,?,?, ?,?,?,?,?, ?,?,?, ?,?,?,?,?, ?,?,?, ?,?,?,?, ?,?, ?,?,?,?, ?,?,?,?, ?,?,?,?, ?,?,?,?,?,?)
             """,
             (
                 action_id, session_id, req.timestamp, req.model_id, req.provider,
@@ -1445,7 +1494,7 @@ class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatase
                 thread_id, step_index, turn_index, prev_action_id,
                 run_id, iteration, loop_flags, team,
                 resp.cache_write_1h_tokens, resp.reasoning_tokens,
-                json.dumps(price_evidence(req, resp), separators=(",", ":")), budget_estimate_usd,
+                json.dumps(price_evidence(req, resp), separators=(",", ":")), budget_estimate_usd, person_id, user_label,
             ),
         )
         if billing:
@@ -2044,31 +2093,29 @@ class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatase
             await cur.fetchone()
 
     async def create_token(self, token_id, name, token_hash, role, created_at, expires_at,
-                           budget_daily=None, policy=None, entitlements=None) -> None:
+                           budget_daily=None, policy=None, entitlements=None, person_id=None) -> None:
         lists = _policy_columns(policy)
         await self._db.execute(
             "INSERT INTO api_tokens (token_id, name, token_hash, role, created_at, expires_at, "
-            "budget_daily, allow_models, deny_models, allow_providers, deny_providers, entitlements) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            (token_id, name, token_hash, role, created_at, expires_at, budget_daily, *lists, entitlements),
+            "budget_daily, allow_models, deny_models, allow_providers, deny_providers, entitlements, person_id) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (token_id, name, token_hash, role, created_at, expires_at, budget_daily, *lists, entitlements, person_id),
         )
         await self._db.commit()
 
     async def get_token_by_hash(self, token_hash: str) -> Optional[dict[str, Any]]:
         async with self._db.execute(
-            "SELECT * FROM api_tokens WHERE token_hash = ?", (token_hash,)
+            _OWNED_TOKEN + "WHERE t.token_hash = ?", (token_hash,)
         ) as cur:
             row = await cur.fetchone()
         return dict(row) if row else None
 
     async def list_tokens(self) -> list[dict[str, Any]]:
         async with self._db.execute(
-            "SELECT token_id, name, role, created_at, expires_at, revoked_at, budget_daily, "
-            "allow_models, deny_models, allow_providers, deny_providers, entitlements "
-            "FROM api_tokens ORDER BY created_at DESC"
+            _OWNED_TOKEN + "ORDER BY t.created_at DESC"
         ) as cur:
             rows = await cur.fetchall()
-        return [dict(r) for r in rows]
+        return [_listed_token(dict(r)) for r in rows]
 
     async def revoke_token(self, token_id: str, revoked_at: float) -> int:
         async with self._db.execute(
@@ -2126,7 +2173,7 @@ class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatase
         async with self._db.execute(
             "SELECT s.id, s.person_id, s.created_at, s.last_seen_at, s.expires_at, s.client, "
             "p.role, p.email, p.name, p.projects FROM signins s JOIN people p ON p.id = s.person_id "
-            "WHERE s.id = ? AND s.revoked_at IS NULL", (signin_id,)
+            "WHERE s.id = ? AND s.revoked_at IS NULL AND p.removed_at IS NULL", (signin_id,)
         ) as cur:
             row = await cur.fetchone()
         return _signin_scope(dict(row)) if row else None
@@ -2139,6 +2186,15 @@ class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatase
         cur = await self._db.execute(
             "UPDATE signins SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
             (now, signin_id))
+        await self._db.commit()
+        return cur.rowcount
+
+    async def remove_person(self, person_id: str, now: float) -> dict[str, int]:
+        return await self._atomic_delete(_leaving(now, pg=False), person_id)
+
+    async def restore_person(self, person_id: str) -> int:
+        cur = await self._db.execute(
+            "UPDATE people SET removed_at = NULL WHERE id = ? AND removed_at IS NOT NULL", (person_id,))
         await self._db.commit()
         return cur.rowcount
 
@@ -2309,7 +2365,8 @@ def _agent_event_row(d: dict) -> dict:
 
 _GATEWAY_CALL_COLUMNS = (
     "id", "timestamp", "latency_ms", "agent", "token_id", "issuer", "attributes", "server", "tool", "kind",
-    "session_id", "run_id", "user_id", "arguments", "result", "outcome", "reason", "decided_by", "truncated", "tool_session")
+    "session_id", "run_id", "user_id", "arguments", "result", "outcome", "reason", "decided_by", "truncated", "tool_session",
+    "person_id", "user_label")
 _GATEWAY_CALL_TABLE = """
     CREATE TABLE IF NOT EXISTS gateway_tool_calls (
         id          TEXT PRIMARY KEY,
@@ -2331,7 +2388,9 @@ _GATEWAY_CALL_TABLE = """
         reason      TEXT,
         decided_by  TEXT,
         truncated   INTEGER NOT NULL DEFAULT 0,
-        tool_session TEXT
+        tool_session TEXT,
+        person_id   TEXT,
+        user_label  TEXT
     )
 """
 _GATEWAY_CALL_INDEXES = (
@@ -2350,7 +2409,7 @@ def _gateway_call_tuple(row: dict) -> tuple:
             row.get("issuer"), text("attributes"), row["server"], row.get("tool"), row["kind"],
             row.get("session_id"), row.get("run_id"), row.get("user_id"), text("arguments"), text("result"),
             row["outcome"], row.get("reason"), text("decided_by"), int(bool(row.get("truncated"))),
-            row.get("tool_session"))
+            row.get("tool_session"), row.get("person_id"), row.get("user_label"))
 
 
 def _gateway_call_row(row: dict) -> dict:
@@ -2543,6 +2602,7 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
                 )
             """)
             await conn.execute("ALTER TABLE people ADD COLUMN IF NOT EXISTS projects TEXT")
+            await conn.execute("ALTER TABLE people ADD COLUMN IF NOT EXISTS removed_at DOUBLE PRECISION")
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS signins (
                     id           TEXT PRIMARY KEY,
@@ -2637,9 +2697,10 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
             """)
             await conn.execute(
                 "ALTER TABLE api_tokens ADD COLUMN IF NOT EXISTS budget_daily DOUBLE PRECISION")
-            for col in ("allow_models", "deny_models", "allow_providers", "deny_providers", "entitlements"):
+            for col in ("allow_models", "deny_models", "allow_providers", "deny_providers", "entitlements", "person_id"):
                 await conn.execute(f"ALTER TABLE api_tokens ADD COLUMN IF NOT EXISTS {col} TEXT")
-            await conn.execute("ALTER TABLE gateway_tool_calls ADD COLUMN IF NOT EXISTS tool_session TEXT")
+            for col in ("tool_session", "person_id", "user_label"):
+                await conn.execute(f"ALTER TABLE gateway_tool_calls ADD COLUMN IF NOT EXISTS {col} TEXT")
             await conn.execute(
                 "ALTER TABLE labels ADD COLUMN IF NOT EXISTS budget_usd DOUBLE PRECISION")
             for col in ("icon", "color"):
@@ -2678,7 +2739,8 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
                    status_code=200, error_detail=None, framework=None,
                    thread_id=None, step_index=None, turn_index=None,
                    prev_action_id=None, run_id=None, iteration=None,
-                   loop_flags=None, team=None, checkpoint=None, billing=None, budget_estimate_usd=None) -> None:
+                   loop_flags=None, team=None, checkpoint=None, billing=None, budget_estimate_usd=None,
+                   person_id=None, user_label=None) -> None:
         async with self._pool.acquire() as conn, (
             conn.transaction() if checkpoint or billing else contextlib.nullcontext()
         ):
@@ -2694,7 +2756,8 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
                      status_code, error_detail,
                      cache_read_tokens, cache_write_tokens, thinking, framework,
                      thread_id, step_index, turn_index, prev_action_id,
-                     run_id, iteration, loop_flags, team, cache_write_1h_tokens, reasoning_tokens, pricing_evidence, budget_estimate_usd)
+                     run_id, iteration, loop_flags, team, cache_write_1h_tokens, reasoning_tokens, pricing_evidence, budget_estimate_usd,
+                     person_id, user_label)
                 VALUES
                     ($1,$2,to_timestamp($3),$4,$5,
                      $6::jsonb,$7::jsonb,$8,$9::jsonb,$10,
@@ -2705,7 +2768,7 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
                      $26,$27,
                      $28,$29,$30,$31,
                      $32,$33,$34,$35,
-                     $36,$37,$38,$39,$40,$41,$42,$43)
+                     $36,$37,$38,$39,$40,$41,$42,$43,$44,$45)
                 """,
                 action_id,
                 session_id,
@@ -2725,7 +2788,7 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
                 thread_id, step_index, turn_index, prev_action_id,
                 run_id, iteration, loop_flags, team,
                 resp.cache_write_1h_tokens, resp.reasoning_tokens,
-                json.dumps(price_evidence(req, resp), separators=(",", ":")), budget_estimate_usd,
+                json.dumps(price_evidence(req, resp), separators=(",", ":")), budget_estimate_usd, person_id, user_label,
             )
             if billing:
                 await conn.execute(dataset_store._sql(platform_admin.METER), *billing)
@@ -3303,31 +3366,29 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
             await conn.fetchval("SELECT 1 FROM llm_calls LIMIT 1")
 
     async def create_token(self, token_id, name, token_hash, role, created_at, expires_at,
-                           budget_daily=None, policy=None, entitlements=None) -> None:
+                           budget_daily=None, policy=None, entitlements=None, person_id=None) -> None:
         lists = _policy_columns(policy)
         async with self._pool.acquire() as conn:
             await conn.execute(
                 "INSERT INTO api_tokens (token_id, name, token_hash, role, created_at, expires_at, "
-                "budget_daily, allow_models, deny_models, allow_providers, deny_providers, entitlements) "
-                "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
-                token_id, name, token_hash, role, created_at, expires_at, budget_daily, *lists, entitlements,
+                "budget_daily, allow_models, deny_models, allow_providers, deny_providers, entitlements, person_id) "
+                "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+                token_id, name, token_hash, role, created_at, expires_at, budget_daily, *lists, entitlements, person_id,
             )
 
     async def get_token_by_hash(self, token_hash: str) -> Optional[dict[str, Any]]:
         async with self._pool.acquire() as conn:
             row = await conn.fetchrow(
-                "SELECT * FROM api_tokens WHERE token_hash = $1", token_hash
+                _OWNED_TOKEN + "WHERE t.token_hash = $1", token_hash
             )
         return _pg_plain(row) if row else None
 
     async def list_tokens(self) -> list[dict[str, Any]]:
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
-                "SELECT token_id, name, role, created_at, expires_at, revoked_at, budget_daily, "
-                "allow_models, deny_models, allow_providers, deny_providers, entitlements "
-                "FROM api_tokens ORDER BY created_at DESC"
+                _OWNED_TOKEN + "ORDER BY t.created_at DESC"
             )
-        return [_pg_plain(r) for r in rows]
+        return [_listed_token(_pg_plain(r)) for r in rows]
 
     async def revoke_token(self, token_id: str, revoked_at: float) -> int:
         async with self._pool.acquire() as conn:
@@ -3381,7 +3442,7 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
             row = await conn.fetchrow(
                 "SELECT s.id, s.person_id, s.created_at, s.last_seen_at, s.expires_at, s.client, "
                 "p.role, p.email, p.name, p.projects FROM signins s JOIN people p ON p.id = s.person_id "
-                "WHERE s.id = $1 AND s.revoked_at IS NULL", signin_id)
+                "WHERE s.id = $1 AND s.revoked_at IS NULL AND p.removed_at IS NULL", signin_id)
         return _signin_scope(_pg_plain(row)) if row else None
 
     async def touch_signin(self, signin_id: str, now: float) -> None:
@@ -3393,6 +3454,17 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
             result = await conn.execute(
                 "UPDATE signins SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL",
                 now, signin_id)
+        return int(result.split()[-1])
+
+    async def remove_person(self, person_id: str, now: float) -> dict[str, int]:
+        async with self._pool.acquire() as conn, conn.transaction():
+            return {key: int((await conn.execute(sql, person_id)).split()[-1])
+                    for key, sql in _leaving(now, pg=True).items()}
+
+    async def restore_person(self, person_id: str) -> int:
+        async with self._pool.acquire() as conn:
+            result = await conn.execute(
+                "UPDATE people SET removed_at = NULL WHERE id = $1 AND removed_at IS NOT NULL", person_id)
         return int(result.split()[-1])
 
     async def revoke_signins_for(self, person_id: str, now: float) -> int:

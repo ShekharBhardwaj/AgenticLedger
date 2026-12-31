@@ -158,6 +158,15 @@ def carried(actor):
     return {"roles": list(roles), "attributes": dict(attributes)} if roles or attributes else None
 
 
+def owned_marks(actor, marks):
+    """The person a credential belongs to is the user. What the caller wrote stays beside the name."""
+    person = getattr(actor, "person", "")
+    if not person:
+        return marks
+    said = marks.get("user_id")
+    return {**marks, "person_id": actor.person_id, "user_id": person, "user_label": said if said != person else None}
+
+
 class Recorder:
     def __init__(self, app, level, redactor):
         self.app, self.level, self.redactor = app, level, redactor
@@ -181,7 +190,7 @@ class Record:
             # A caller from an identity service is written as the rules see it: "issuer:subject".
             "agent": getattr(actor, "entity", "") or actor.name, "token_id": actor.token_id, "issuer": getattr(actor, "issuer", ISSUER),
             "attributes": carried(actor),
-            "server": server, "tool": tool, "kind": kind, **marks,
+            "server": server, "tool": tool, "kind": kind, **owned_marks(actor, marks),
             "arguments": kept, "result": None, "outcome": "sent", "reason": None,
             "decided_by": ["grants"], "truncated": cut, "tool_session": None,
         }

@@ -396,7 +396,7 @@ scope. This also applies to the existing token management API.
 | `GET /api/agents` | Read permissions and unexpired credential IDs |
 | `POST /api/agents/support/preview` | Test `{"kind":"tool","target":"orders/refund"}` or `{"kind":"handoff","target":"billing"}` |
 | `POST /api/agents/check` | The same test with the agent in the body, and optional `roles`, `attributes` and `arguments`. For a caller from an identity service, add `issuer` (the service's name) and give the token's subject as the agent. See "Entitlements by role and attribute" |
-| `POST /api/agents/support/credentials` | Issue one token with `{"hours":24}`. Range 1–720, default 24. Optional `roles` and `attributes` |
+| `POST /api/agents/support/credentials` | Issue one token with `{"hours":24}`. Range 1–720, default 24. Optional `roles` and `attributes`, and `person_id` for the person the agent works for. Their name is then on every call, and the credential ends when they are removed |
 | `DELETE /api/tokens/{token_id}` | Revoke a credential |
 | `DELETE /api/agents/sessions/{ref}` | Close one open session with a tool server, by the reference `GET /api/agents` lists |
 

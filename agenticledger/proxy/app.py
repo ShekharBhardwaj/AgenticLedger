@@ -77,7 +77,7 @@ from ..config import (
     parse_upstream_timeout,
     upstream_timeout_text,
 )
-from . import bulk_replay, comparisons, optimization, providers, regression, reviews
+from . import bulk_replay, comparisons, optimization, people, providers, regression, reviews
 from .agents import PREFIX as AGENT_PREFIX
 from .agents import AgentGateway
 from .alerts import AlertConfig, check_and_fire
@@ -343,7 +343,7 @@ def _key_in_url(carrier) -> bool:
 
 def _token_is_valid(row: dict) -> bool:
     """A token row is usable if it is not revoked, not expired, and has a known role."""
-    if row.get("revoked_at"):
+    if row.get("revoked_at") or row.get("person_removed_at"):
         return False
     expires_at = row.get("expires_at")
     if expires_at is not None and expires_at <= time.time():
@@ -487,6 +487,7 @@ def create_app(
     replay_api_key: Optional[str] = None,   # enables POST /api/replay when set
     replay_targets: Optional[dict] = None,  # {"openai": {"url", "key"}, "anthropic": {...}}
     oidc_config: Optional[OIDCConfig] = None,   # sign in with an identity provider (0.16)
+    personal_keys: bool = False,   # may a signed-in person make keys for their own agents
     gateway_config: Optional[dict | str] = None,
     managed_gateway: Optional[dict | str] = None,
     managed_transport=None,
@@ -1760,6 +1761,11 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         person = await request.app.state.store.upsert_person(
             oidc_config.issuer, who["subject"], email=who.get("email"), name=who.get("name"),
             role=who["role"], groups=who["groups"], projects=who.get("projects"), now=now)
+        if person.get("removed_at"):
+            await _audit(None, request, "auth_refused", label, "removed from this ledger",
+                         actor_source="rejected")
+            return _html(f"<h2>Signed in, but not let in</h2><p>{_htmllib.escape(label)} was removed from "
+                         "this ledger. An administrator can let you back in.</p>", 403)
         signin_id = secrets.token_urlsafe(32)
         await request.app.state.store.create_signin(
             signin_id, person["id"], now=now, expires_at=now + oidc_config.max_seconds,
@@ -1809,9 +1815,14 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         await _audit(principal, request, "signout_all", person_id,
                      f"{person.get('email') or person.get('name')} signed out everywhere")
         ended = await request.app.state.store.revoke_signins_for(person_id, time.time())
+        _forget_signins(person_id)
+        return JSONResponse({"person_id": person_id, "signins_ended": ended})
+
+    def _forget_signins(person_id: str) -> None:
         for key in [k for k, (row, _) in _signin_cache.items() if row.get("person_id") == person_id]:
             _signin_cache.pop(key, None)
-        return JSONResponse({"person_id": person_id, "signins_ended": ended})
+
+    people.install(app, _require, _require_fleet, _audit, _forget_signins, personal_keys)
 
     @app.post("/api/ws/ticket")
     async def api_ws_ticket(request: Request) -> JSONResponse:
@@ -4178,6 +4189,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             "source": principal.source,
             "name": principal.name,
             "team": principal.name if is_card else None,
+            "personal_keys": personal_keys and principal.source == "sso",
             "dashboard": role_satisfies(principal.role, ROLE_VIEWER),
             "person_id": principal.person_id,
             "projects": sorted(principal.projects) if principal.projects is not None else None,
@@ -4237,15 +4249,20 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         expires_at = created_at + float(expires_in_days) * 86400 if expires_in_days else None
         raw, token_hash = generate_token()
         token_id = str(uuid.uuid4())
-        await _audit(principal, request, "create_token", token_id, f"role={role} name={name}")
+        person_id = body.get("person_id")
+        if person_id is not None and role != ROLE_INGEST:
+            raise HTTPException(status_code=400, detail="person_id applies to ingest tokens (team cards)")
+        person_id = await people.owner(request.app.state.store, person_id)
+        await _audit(principal, request, "create_token", token_id, f"role={role} name={name}"
+                     + (f" person={person_id}" if person_id else ""))
         await request.app.state.store.create_token(
             token_id, name, token_hash, role, created_at, expires_at, budget_daily,
-            policy=card_lists or None,
+            policy=card_lists or None, person_id=person_id,
         )
         # The raw token is returned exactly once; only its hash is stored.
         return JSONResponse({
             "token_id": token_id, "name": name, "role": role,
-            "token": raw, "expires_at": expires_at, "budget_daily": budget_daily,
+            "token": raw, "expires_at": expires_at, "budget_daily": budget_daily, "person_id": person_id,
             **{f: parse_list(card_lists.get(f)) for f in LIST_FIELDS},
             "note": "Store this token now — it is shown only once.",
         }, status_code=201, headers={"Cache-Control": "no-store"})
@@ -4376,6 +4393,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                 return None
             card = await request.app.state.store.get_token_by_hash(hash_token(supplied))
             if card and _token_is_valid(card) and card.get("role") == ROLE_INGEST:
+                request.state.card = card
                 return None
             # Same rule as the relay: a presented-but-dead credential gets a
             # final 403 (401 invites credential-refresh retry bursts).
@@ -4446,7 +4464,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         store = request.app.state.store
         saved = 0
         for call in extract_otlp_calls(payload):
-            meta = call["meta"]
+            meta = people.owned(getattr(request.state, "card", None), call["meta"])
             status_code = meta.pop("status_code", 200)
             error_detail = captured_error(meta.pop("error_detail", None), _capture_level, _redactor)
             try:
@@ -4500,7 +4518,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                     # the request path. Metadata level, no refusals.
                     store = request.app.state.store
                     for call in extract_otlp_api_requests(payload):
-                        meta = call["meta"]
+                        meta = people.owned(getattr(request.state, "card", None), call["meta"])
                         status_code = meta.pop("status_code", 200)
                         error_detail = captured_error(meta.pop("error_detail", None),
                                                       _capture_level, _redactor)
@@ -4588,6 +4606,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         # attributes every call to its team and can carry its own daily
         # budget — the allowance-card model.
         team_name: Optional[str] = None
+        card: Optional[dict] = None
         team_budget: Optional[float] = None
         card_policy: Optional[Policy] = None
         supplied_ingest = request.headers.get("x-agenticledger-ingest-key")
@@ -4610,7 +4629,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         if supplied_ingest and (managed or not (_ingest_key and hmac.compare_digest(supplied_ingest, _ingest_key))):
             card = await request.app.state.store.get_token_by_hash(hash_token(supplied_ingest))
             if card and _token_is_valid(card) and card.get("role") == ROLE_INGEST:
-                team_name = card.get("name")
+                team_name = None if people.personal(card) else card.get("name")
                 team_budget = card.get("budget_daily")
                 card_policy = Policy.from_card(card)
             else:
@@ -4757,7 +4776,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         is_llm_call = is_llm_path and not is_streaming
 
         action_id = str(uuid.uuid4()) if is_llm_path else None
-        meta = _extract_meta(request, body_json)
+        meta = people.owned(card, _extract_meta(request, body_json))
         meta["team"] = team_name
         if path_run_id and not meta.get("run_id"):
             meta["run_id"] = path_run_id

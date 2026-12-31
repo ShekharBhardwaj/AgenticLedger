@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### People and their keys
+
+- A key can belong to a person: `person_id` on a team card or an agent
+  credential. Calls made with it are recorded under that person, whatever
+  user the caller writes. New fields `person_id` and `user_label` on model
+  calls and tool calls. Keys without an owner work as before.
+- `AGENTICLEDGER_PERSONAL_KEYS=on` lets signed-in people make keys for
+  their own agents (`/api/me/keys`). Off by default.
+- `POST /api/people/{id}/remove` ends a person's sign-ins and all their
+  keys at once and refuses a new sign-in. `/restore` lets them back in.
+
 ### Tool gateway
 
 - Runs tool servers that are programs (`command`, `env`, `cwd`), one

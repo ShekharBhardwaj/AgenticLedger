@@ -37,6 +37,7 @@ from .agent_transport import (
 from .auth import ROLE_ADMIN, Principal, hash_token
 from .inbox import Inbox
 from .mcp import _err, _ok
+from .people import name_of, owner
 from .tool_record import ISSUER, REASONS, labels, recorded
 
 logger = logging.getLogger("agenticledger.agents")
@@ -71,6 +72,7 @@ class Caller(Principal):
     attributes: dict = field(default_factory=dict)
     entity: str = ""          # the ID the rules see: unique across issuers
     expires: float | None = None   # when a credential the ledger issued runs out
+    person: str = ""          # who the credential belongs to, as records write them
 
     @property
     def identity(self):
@@ -82,6 +84,7 @@ class Caller(Principal):
         """How the audit trail points at the credential, and at the rules that decided."""
         parts = [self.token_id] if self.issuer == ISSUER else [
             "issuer=" + self.issuer, self.token_id and "jti=" + self.token_id]
+        parts.append(self.person_id and "person=" + self.person_id)
         if decision is not None and decision.rules != ("grants",):
             # A rule that could not be evaluated is marked with "!".
             rules = decision.rules + tuple("!" + name for name in decision.errors)
@@ -401,13 +404,14 @@ class AgentGateway:
             if not raw[1].startswith(PREFIX):
                 return await vouched(request, raw[1])
             card = await app.state.store.get_token_by_hash(hash_token(raw[1]))
-            if (not card or card["role"] != "agent" or card.get("revoked_at") is not None
+            if (not card or card["role"] != "agent" or card.get("revoked_at") is not None or card.get("person_removed_at")
                     or (card.get("expires_at") or 0) <= time.time() or card["name"] not in self.tools):
                 await audit(None, request, "agent_rejected", actor_source="rejected")
                 raise HTTPException(403, "Invalid, disabled or expired agent.")
             roles, attributes = stored_entitlements(card)
             return Caller("agent", "agent", card["token_id"], card["name"], roles=roles, attributes=attributes,
-                          entity=card["name"], expires=card["expires_at"])
+                          entity=card["name"], expires=card["expires_at"], person_id=card.get("person_id"),
+                          person=name_of(card) or "")
 
         def stored_entitlements(card):
             """What a credential was issued with, less anything the configuration no longer declares."""
@@ -472,7 +476,7 @@ class AgentGateway:
                 if app.state.calls_stopped:
                     due.append((session, "stop"))
                 elif session.actor.issuer == ISSUER and (
-                        card is None or card.get("revoked_at") is not None or (card.get("expires_at") or 0) <= now):
+                        card is None or card.get("revoked_at") is not None or card.get("person_removed_at") or (card.get("expires_at") or 0) <= now):
                     due.append((session, "credential"))
                 elif not session.lock.locked() and now - session.used > session.idle:
                     due.append((session, "idle"))
@@ -498,7 +502,8 @@ class AgentGateway:
                         roles, attributes = stored_entitlements(row)
                         credentials.append({"agent": row["name"], "token_id": row["token_id"],
                                             "expires_at": row["expires_at"], "roles": list(roles),
-                                            "attributes": attributes})
+                                            "attributes": attributes, "person_id": row.get("person_id"),
+                                            "person": name_of(row)})
             return JSONResponse({"agents": [self.policy(name) for name in sorted(self.tools)],
                                  "servers": self.server_rows(), "policy": self.summary(),
                                  "sessions": self.sessions.rows(), "sessions_per_agent": self.sessions.per_agent,
@@ -565,24 +570,25 @@ class AgentGateway:
                 raise HTTPException(404, "No executable agent with that ID.")
             data = await _body(request)
             hours = data.get("hours", 24)
-            if data.keys() - {"hours", "roles", "attributes"} or type(hours) is not int or not 1 <= hours <= 720:
+            if data.keys() - {"hours", "roles", "attributes", "person_id"} or type(hours) is not int or not 1 <= hours <= 720:
                 raise HTTPException(400, "Choose an expiry from 1 to 720 hours.")
             try:
                 # Fixed for the life of the credential. A change means a new credential.
                 roles, attributes = self.entitled(data.get("roles", []), data.get("attributes", {}))
             except ValueError as error:
                 raise HTTPException(400, str(error)) from None
+            person_id = await owner(app.state.store, data.get("person_id"))
             now = time.time()
             token_id, raw = str(uuid.uuid4()), PREFIX + secrets.token_urlsafe(32)
             expires = now + hours * 3600
             carried = {"roles": roles, "attributes": attributes} if roles or attributes else None
             await audit(actor, request, "agent_credential_issue", name, " ".join(filter(None, [
-                token_id, roles and "roles=" + ",".join(roles),
+                token_id, person_id and "person=" + person_id, roles and "roles=" + ",".join(roles),
                 attributes and "attributes=" + ",".join(sorted(attributes))])), required=True)
             await app.state.store.create_token(token_id, name, hash_token(raw), "agent", now, expires,
-                                               entitlements=carried and json.dumps(carried))
+                                               entitlements=carried and json.dumps(carried), person_id=person_id)
             return JSONResponse(dict(token=raw, token_id=token_id, agent=name, expires_at=expires, roles=roles,
-                                     attributes=attributes), status_code=201, headers=_PRIVATE)
+                                     attributes=attributes, person_id=person_id), status_code=201, headers=_PRIVATE)
 
         @app.get("/agents/me")
         async def me(request: Request):
