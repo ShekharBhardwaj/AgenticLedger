@@ -1131,6 +1131,36 @@ class Store(ABC):
     @abstractmethod
     async def revoke_signin(self, signin_id: str, now: float) -> int: ...
 
+    async def find_person(self, issuer: str, subject: str) -> Optional[dict[str, Any]]:
+        found = await self._dataset_read("SELECT id FROM people WHERE issuer=? AND subject=?", [issuer, subject])
+        return await self.get_person(found[0]["id"]) if found else None
+
+    async def set_access(self, person_id: str, role: str, projects: Optional[list[str]]) -> int:
+        """What an invited person may do. A company sign-in's groups set it at every sign-in instead."""
+        return await self._change("UPDATE people SET role=?, projects=? WHERE id=?",
+                                  [role, json.dumps(projects) if projects is not None else None, person_id])
+
+    async def add_invite(self, row: dict[str, Any]) -> None:
+        names = list(row)
+        await self._change(f"INSERT INTO invites ({', '.join(names)}) VALUES ({','.join('?' * len(names))})",
+                           [row[n] for n in names])
+
+    async def get_invite(self, token_hash: str) -> Optional[dict[str, Any]]:
+        found = await self._dataset_read("SELECT * FROM invites WHERE token_hash=?", [token_hash])
+        return found[0] if found else None
+
+    async def list_invites(self) -> list[dict[str, Any]]:
+        return await self._dataset_read("SELECT * FROM invites ORDER BY created_at DESC LIMIT 200", [])
+
+    async def use_invite(self, invite_id: str, now: float) -> int:
+        """1 for the one caller who gets it, 0 for everyone after."""
+        return await self._change("UPDATE invites SET accepted_at=? WHERE id=? AND accepted_at IS NULL "
+                                  "AND revoked_at IS NULL AND expires_at>?", [now, invite_id, now])
+
+    async def end_invite(self, invite_id: str, now: float) -> int:
+        return await self._change("UPDATE invites SET revoked_at=? WHERE id=? AND accepted_at IS NULL "
+                                  "AND revoked_at IS NULL", [now, invite_id])
+
     @abstractmethod
     async def remove_person(self, person_id: str, now: float) -> dict[str, int]:
         """The person leaves: their sign-ins and every key they own end in one
@@ -1334,6 +1364,21 @@ class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatase
                 expires_at   REAL NOT NULL,
                 client       TEXT,
                 revoked_at   REAL
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS invites (
+                id          TEXT PRIMARY KEY,
+                token_hash  TEXT NOT NULL UNIQUE,
+                who         TEXT,
+                role        TEXT NOT NULL,
+                projects    TEXT,
+                person_id   TEXT,
+                created_by  TEXT,
+                created_at  REAL NOT NULL,
+                expires_at  REAL NOT NULL,
+                accepted_at REAL,
+                revoked_at  REAL
             )
         """)
         for col, col_type in (("seq", "INTEGER"), ("prev_hash", "TEXT"), ("row_hash", "TEXT")):
@@ -2178,7 +2223,7 @@ class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatase
     async def get_signin(self, signin_id: str) -> Optional[dict[str, Any]]:
         async with self._db.execute(
             "SELECT s.id, s.person_id, s.created_at, s.last_seen_at, s.expires_at, s.client, "
-            "p.role, p.email, p.name, p.projects FROM signins s JOIN people p ON p.id = s.person_id "
+            "p.role, p.email, p.name, p.projects, p.issuer FROM signins s JOIN people p ON p.id = s.person_id "
             "WHERE s.id = ? AND s.revoked_at IS NULL AND p.removed_at IS NULL", (signin_id,)
         ) as cur:
             row = await cur.fetchone()
@@ -2192,6 +2237,11 @@ class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatase
         cur = await self._db.execute(
             "UPDATE signins SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
             (now, signin_id))
+        await self._db.commit()
+        return cur.rowcount
+
+    async def _change(self, query: str, args: list) -> int:
+        cur = await self._db.execute(query, args)
         await self._db.commit()
         return cur.rowcount
 
@@ -2618,6 +2668,21 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
                     expires_at   DOUBLE PRECISION NOT NULL,
                     client       TEXT,
                     revoked_at   DOUBLE PRECISION
+                )
+            """)
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS invites (
+                    id          TEXT PRIMARY KEY,
+                    token_hash  TEXT NOT NULL UNIQUE,
+                    who         TEXT,
+                    role        TEXT NOT NULL,
+                    projects    TEXT,
+                    person_id   TEXT,
+                    created_by  TEXT,
+                    created_at  DOUBLE PRECISION NOT NULL,
+                    expires_at  DOUBLE PRECISION NOT NULL,
+                    accepted_at DOUBLE PRECISION,
+                    revoked_at  DOUBLE PRECISION
                 )
             """)
             for col, pg_type in (("seq", "BIGINT"), ("prev_hash", "TEXT"), ("row_hash", "TEXT")):
@@ -3448,7 +3513,7 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
         async with self._pool.acquire() as conn:
             row = await conn.fetchrow(
                 "SELECT s.id, s.person_id, s.created_at, s.last_seen_at, s.expires_at, s.client, "
-                "p.role, p.email, p.name, p.projects FROM signins s JOIN people p ON p.id = s.person_id "
+                "p.role, p.email, p.name, p.projects, p.issuer FROM signins s JOIN people p ON p.id = s.person_id "
                 "WHERE s.id = $1 AND s.revoked_at IS NULL AND p.removed_at IS NULL", signin_id)
         return _signin_scope(_pg_plain(row)) if row else None
 
@@ -3462,6 +3527,10 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
                 "UPDATE signins SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL",
                 now, signin_id)
         return int(result.split()[-1])
+
+    async def _change(self, query: str, args: list) -> int:
+        async with self._pool.acquire() as conn:
+            return int((await conn.execute(dataset_store._sql(query), *args)).split()[-1])
 
     async def remove_person(self, person_id: str, now: float) -> dict[str, int]:
         async with self._pool.acquire() as conn, conn.transaction():

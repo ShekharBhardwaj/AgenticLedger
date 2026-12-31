@@ -109,6 +109,7 @@ function KeyPanel() {
         ? { text: `Saved key: ${e.message}`, tone: "warn" }
         : { text: sso?.enabled
             ? `This server needs a sign-in or a key. Sign in with ${sso.provider}, or paste a key.`
+            : sso?.accounts?.length ? "This server needs a sign-in or a key. Sign in above, or paste a key."
             : "This server needs a key. Paste one to unlock the dashboard.", tone: "warn" }));
   }, [open, stored, sso]);
 
@@ -180,6 +181,12 @@ function KeyPanel() {
               Sign in with {sso.provider}
             </a>
           )}
+          {!signedIn && sso?.accounts?.map(way => (
+            <a key={way.id} className="link-btn sso-btn" href={way.login}
+               title="For people who joined with this account. The first time, open your invite link instead">
+              Sign in with {way.name}
+            </a>
+          ))}
           {signedIn && (
             <button className="link-btn sso-btn"
                     onClick={() => { signOut().finally(() => location.reload()); }}>

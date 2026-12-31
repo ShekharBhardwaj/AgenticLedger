@@ -34,6 +34,11 @@ Reads config from environment variables. The main ones (the README has the full 
     AGENTICLEDGER_OIDC_CLIENT_SECRET    The client secret, if the provider issued one; _FILE accepted
     AGENTICLEDGER_OIDC_ROLE_MAP         group=role pairs, comma separated; a person whose groups
                                         map to nothing is refused (default: none, so everyone is)
+    AGENTICLEDGER_INVITES               on or off: an administrator may invite people with a link
+                                        (default: on when no identity provider is set up)
+    AGENTICLEDGER_GOOGLE_CLIENT_ID      Invited people sign in with their Google account; needs
+                                        AGENTICLEDGER_GOOGLE_CLIENT_SECRET too (_FILE accepted)
+    AGENTICLEDGER_GITHUB_CLIENT_ID      The same with GitHub; needs AGENTICLEDGER_GITHUB_CLIENT_SECRET
     AGENTICLEDGER_PERSONAL_KEYS         on lets each signed-in person make keys for their own agents
                                         (default: off, so only an administrator hands out keys)
     AGENTICLEDGER_MEMBERS_SEE           own: a signed-in person who is not an administrator sees only
@@ -200,6 +205,7 @@ from ..config import (
 from .alerts import AlertConfig
 from .auth import bind_is_local, secret_env
 from .cluster import serve
+from .joining import invites_allowed
 from .listeners import install_log_filters, serve_both
 from .notify import NotifyConfig
 from .oidc import OIDCConfig, parse_role_map, parse_scope_map
@@ -325,6 +331,9 @@ app = serve(
         max_seconds=float(os.environ.get("AGENTICLEDGER_SESSION_MAX_HOURS", "168")) * 3600,
         provider_name=os.environ.get("AGENTICLEDGER_OIDC_PROVIDER_NAME") or None,
     ),
+    account_config={name: (os.environ.get(f"AGENTICLEDGER_{name.upper()}_CLIENT_ID") or None,
+                           secret_env(f"AGENTICLEDGER_{name.upper()}_CLIENT_SECRET")) for name in ("google", "github")},
+    invites=invites_allowed(os.environ.get("AGENTICLEDGER_INVITES", "")),
     members_see_own=members_see(os.environ.get("AGENTICLEDGER_MEMBERS_SEE", "")),
     personal_keys=os.environ.get("AGENTICLEDGER_PERSONAL_KEYS", "").lower() in ("1", "true", "yes", "on"),
     notify_config=NotifyConfig(

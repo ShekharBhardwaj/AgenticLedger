@@ -33,7 +33,7 @@ export const apiKey: string | null =
 // with no reload, so this module would never see it. Take the same path a
 // fresh load takes.
 window.addEventListener("hashchange", () => {
-  if (/^#key=/.test(window.location.hash)) window.location.reload();
+  if (/^#(key|join)=/.test(window.location.hash)) window.location.reload();
 });
 
 function headers(): Record<string, string> {
@@ -234,7 +234,10 @@ export function liftLoopBlock(sessionId: string): Promise<void> {
 }
 
 /** Sign in with the identity provider (0.16): is it configured, where it starts. */
-export interface AuthStatus { enabled: boolean; provider: string | null; login: string | null }
+export interface AuthStatus {
+  enabled: boolean; provider: string | null; login: string | null;
+  people?: boolean; invites?: boolean; accounts?: { id: string; name: string; login: string }[];
+}
 export function authStatus(): Promise<AuthStatus> {
   return fetch("/auth/status").then((r) => r.json());
 }

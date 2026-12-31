@@ -1,13 +1,18 @@
 import { useEffect, useState } from "react";
-import { apiKey, authStatus, del, get, post, whoami, WhoAmI } from "../api";
+import { apiKey, authStatus, AuthStatus, del, get, post, whoami, WhoAmI } from "../api";
 
 interface MyKey {
   token_id: string; name: string; role: string; created_at: number;
   expires_at: number | null; revoked_at: number | null; personal: boolean;
 }
+interface Invite {
+  id: string; who: string | null; role: string; projects: string[] | null; expires_at: number;
+  state: "open" | "used" | "expired" | "ended"; link?: string;
+}
 interface NewKey { token: string; token_id: string; name: string; expires_at: number }
 interface Person {
   id: string; email: string | null; name: string | null; role: string; last_login_at: string;
+  joined_by?: "link" | "google" | "github" | null; projects?: string[] | null;
   removed_at: string | null; active_signins: number; active_keys: number;
 }
 
@@ -86,12 +91,86 @@ function MyKeys({ who }: { who: WhoAmI }) {
   </div>;
 }
 
+const listed = (text: string) => { const names = text.split(",").map(p => p.trim()).filter(Boolean); return names.length ? names : undefined; };
+
+/** Shown once: whoever holds it can come in. */
+function OneLink({ made, onHide }: { made: Invite; onHide: () => void }) {
+  return <div className="new-key">
+    <label>Send this link to {made.who ?? "one person"} only. It is shown once and works once, until {day(made.expires_at)}.
+      <input readOnly value={made.link} onFocus={e => e.target.select()} /></label>
+    <button className="link-btn" onClick={onHide}>I have copied it, hide the link</button>
+  </div>;
+}
+
+function Access({ role, setRole, projects, setProjects }: {
+  role: string; setRole: (v: string) => void; projects: string; setProjects: (v: string) => void;
+}) {
+  return <>
+    <label>They can{" "}
+      <select value={role} onChange={e => setRole(e.target.value)}>
+        <option value="viewer">look (viewer)</option>
+        <option value="editor">look and organize (editor)</option>
+        <option value="admin">change everything (admin)</option>
+      </select></label>
+    <label>Only these projects, separated by commas. Empty means no limit.
+      <input value={projects} onChange={e => setProjects(e.target.value)} /></label>
+  </>;
+}
+
+/** For an administrator where no company sign-in decides who comes in. */
+function Invites({ accounts }: { accounts: string[] }) {
+  const [invites, setInvites] = useState<Invite[]>();
+  const [who, setWho] = useState("");
+  const [role, setRole] = useState("viewer");
+  const [projects, setProjects] = useState("");
+  const [made, setMade] = useState<Invite>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const load = () => get<Invite[]>("/api/invites").then(setInvites);
+  useEffect(() => { load().catch(e => setError(said(e, "Unable to list invites."))); }, []);
+  async function act(work: () => Promise<unknown>) {
+    setBusy(true);
+    setError("");
+    try { await work(); await load(); }
+    catch (e) { setError(said(e, "Unable to update invites.")); }
+    finally { setBusy(false); }
+  }
+  return <div className="approval-review" role="group" aria-label="Invites">
+    <b>Invite someone</b>
+    <div className="muted">{accounts.length ? `They sign in with ${accounts.join(" or ")}, and the invite decides what they may do.`
+      : "They sign in with the link alone. Their work is recorded under the name you give here."}</div>
+    {error && <p role="alert">{error}</p>}
+    {made && <OneLink made={made} onHide={() => setMade(undefined)} />}
+    {invites?.filter(i => i.state === "open").map(i => <div key={i.id} className="agent-session">
+      <span>{i.who ?? "Anyone with the link"} · {i.role} · waiting, until {day(i.expires_at)}</span>
+      <button className="link-btn" disabled={busy} aria-label={`End invite for ${i.who ?? "anyone"}`}
+              onClick={() => act(async () => { await del("/api/invites/" + i.id); setMade(m => m?.id === i.id ? undefined : m); })}>End invite</button>
+    </div>)}
+    <form className="governance-actions" onSubmit={e => {
+      e.preventDefault();
+      void act(async () => {
+        setMade(await post<Invite>("/api/invites", { role, who: who.trim() || undefined, projects: listed(projects) }));
+        setWho("");
+      });
+    }}>
+      <label>{accounts.length ? "Their email address there. Empty means anyone with the link." : "Their name"}
+        <input value={who} maxLength={200} onChange={e => setWho(e.target.value)} /></label>
+      <Access {...{ role, setRole, projects, setProjects }} />
+      <button className="link-btn" disabled={busy || (!accounts.length && !who.trim())}>Make an invite link</button>
+    </form>
+  </div>;
+}
+
 /** Everyone who has signed in, for an administrator: who has access, and taking it away. */
 function Everyone({ me }: { me?: string | null }) {
   const [people, setPeople] = useState<Person[]>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [done, setDone] = useState("");
+  const [made, setMade] = useState<Invite>();
+  const [changing, setChanging] = useState<string>();
+  const [role, setRole] = useState("viewer");
+  const [projects, setProjects] = useState("");
   const load = () => get<Person[]>("/api/people").then(setPeople);
   useEffect(() => { load().catch(e => setError(said(e, "Unable to list people."))); }, []);
   async function act(work: () => Promise<string>) {
@@ -118,13 +197,34 @@ function Everyone({ me }: { me?: string | null }) {
     <b>Everyone who has signed in</b>
     {error && <p role="alert">{error}</p>}
     {done && <p role="status">{done}</p>}
+    {made && <OneLink made={made} onHide={() => setMade(undefined)} />}
     {people?.length === 0 && <p>Nobody has signed in yet.</p>}
     {people?.map(p => <div key={p.id} className="agent-session">
-      <span>{label(p)} · {p.role} · {p.removed_at ? `removed ${day(p.removed_at)}`
+      <span>{label(p)} · {p.role}{p.projects ? ` in ${p.projects.join(", ") || "no project"}` : ""} · {p.removed_at ? `removed ${day(p.removed_at)}`
         : `${count(p.active_signins, "sign-in")} · ${count(p.active_keys, "key")} · last signed in ${day(p.last_login_at)}`}</span>
       {p.removed_at ? <button className="link-btn" disabled={busy} onClick={() => restore(p)} aria-label={`Let ${label(p)} back in`}>Let back in</button>
         : p.id === me ? <span className="muted">you</span>
-        : <button className="link-btn" disabled={busy} onClick={() => remove(p)} aria-label={`Remove ${label(p)}`}>Remove</button>}
+        : <>
+          {p.joined_by && <button className="link-btn" disabled={busy} aria-label={`Change access of ${label(p)}`} onClick={() => {
+            setChanging(changing === p.id ? undefined : p.id); setRole(p.role); setProjects((p.projects ?? []).join(", "));
+          }}>Change access</button>}
+          {p.joined_by === "link" && <button className="link-btn" disabled={busy} aria-label={`New sign-in link for ${label(p)}`} onClick={() => act(async () => {
+            setMade(await post<Invite>(`/api/people/${p.id}/link`, {}));
+            return `A new sign-in link for ${label(p)} is ready.`;
+          })}>New sign-in link</button>}
+          <button className="link-btn" disabled={busy} onClick={() => remove(p)} aria-label={`Remove ${label(p)}`}>Remove</button>
+        </>}
+      {changing === p.id && <form className="governance-actions" onSubmit={e => {
+        e.preventDefault();
+        void act(async () => {
+          await post(`/api/people/${p.id}/access`, { role, projects: listed(projects) });
+          setChanging(undefined);
+          return `${label(p)} is now ${role}.`;
+        });
+      }}>
+        <Access {...{ role, setRole, projects, setProjects }} />
+        <button className="link-btn" disabled={busy}>Save access</button>
+      </form>}
     </div>)}
   </div>;
 }
@@ -132,19 +232,21 @@ function Everyone({ me }: { me?: string | null }) {
 export default function PeoplePanel() {
   const [who, setWho] = useState<WhoAmI>();
   const [signIn, setSignIn] = useState<boolean>();
+  const [status, setStatus] = useState<AuthStatus>();
   const [error, setError] = useState("");
   useEffect(() => {
     whoami(apiKey).then(setWho).catch(e => setError(said(e, "Unable to check who you are.")));
-    authStatus().then(s => setSignIn(s.enabled)).catch(() => setSignIn(false));
+    authStatus().then(s => { setSignIn(s.people ?? s.enabled); setStatus(s); }).catch(() => setSignIn(false));
   }, []);
   const person = who?.source === "sso";
   return <section className="governance people-panel" aria-label="People and keys">
     {error && <p role="alert">{error}</p>}
-    {signIn === false && <p className="muted">Signing in is not set up on this ledger, so there are no people to list. It starts with <code>AGENTICLEDGER_OIDC_ISSUER</code>, under Configuration.</p>}
+    {signIn === false && <p className="muted">Signing in is not set up on this ledger, so there are no people to list. Set <code>AGENTICLEDGER_API_KEY</code> to invite people here, or <code>AGENTICLEDGER_OIDC_ISSUER</code> to use a company sign-in.</p>}
     {who?.own_only && <p>You see the work done with your own keys{who.projects?.length ? `, and everything filed under ${who.projects.join(", ")}` : ""}. Other members cannot see yours unless it is filed under a project of theirs. Administrators see everything.</p>}
     {who && person && (who.personal_keys ? <MyKeys who={who} /> :
       <p className="muted">Making your own keys is off. An administrator can turn it on with <code>AGENTICLEDGER_PERSONAL_KEYS=on</code>.</p>)}
     {who && signIn && !person && <p className="muted">You opened this dashboard with a key. Sign in as yourself to make keys that carry your name.</p>}
+    {who && status?.invites && who.role === "admin" && !who.projects && <Invites accounts={(status.accounts ?? []).map(a => a.name)} />}
     {who && signIn && who.role === "admin" && !who.projects && <Everyone me={who.person_id} />}
   </section>;
 }

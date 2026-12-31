@@ -2021,3 +2021,50 @@ test("agent settings are looked at first and then applied without a restart", as
   await expect(page.getByText("Manage credentials for support")).toBeVisible();
   expect(asked).toEqual([{}, { apply: "m1" }]);
 });
+
+test("an administrator invites someone and the link is shown once", async ({ page }) => {
+  const sent: unknown[] = [];
+  let open: object[] = [];
+  const invite = { id: "i1", who: "Dana", role: "editor", projects: ["alpha"], expires_at: 1899000000, state: "open" };
+  await page.route("**/auth/status", route => route.fulfill({ json: { enabled: false, people: true, invites: true, accounts: [], provider: null, login: null } }));
+  await page.route("**/api/whoami", route => route.fulfill({ json: { auth: true, role: "admin", source: "master", name: null, team: null, dashboard: true, projects: null } }));
+  await page.route("**/api/people", route => route.fulfill({ json: [
+    { id: "p2", email: null, name: "Sam", role: "viewer", projects: null, joined_by: "link", last_login_at: "2026-12-01T10:00:00+00:00", removed_at: null, active_signins: 1, active_keys: 0 }] }));
+  await page.route("**/api/people/p2/access", route => { sent.push(route.request().postDataJSON()); return route.fulfill({ json: {} }); });
+  await page.route("**/api/invites", route => {
+    if (route.request().method() === "GET") return route.fulfill({ json: open });
+    sent.push(route.request().postDataJSON());
+    open = [invite];
+    return route.fulfill({ status: 201, json: { ...invite, link: "http://ledger.test/app#join=once" } });
+  });
+  await page.goto("/app#/settings/people");
+  const invites = page.getByRole("group", { name: "Invites" });
+  await expect(invites.getByRole("button", { name: "Make an invite link" })).toBeDisabled();
+  await invites.getByLabel("Their name").fill("Dana");
+  await invites.getByLabel("They can").selectOption("editor");
+  await invites.getByLabel(/Only these projects/).fill("alpha");
+  await invites.getByRole("button", { name: "Make an invite link" }).click();
+  await expect(invites.getByLabel(/Send this link to Dana only/)).toHaveValue("http://ledger.test/app#join=once");
+  await invites.getByRole("button", { name: /hide the link/ }).click();
+  await expect(page.locator("body")).not.toContainText("join=once");
+  await expect(invites.getByText("Dana · editor · waiting")).toBeVisible();
+  const everyone = page.getByRole("group", { name: "Everyone" });
+  await everyone.getByRole("button", { name: "Change access of Sam" }).click();
+  await everyone.getByLabel("They can").selectOption("admin");
+  await everyone.getByRole("button", { name: "Save access" }).click();
+  await expect(everyone.getByRole("status")).toContainText("Sam is now admin.");
+  expect(sent).toEqual([{ role: "editor", who: "Dana", projects: ["alpha"] }, { role: "admin" }]);
+});
+
+test("an invite link opens a page that asks before it is used", async ({ page }) => {
+  const asked: string[] = [];
+  await page.route("**/auth/join", route => { asked.push("look"); return route.fulfill({ json: { who: "Dana", role: "viewer", projects: null, again: false, accounts: [] } }); });
+  await page.route("**/auth/join/accept", route => { asked.push(JSON.stringify(route.request().postDataJSON())); return route.fulfill({ status: 404, json: { detail: "This link was just used. Ask for a new one." } }); });
+  await page.goto("/app#join=abc_DEF-1");
+  await expect(page.getByRole("heading", { name: "Join this ledger" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Join as Dana" })).toBeVisible();
+  expect(asked.filter(a => a !== "look")).toEqual([]);
+  await page.getByRole("button", { name: "Join as Dana" }).click();
+  await expect(page.getByRole("alert")).toContainText("Ask for a new one");
+  expect(asked.filter(a => a !== "look")).toEqual(['{"link":"abc_DEF-1"}']);
+});

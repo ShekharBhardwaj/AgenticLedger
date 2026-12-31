@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Joining without a company sign-in
+
+- An administrator invites a person with a link that works once, for a role
+  and, if wanted, some projects. **New by default** when
+  `AGENTICLEDGER_API_KEY` is set and no identity provider is. Turn it off
+  with `AGENTICLEDGER_INVITES=off`.
+- People can sign in with their own Google or GitHub account
+  (`AGENTICLEDGER_GOOGLE_CLIENT_ID`, `AGENTICLEDGER_GITHUB_CLIENT_ID`). An
+  account without an invite is refused.
+- `POST /api/people/{id}/access` changes what an invited person may do.
+
 ### Backups that prove themselves
 
 - `agenticledger backup` copies a SQLite ledger to one file, also while it

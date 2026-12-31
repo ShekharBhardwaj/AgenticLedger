@@ -215,7 +215,7 @@ later and changes nothing. It needs free space for about two more copies.
 To put a backup in place, stop the ledger and run
 `agenticledger restore ledger.backup --replace`. The present database is kept
 beside it. People removed, keys ended, and users or sessions erased since the
-backup stay that way. On a new machine there is no present database to read
+backup stay that way, and open invites end. On a new machine there is no present database to read
 that from, so the command reminds you to do it by hand.
 
 In a container, run `backup` with `docker compose exec` and write to a mounted

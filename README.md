@@ -507,6 +507,9 @@ Beside the model calls, a session can carry the agent's own record: `agenticledg
 | `GET` | `/api/people` | Everyone who has signed in, with the role their groups grant and live sign-in count (admin) |
 | `POST` | `/api/people/{id}/signout` | End every sign-in of one person, now (admin) |
 | `POST` | `/api/people/{id}/remove` | A person leaves: their sign-ins and every key they own end at once, and they cannot sign in again until `/restore` (admin) |
+| `GET` `POST` `DELETE` | `/api/invites` | Invites: list, make (`role`, `who`, `projects`, `days`) and end. The link is shown once (admin) |
+| `POST` | `/api/people/{id}/access` | Change the role and projects of someone who was invited (admin) |
+| `POST` | `/api/people/{id}/link` | A new sign-in link for someone who joined by link (admin) |
 | `GET` `POST` `DELETE` | `/api/me/keys` | A signed-in person's own keys, when `AGENTICLEDGER_PERSONAL_KEYS` is on |
 | `POST` | `/api/ws/ticket` | A one-minute, single-use ticket for the live `/ws` socket, minted with a key sent in a header (viewer) |
 | `GET` | `/api/whoami` | What is the key I'm holding? Name, role, and team (for team cards) - the dashboard's ⚿ panel uses this |
@@ -671,6 +674,8 @@ env-always-wins rule.
 | `AGENTICLEDGER_API_KEY` | No | _(none)_ | Master admin key. When set, the dashboard, read, and management endpoints require authentication; the key grants the `admin` role and bootstraps API tokens (below). Skip for local dev; set when the proxy is on a server - you choose the value. |
 | `AGENTICLEDGER_OIDC_ISSUER` / `_CLIENT_ID` / `_CLIENT_SECRET` | No | _(none)_ | Sign in with an identity provider (OpenID Connect, code flow with PKCE). `_ROLE_MAP` (`group=role,...`) decides roles; unmapped people are refused. `_GROUPS_CLAIM` (`groups`), `_SCOPES`, `_PROVIDER_NAME` optional. The redirect uses `AGENTICLEDGER_PUBLIC_URL`. |
 | `AGENTICLEDGER_OIDC_SCOPE_MAP` | No | _(none)_ | `group=project,...` (a group may repeat): people in a mapped group see only those projects, everywhere the ledger reads; unfiled work is invisible to them. People in no mapped group are unscoped. |
+| `AGENTICLEDGER_GOOGLE_CLIENT_ID` / `_CLIENT_SECRET`, `AGENTICLEDGER_GITHUB_CLIENT_ID` / `_CLIENT_SECRET` | No | _(none)_ | People sign in with their own Google or GitHub account. An invite decides what each may do. |
+| `AGENTICLEDGER_INVITES` | No | on without an identity provider | Whether an administrator can invite people with a link that works once. |
 | `AGENTICLEDGER_MEMBERS_SEE` | No | `all` | `own` limits each signed-in person who is not an administrator to work done with their own keys, plus the projects their groups grant. See [Seeing only your own work](#seeing-only-your-own-work). |
 | `AGENTICLEDGER_PERSONAL_KEYS` | No | _(off)_ | `on` lets each signed-in person make keys for their own agents, for up to 90 days. A key opens the relay and reads nothing. |
 | `AGENTICLEDGER_SESSION_IDLE_HOURS` / `_MAX_HOURS` | No | `12` / `168` | How long a sign-in lives: idle limit, and the absolute limit. |
@@ -816,6 +821,22 @@ AGENTICLEDGER_PUBLIC_URL=https://ledger.example.com          # the redirect back
 ```
 
 Register `https://ledger.example.com/auth/callback` as the redirect URI with the provider. A sign-in is a server-side row the browser holds a cookie for (httponly, SameSite=Lax, Secure over https): it ends after 12 idle hours or 7 days (`AGENTICLEDGER_SESSION_IDLE_HOURS`, `AGENTICLEDGER_SESSION_MAX_HOURS`), on Sign out, or when an admin ends it (`POST /api/people/{id}/signout`). Mutating requests that ride a cookie must come from the dashboard's own origin. Every audit row names the person by email. `GET /api/people` lists who has signed in, with their role and groups.
+
+##### Without a company sign-in: invites, Google and GitHub
+
+With `AGENTICLEDGER_API_KEY` set and no identity provider, an administrator opens **Settings → People and keys** and makes an invite. It is a link for one person, with a role and, if you want, a list of projects. It works once and runs out after 7 days. Set `AGENTICLEDGER_PUBLIC_URL` so the link leads to an address the person can reach, and serve it over https.
+
+- **With the link alone.** The person opens it and is signed in on that browser, under the name you gave. That sign-in lasts 90 days, or until it is unused for 30 (your own session limits win if you set them). For another device, make a **New sign-in link**. Whoever opens the link first gets in, so send it privately.
+- **With their own account.** Set up Google, GitHub or both, and an invite then needs one of those accounts with a verified email address. If you put an address on the invite, only that address can use it. Next time they sign in with the account, without a link.
+
+```bash
+AGENTICLEDGER_GITHUB_CLIENT_ID=...          # redirect address: https://ledger.example.com/auth/github/callback
+AGENTICLEDGER_GITHUB_CLIENT_SECRET_FILE=/run/secrets/github
+AGENTICLEDGER_GOOGLE_CLIENT_ID=...          # redirect address: https://ledger.example.com/auth/google/callback
+AGENTICLEDGER_GOOGLE_CLIENT_SECRET_FILE=/run/secrets/google
+```
+
+An account without an invite is refused. No password is kept anywhere. **Change access** sets a new role or projects from the person's next request, and **Remove** ends everything. Where an identity provider is configured, invites are off unless you set `AGENTICLEDGER_INVITES=on`, so nobody gets in past your groups by accident.
 
 **Scoped access.** `AGENTICLEDGER_OIDC_SCOPE_MAP=team-alpha=alpha,team-alpha=alpha-infra` makes anyone in `team-alpha` see exactly those projects: the lists, single sessions and runs, search, reports, exports, what-if, replay and the MCP tools all answer inside the scope, and anything outside it reads as not found. Work filed under no project is invisible to a scoped person until someone files it. A person in no mapped group is unscoped and sees everything their role allows, as before. Scoped editors can file work only under their own projects.
 

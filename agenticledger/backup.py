@@ -7,6 +7,7 @@ done, and a restore is compared with the same list, so neither ever succeeds on 
 import asyncio
 import contextlib
 import hashlib
+import json
 import os
 import sqlite3
 import tempfile
@@ -196,14 +197,16 @@ async def _since(old, made):
         return (ask("SELECT id, removed_at FROM people WHERE removed_at >= ?"),
                 ask("SELECT token_id, revoked_at FROM api_tokens WHERE revoked_at >= ?"),
                 [t for (t,) in ask("SELECT DISTINCT target FROM audit_log WHERE action='erase_user' AND timestamp >= ?")],
-                [t for (t,) in ask("SELECT DISTINCT target FROM audit_log WHERE action='delete_session' AND timestamp >= ?")])
+                [t for (t,) in ask("SELECT DISTINCT target FROM audit_log WHERE action='delete_session' AND timestamp >= ?")],
+                ask("SELECT id, role, projects FROM people WHERE id IN "
+                    "(SELECT target FROM audit_log WHERE action='person_access' AND timestamp >= ?)"))
 
 
 async def _carry(draft, path, made, listed, gone):
     """A restore must not bring back access or records that were taken away since."""
     from .proxy.auth import secret_env
     from .proxy.store import Store
-    people, keys, erased, sessions = gone
+    people, keys, erased, sessions, access = gone
     store = await Store.connect(f"sqlite:///{draft}")
     try:
         store.audit_hmac_key = secret_env("AGENTICLEDGER_AUDIT_HMAC_KEY")
@@ -212,6 +215,10 @@ async def _carry(draft, path, made, listed, gone):
             if await store.get_person(person):
                 await store.remove_person(person, when)
                 done["people"] += 1
+        for person, role, projects in access:
+            await store.set_access(person, role, json.loads(projects) if projects else None)
+        for invite in await store.list_invites():       # a link used since would work a second time
+            await store.end_invite(invite["id"], time.time())
         for key, when in keys:
             done["keys"] += await store.revoke_token(key, when)
         for user in erased:
@@ -237,7 +244,7 @@ def restore(path, target, *, replace=False):
         raise Refused(f"{target} already holds a ledger. Add --replace to put the backup in its place. "
                       "The present one is kept beside it.")
     target.parent.mkdir(parents=True, exist_ok=True)
-    draft, old, gone, aside = _private_file(target.parent), _private_file(target.parent), ((), (), (), ()), None
+    draft, old, gone, aside = _private_file(target.parent), _private_file(target.parent), ((), (), (), (), ()), None
     try:
         _unpack(path, draft, listed)
         if target.exists():
@@ -246,7 +253,7 @@ def restore(path, target, *, replace=False):
                 gone = asyncio.run(_since(old, made))
             except Exception:       # a damaged ledger is a good reason to restore one
                 gone = None
-        done = asyncio.run(_carry(draft, path, made, listed, gone or ((), (), (), ())))
+        done = asyncio.run(_carry(draft, path, made, listed, gone or ((), (), (), (), ())))
         _settle(draft)
         if target.exists():
             aside = target.with_name(f"{target.name}.before-restore-{time.strftime('%Y%m%d-%H%M%S')}")

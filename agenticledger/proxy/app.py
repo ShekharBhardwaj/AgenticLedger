@@ -78,7 +78,16 @@ from ..config import (
     parse_upstream_timeout,
     upstream_timeout_text,
 )
-from . import bulk_replay, comparisons, optimization, people, providers, regression, reviews
+from . import (
+    bulk_replay,
+    comparisons,
+    joining,
+    optimization,
+    people,
+    providers,
+    regression,
+    reviews,
+)
 from .agents import PREFIX as AGENT_PREFIX
 from .agents import AgentGateway
 from .alerts import AlertConfig, check_and_fire
@@ -487,6 +496,8 @@ def create_app(
     digest_hour: Optional[int] = None,   # UTC hour (0-23) for the daily digest webhook
     replay_api_key: Optional[str] = None,   # enables POST /api/replay when set
     replay_targets: Optional[dict] = None,  # {"openai": {"url", "key"}, "anthropic": {...}}
+    account_config: Optional[dict] = None,   # {"google": (client id, secret), "github": (...)}
+    invites: Optional[bool] = None,   # may an administrator invite people; None: when no company sign-in exists
     oidc_config: Optional[OIDCConfig] = None,   # sign in with an identity provider (0.16)
     personal_keys: bool = False,   # may a signed-in person make keys for their own agents
     members_see_own: bool = False,   # everyone but administrators sees their own work and their projects
@@ -1179,8 +1190,15 @@ def create_app(
     if _oidc is not None:
         for problem in oidc_config.problems():
             logger.warning("Sign-in: %s", problem)
+    _signin_rules = oidc_config or OIDCConfig()      # how long a sign-in lasts, whoever vouched for it
+    _ways = joining.accounts(account_config or {})
+    # A company sign-in service decides by itself who comes in, unless told that invites may too.
+    _invites = invites if invites is not None else bool(_ways or (_api_key and _oidc is None))
+    if (_ways or invites) and not _api_key and _oidc is None:
+        raise ValueError("Set AGENTICLEDGER_API_KEY too. It is what the first administrator uses to invite people.")
+    _people_sign_in = bool(_oidc is not None or _ways or _invites)
     _auth_enabled = bool(_api_key) or _oidc is not None
-    app.state.oidc = _oidc   # tests route it at an in-process provider
+    app.state.oidc, app.state.ways = _oidc, _ways   # tests route them at in-process providers
     _SIGNIN_COOKIE = "agenticledger_signin"
     _auth_states: dict[str, dict] = {}     # state -> {verifier, nonce, created, next}
     _signin_cache: dict[str, tuple[dict, float]] = {}   # signin id -> (row, cached at)
@@ -1332,7 +1350,7 @@ def create_app(
         """The person behind the sign-in cookie, if the sign-in is alive:
         not revoked, inside its absolute lifetime, and used within the idle
         window. Looked up once a minute per sign-in, not per request."""
-        if _oidc is None:
+        if not _people_sign_in:
             return None
         signin_id = carrier.cookies.get(_SIGNIN_COOKIE)
         if not signin_id:
@@ -1346,7 +1364,7 @@ def create_app(
                 _signin_cache.pop(signin_id, None)
                 return None
             _signin_cache[signin_id] = (row, now)
-        if now >= row["expires_at"] or now - row["last_seen_at"] > oidc_config.idle_seconds:
+        if now >= row["expires_at"] or now - row["last_seen_at"] > joining.lasts(row, _signin_rules)[0]:
             _signin_cache.pop(signin_id, None)
             with suppress(Exception):
                 await carrier.app.state.store.revoke_signin(signin_id, now)
@@ -1688,9 +1706,33 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         the key panel needs it before anyone is signed in."""
         return JSONResponse({
             "enabled": _oidc is not None,
+            "people": _people_sign_in, "invites": _invites,
+            "accounts": [{"id": w.id, "name": w.name, "login": f"/auth/{w.id}/login"} for w in _ways.values()],
             "provider": display_name(oidc_config) if _oidc is not None else None,
             "login": "/auth/login" if _oidc is not None else None,
         })
+
+    def _own_page(path: str) -> bool:
+        """A page of this ledger, never another site (browsers read a backslash as a slash)."""
+        return path.startswith("/") and not path.startswith("//") and "\\" not in path and path.isprintable()
+
+    async def _open_signin(request: Request, person: dict, response: Response, via: str) -> Response:
+        """The person is known: start their sign-in and hand the browser its cookie."""
+        now, signin_id = time.time(), secrets.token_urlsafe(32)
+        lifetime = joining.lasts(person, _signin_rules)[1]
+        await request.app.state.store.create_signin(
+            signin_id, person["id"], now=now, expires_at=now + lifetime,
+            client=_effective_client_host(request))
+        scoped = person.get("projects")
+        principal = Principal(person["role"], "sso", None, person.get("email") or person.get("name") or person["subject"],
+                              person_id=person["id"], signin_id=signin_id,
+                              projects=people.sees({**person, "person_id": person["id"]}, members_see_own))
+        await _audit(principal, request, "login", person["id"], f"role={person['role']} via {via}"
+                     + (f" scope={','.join(scoped)}" if scoped is not None else ""))
+        response.set_cookie(
+            _SIGNIN_COOKIE, signin_id, max_age=int(lifetime), path="/",
+            httponly=True, samesite="lax", secure=_public_base(request).startswith("https"))
+        return response
 
     @app.get("/auth/login")
     async def auth_login(request: Request) -> Response:
@@ -1704,7 +1746,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         state, nonce = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
         verifier, challenge = pkce_pair()
         after = request.query_params.get("next") or "/app"
-        if not after.startswith("/") or after.startswith("//"):
+        if not _own_page(after):
             after = "/app"
         _auth_states[state] = {"verifier": verifier, "nonce": nonce, "created": now, "next": after}
         try:
@@ -1768,22 +1810,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                          actor_source="rejected")
             return _html(f"<h2>Signed in, but not let in</h2><p>{_htmllib.escape(label)} was removed from "
                          "this ledger. An administrator can let you back in.</p>", 403)
-        signin_id = secrets.token_urlsafe(32)
-        await request.app.state.store.create_signin(
-            signin_id, person["id"], now=now, expires_at=now + oidc_config.max_seconds,
-            client=_effective_client_host(request))
-        scoped = who.get("projects")
-        principal = Principal(who["role"], "sso", None, label,
-                              person_id=person["id"], signin_id=signin_id,
-                              projects=people.sees({**who, "person_id": person["id"]}, members_see_own))
-        await _audit(principal, request, "login", person["id"],
-                     f"role={who['role']} via {display_name(oidc_config)}"
-                     + (f" scope={','.join(scoped)}" if scoped is not None else ""))
-        response = RedirectResponse(pending["next"], status_code=302)
-        response.set_cookie(
-            _SIGNIN_COOKIE, signin_id, max_age=int(oidc_config.max_seconds), path="/",
-            httponly=True, samesite="lax", secure=_public_base(request).startswith("https"))
-        return response
+        return await _open_signin(request, person, RedirectResponse(pending["next"], status_code=302),
+                                  display_name(oidc_config))
 
     @app.post("/auth/logout")
     async def auth_logout(request: Request) -> Response:
@@ -1806,7 +1834,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         keys = Counter(t["person_id"] for t in await request.app.state.store.list_tokens()
                        if t.get("person_id") and not t.get("revoked_at")
                        and (t.get("expires_at") is None or t["expires_at"] > time.time()))
-        return JSONResponse([{**signin_row(r), "active_signins": r.get("active_signins", 0), "active_keys": keys[r["id"]]}
+        return JSONResponse([{**signin_row(r), "active_signins": r.get("active_signins", 0), "active_keys": keys[r["id"]],
+                              "joined_by": joining.joined_by(r)}
                              for r in rows])
 
     @app.post("/api/people/{person_id}/signout")
@@ -1828,6 +1857,9 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             _signin_cache.pop(key, None)
 
     people.install(app, _require, _require_fleet, _audit, _forget_signins, personal_keys)
+    joining.install(app, ways=_ways, invites=_invites, require_fleet=_require_fleet, audit=_audit,
+                    same_origin=_same_origin, public_base=_public_base, open_signin=_open_signin, page=_html,
+                    forget=_forget_signins, state_ok=_own_page)
 
     @app.post("/api/ws/ticket")
     async def api_ws_ticket(request: Request) -> JSONResponse:
@@ -1865,7 +1897,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         # updates. Everywhere else the browser sends its credential by
         # itself (loopback trust, the sign-in cookie), so the page must be
         # the ledger's own.
-        key_ticket = ticketed and bool(_api_key) and _oidc is None
+        key_ticket = (ticketed and bool(_api_key) and _oidc is None
+                      and not (ticket_principal and ticket_principal.source == "sso"))
         if not key_ticket and not _same_site_browser(websocket):
             seen = (websocket.headers.get("origin"), websocket.headers.get("host"))
             if seen not in _ws_refusals_logged and len(_ws_refusals_logged) < 32:
@@ -2883,6 +2916,15 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                       "Groups map to roles; a person whose groups map to nothing is "
                       "refused. Keys keep working for scripts and agents.",
                 key="[auth] oidc_issuer / oidc_client_id"),
+            row("Access", "sign-in accounts", ", ".join(w.name for w in _ways.values()) or "off",
+                "AGENTICLEDGER_GITHUB_CLIENT_ID" if "github" in _ways else "AGENTICLEDGER_GOOGLE_CLIENT_ID",
+                means="People sign in with their own Google or GitHub account. An invite "
+                      "from an administrator decides what each may do.",
+                key="[auth] google_client_id / github_client_id"),
+            row("Access", "invites", "on" if _invites else "off", "AGENTICLEDGER_INVITES",
+                means="Whether an administrator can invite a person with a link that "
+                      "works once. On by default where no company sign-in is set up.",
+                key="[auth] invites"),
             row("Access", "group to role map",
                 (", ".join(f"{g}={r}" for g, r in oidc_config.role_map.items()) or None)
                 if _oidc is not None else None,

@@ -11,8 +11,8 @@ Design rules, stated once:
   which groups they hold; the ledger only maps groups to its three roles.
   A person whose groups map to nothing is refused, with the reason on
   screen and in the audit trail. Nothing is visible by default.
-* The ledger never brokers identity itself: no passwords, no user table
-  a person can be created in by hand, no vendor control plane. A local
+* The ledger keeps no passwords and has no vendor control plane. Where no
+  provider is set up, people join by invite instead (joining.py). A local
   test provider ships for the hand test (agenticledger idp) and says on
   every page that it is not for production.
 * Every claim the ledger relies on is verified: issuer, audience, expiry,
