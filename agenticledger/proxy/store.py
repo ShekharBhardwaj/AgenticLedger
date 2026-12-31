@@ -529,7 +529,8 @@ def _iteration_row(d: dict) -> dict:
 
 
 # A key with the person it belongs to, when it belongs to one.
-_OWNED_TOKEN = """SELECT t.*, p.email AS person_email, p.name AS person_name, p.removed_at AS person_removed_at
+_OWNED_TOKEN = """SELECT t.*, p.email AS person_email, p.name AS person_name, p.removed_at AS person_removed_at,
+        p.groups AS person_groups
     FROM api_tokens t LEFT JOIN people p ON p.id = t.person_id """
 
 
@@ -546,6 +547,7 @@ def _leaving(now: float, *, pg: bool) -> dict[str, str]:
 def _listed_token(row: dict[str, Any]) -> dict[str, Any]:
     """A key as lists show it: never its hash."""
     row.pop("token_hash", None)
+    row.pop("person_groups", None)
     return row
 
 

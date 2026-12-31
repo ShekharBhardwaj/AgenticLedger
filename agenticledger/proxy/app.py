@@ -4434,7 +4434,10 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         return run_id in app.state.stopped_runs
 
     agents.install(app, _require, _audit, leader, ToolRecorder(app, _capture_level, _redactor), _run_is_stopped, shield,
-                   (_api_key, _ingest_key, _audit_hmac_key, platform.key))
+                   (_api_key, _ingest_key, _audit_hmac_key, platform.key),
+                   signin={"signed_in_person": _signin_principal, "same_origin": _same_origin, "public_base": _public_base,
+                           "ways": ([(display_name(oidc_config), "/auth/login")] if _oidc is not None else [])
+                           + [(w.name, f"/auth/{w.id}/login") for w in _ways.values()]} if _people_sign_in else None)
     app.state.agents = agents
 
     @app.post("/mcp")

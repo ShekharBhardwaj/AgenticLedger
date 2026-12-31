@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { del, get, post } from "../api";
 import "./governance.css";
 
-interface Agent { id: string; tools: string[]; resources?: string[]; prompts?: string[]; handoffs: string[]; receives: boolean }
+interface Agent { id: string; tools: string[]; resources?: string[]; prompts?: string[]; handoffs: string[]; receives: boolean; people?: string[] }
 interface Credential {
   agent: string; token_id: string; expires_at: number; roles?: string[]; attributes?: Record<string, unknown>;
 }
@@ -274,6 +274,7 @@ function Permissions({ registry }: { registry: Registry }) {
         <div>Can send to · {agent.handoffs.join(", ") || "Nobody"}</div>
       </>}
       {enforced && agent.receives && <div>Receives handoffs</div>}
+      {!!agent.people?.length && <div>Can connect by signing in: {agent.people.map(p => p === "*" ? "everyone who can sign in" : p).join(", ")}</div>}
       {registry.enabled && <Credentials key={name} agent={name} cards={cards} setCards={setCards} policy={policy} />}
     </div>}
     {!!policy.rules.length && <div className="approval-review">

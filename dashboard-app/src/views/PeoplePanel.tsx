@@ -3,7 +3,7 @@ import { apiKey, authStatus, AuthStatus, del, get, post, whoami, WhoAmI } from "
 
 interface MyKey {
   token_id: string; name: string; role: string; created_at: number;
-  expires_at: number | null; revoked_at: number | null; personal: boolean;
+  expires_at: number | null; revoked_at: number | null; personal: boolean; program?: string | null;
 }
 interface Invite {
   id: string; who: string | null; role: string; projects: string[] | null; expires_at: number;
@@ -70,10 +70,10 @@ function MyKeys({ who }: { who: WhoAmI }) {
     </div>}
     {live?.length === 0 && <p>You have no key yet.</p>}
     {live?.map(key => <div key={key.token_id} className="agent-session">
-      <span>{key.name} · {key.personal ? "made by you" : "given to you by an administrator"} · {key.expires_at ? `works until ${day(key.expires_at)}` : "does not run out"}</span>
+      <span>{key.name} · {key.program ? `${key.program}, connected by signing in` : key.personal ? "made by you" : "given to you by an administrator"} · {key.expires_at ? `works until ${day(key.expires_at)}` : "does not run out"}</span>
       <button className="link-btn" disabled={busy} onClick={() => end(key)} aria-label={`End key ${key.name}`}>End key</button>
     </div>)}
-    <form className="governance-actions" onSubmit={e => {
+    {who.personal_keys && <form className="governance-actions" onSubmit={e => {
       e.preventDefault();
       void act(async () => {
         setMade(await post<NewKey>("/api/me/keys", { name: name.trim(), days }));
@@ -87,7 +87,7 @@ function MyKeys({ who }: { who: WhoAmI }) {
           {[1, 7, 30, 90].map(n => <option key={n} value={n}>{count(n, "day")}</option>)}
         </select></label>
       <button className="link-btn" disabled={busy || !name.trim()}>Make a key</button>
-    </form>
+    </form>}
   </div>;
 }
 
@@ -243,7 +243,8 @@ export default function PeoplePanel() {
     {error && <p role="alert">{error}</p>}
     {signIn === false && <p className="muted">Signing in is not set up on this ledger, so there are no people to list. Set <code>AGENTICLEDGER_API_KEY</code> to invite people here, or <code>AGENTICLEDGER_OIDC_ISSUER</code> to use a company sign-in.</p>}
     {who?.own_only && <p>You see the work done with your own keys{who.projects?.length ? `, and everything filed under ${who.projects.join(", ")}` : ""}. Other members cannot see yours unless it is filed under a project of theirs. Administrators see everything.</p>}
-    {who && person && (who.personal_keys ? <MyKeys who={who} /> :
+    {who && person && <MyKeys who={who} />}
+    {who && person && !who.personal_keys && (
       <p className="muted">Making your own keys is off. An administrator can turn it on with <code>AGENTICLEDGER_PERSONAL_KEYS=on</code>.</p>)}
     {who && signIn && !person && <p className="muted">You opened this dashboard with a key. Sign in as yourself to make keys that carry your name.</p>}
     {who && status?.invites && who.role === "admin" && !who.projects && <Invites accounts={(status.accounts ?? []).map(a => a.name)} />}

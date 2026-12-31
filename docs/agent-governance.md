@@ -736,6 +736,40 @@ A system that needs a person's yes arranges it with entitlements:
 
 ## Connect a tool client
 
+### By signing in
+
+Name the people who may connect as an agent, and nobody has to paste a credential:
+
+```toml
+[agents.identities.helper]
+tools = ["orders/lookup"]
+people = ["dana@example.com", "group:platform"]   # or ["*"] for everyone who can sign in
+```
+
+`people` holds the names shown under **Settings → People and keys**, or `group:` and a group
+from your identity provider. Then each person adds the address and signs in once:
+
+```bash
+claude mcp add --transport http ledger https://ledger.example.com/agents/mcp
+```
+
+```bash
+claude mcp login ledger
+```
+
+A browser opens. After signing in to the ledger they see which program is asking and as which
+agent, and allow it. The program gets a credential in their name for 30 days. Every call is
+recorded under that person, and the credential ends as soon as they or an administrator end it, they
+are removed, or `people` no longer names them. The program then asks for a new sign-in.
+
+- Set `AGENTICLEDGER_PUBLIC_URL` to the address people use, and give clients the same address.
+- Only programs on the person's own computer can connect this way. An online service cannot.
+- The agent has the same tools for everyone who connects as it. For different tools, use
+  different agents.
+- With several copies of the ledger, send a person's requests to one copy while they sign in.
+
+### With a credential
+
 Point the agent's MCP client at `/agents/mcp/orders` with its bearer token.
 The existing `/mcp` endpoint continues to serve ledger queries to readers.
 The gateway supports a subset of the MCP

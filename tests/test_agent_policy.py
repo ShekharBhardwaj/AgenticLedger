@@ -473,7 +473,7 @@ def test_credentials_carry_only_what_the_configuration_declares(proxy, settings,
     assert (me["id"], me["issuer"], me["roles"], me["attributes"], me["policy_mode"]) == (
         "mission-sender", "agenticledger", ["mail-sender"], SENDER, "enforce")
     registry = c.get("/api/agents", headers=ADMIN).json()
-    assert registry["credentials"][0] == {"agent": "mission-sender", "person": None, "person_id": None, "token_id": card["token_id"],
+    assert registry["credentials"][0] == {"agent": "mission-sender", "person": None, "person_id": None, "program": None, "token_id": card["token_id"],
                                            "expires_at": card["expires_at"], "roles": ["mail-sender"],
                                            "attributes": SENDER}
     assert registry["policy"]["mode"] == "enforce" and registry["policy"]["roles"] == ["mail-drafter", "mail-sender"]

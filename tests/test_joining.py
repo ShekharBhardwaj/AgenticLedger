@@ -71,8 +71,8 @@ def browser(client):
     return TestClient(client.app, headers=HERE)
 
 
-def invite(client, **body):
-    made = client.post("/api/invites", headers=ADMIN, json={"role": "viewer", **body})
+def invite(client, admin=ADMIN, **body):
+    made = client.post("/api/invites", headers=admin, json={"role": "viewer", **body})
     assert made.status_code == 201, made.text
     return made.json()
 

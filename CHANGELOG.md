@@ -18,6 +18,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   account without an invite is refused.
 - `POST /api/people/{id}/access` changes what an invited person may do.
 
+### Tool clients that sign in
+
+- With `people` on an agent, a person connects Claude Code or another
+  program on their computer to `/agents/mcp` by signing in through the
+  browser. No credential to paste. It lasts 30 days and ends at once when
+  it is revoked, the person is removed, or `people` no longer names them.
+
 ### Backups that prove themselves
 
 - `agenticledger backup` copies a SQLite ledger to one file, also while it

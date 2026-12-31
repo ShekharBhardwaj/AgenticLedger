@@ -12,6 +12,7 @@ import uuid
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from .agent_signin import signed_in
 from .auth import ROLE_ADMIN, ROLE_INGEST, ROLE_VIEWER, generate_token
 
 OWN = "person:"      # among the projects a person may see, their own work stands under this name
@@ -71,9 +72,9 @@ async def owner(store, person_id):
 
 
 def install(app, require, require_fleet, audit, forget, enabled):
-    async def me(request):
+    async def me(request, making=False):
         actor = await require(request, ROLE_VIEWER)
-        if not enabled:
+        if making and not enabled:
             raise HTTPException(404, "Personal keys are off. An administrator can turn them on with "
                                      "AGENTICLEDGER_PERSONAL_KEYS=on.")
         if actor.source != "sso" or not actor.person_id:
@@ -85,7 +86,7 @@ def install(app, require, require_fleet, audit, forget, enabled):
 
     def shown(row):
         return {key: row.get(key) for key in ("token_id", "name", "role", "created_at", "expires_at", "revoked_at")} | {
-            "personal": personal(row)}
+            "personal": personal(row), "program": signed_in(row)}
 
     @app.get("/api/me/keys")
     async def my_keys(request: Request):
@@ -96,7 +97,7 @@ def install(app, require, require_fleet, audit, forget, enabled):
     @app.post("/api/me/keys")
     async def make_key(request: Request):
         """A key for my own agents. It opens the relay, reads nothing, and puts my name on each call."""
-        actor = await me(request)
+        actor = await me(request, making=True)
         try:
             body = await request.json()
         except ValueError:
@@ -110,7 +111,7 @@ def install(app, require, require_fleet, audit, forget, enabled):
             raise HTTPException(400, f"days is a whole number from 1 to {MOST_DAYS}.")
         now = time.time()
         live = [row for row in await keys_of(actor.person_id)
-                if not row.get("revoked_at") and (row.get("expires_at") or now + 1) > now]
+                if not signed_in(row) and not row.get("revoked_at") and (row.get("expires_at") or now + 1) > now]
         if len(live) >= MOST_KEYS:
             raise HTTPException(409, f"You already have {MOST_KEYS} keys. End one first.")
         raw, digest = generate_token()
