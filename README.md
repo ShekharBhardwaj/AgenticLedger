@@ -824,6 +824,8 @@ Register `https://ledger.example.com/auth/callback` as the redirect URI with the
 
 ##### Without a company sign-in: invites, Google and GitHub
 
+Setting up for several people? Follow the [team guide](https://github.com/ShekharBhardwaj/AgenticLedger/blob/main/docs/teams.md).
+
 With `AGENTICLEDGER_API_KEY` set and no identity provider, an administrator opens **Settings → People and keys** and makes an invite. It is a link for one person, with a role and, if you want, a list of projects. It works once and runs out after 7 days. Set `AGENTICLEDGER_PUBLIC_URL` so the link leads to an address the person can reach, and serve it over https.
 
 - **With the link alone.** The person opens it and is signed in on that browser, under the name you gave. That sign-in lasts 90 days, or until it is unused for 30 (your own session limits win if you set them). For another device, make a **New sign-in link**. Whoever opens the link first gets in, so send it privately.
