@@ -1941,7 +1941,7 @@ test("a member without admin rights makes and ends their own key, and sees nobod
   let sent: unknown;
   await page.route("**/auth/status", route => route.fulfill({ json: { enabled: true, provider: "Test", login: "/auth/login" } }));
   await page.route("**/api/whoami", route => route.fulfill({ json: { auth: true, role: "viewer", source: "sso",
-    name: "carol@example.test", team: null, dashboard: true, projects: null, person_id: "p2", personal_keys: true } }));
+    name: "carol@example.test", team: null, dashboard: true, projects: [], own_only: true, person_id: "p2", personal_keys: true } }));
   await page.route("**/api/settings", route => route.fulfill({ status: 403, json: { detail: "admin only" } }));
   await page.route("**/api/me/keys", route => {
     if (route.request().method() === "GET") return route.fulfill({ json: keys });
@@ -1953,6 +1953,7 @@ test("a member without admin rights makes and ends their own key, and sees nobod
   await page.route("**/api/me/keys/k1", route => { keys = []; return route.fulfill({ json: { revoked: true } }); });
   await page.goto("/app#/settings/people");
   const mine = page.getByRole("group", { name: "My keys" });
+  await expect(page.getByText("You see the work done with your own keys. Other members cannot see yours")).toBeVisible();
   await expect(mine.getByText("You have no key yet.")).toBeVisible();
   await mine.getByLabel("Name, such as the computer it is for").fill("Laptop");
   await mine.getByLabel("Works for").selectOption("7");

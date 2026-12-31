@@ -155,6 +155,7 @@ _KEY_MAP: dict[str, dict[str, str]] = {
         "oidc_role_map": "AGENTICLEDGER_OIDC_ROLE_MAP",
         "oidc_scope_map": "AGENTICLEDGER_OIDC_SCOPE_MAP",
         "personal_keys": "AGENTICLEDGER_PERSONAL_KEYS",
+        "members_see": "AGENTICLEDGER_MEMBERS_SEE",
         "oidc_groups_claim": "AGENTICLEDGER_OIDC_GROUPS_CLAIM",
         "oidc_scopes": "AGENTICLEDGER_OIDC_SCOPES",
         "oidc_provider_name": "AGENTICLEDGER_OIDC_PROVIDER_NAME",

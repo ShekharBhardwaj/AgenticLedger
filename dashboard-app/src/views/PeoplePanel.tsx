@@ -141,6 +141,7 @@ export default function PeoplePanel() {
   return <section className="governance people-panel" aria-label="People and keys">
     {error && <p role="alert">{error}</p>}
     {signIn === false && <p className="muted">Signing in is not set up on this ledger, so there are no people to list. It starts with <code>AGENTICLEDGER_OIDC_ISSUER</code>, under Configuration.</p>}
+    {who?.own_only && <p>You see the work done with your own keys{who.projects?.length ? `, and everything filed under ${who.projects.join(", ")}` : ""}. Other members cannot see yours unless it is filed under a project of theirs. Administrators see everything.</p>}
     {who && person && (who.personal_keys ? <MyKeys who={who} /> :
       <p className="muted">Making your own keys is off. An administrator can turn it on with <code>AGENTICLEDGER_PERSONAL_KEYS=on</code>.</p>)}
     {who && signIn && !person && <p className="muted">You opened this dashboard with a key. Sign in as yourself to make keys that carry your name.</p>}

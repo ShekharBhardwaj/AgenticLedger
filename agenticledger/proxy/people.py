@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse
 
 from .auth import ROLE_ADMIN, ROLE_INGEST, ROLE_VIEWER, generate_token
 
+OWN = "person:"      # among the projects a person may see, their own work stands under this name
 MOST_KEYS = 20
 MOST_DAYS = 90
 _PRIVATE = {"Cache-Control": "no-store"}
@@ -28,6 +29,27 @@ def name_of(row):
 def personal(card):
     """A key its owner made. It names no team."""
     return card.get("entitlements") == _PERSONAL
+
+
+def sees(row, own_only):
+    """What a signed-in person may see: None is everything their role allows. With own_only, everyone but
+    an administrator sees their own work, and the projects their groups grant."""
+    granted = row.get("projects")
+    if own_only and row["role"] != ROLE_ADMIN:
+        return frozenset([*(granted or ()), OWN + row["person_id"]])
+    return None if granted is None else frozenset(granted)
+
+
+def members_see(value):
+    """AGENTICLEDGER_MEMBERS_SEE. A misspelling must not quietly show everyone everything."""
+    if value.strip().lower() not in ("", "all", "own"):
+        raise ValueError("AGENTICLEDGER_MEMBERS_SEE is all or own")
+    return value.strip().lower() == "own"
+
+
+def not_reserved(name):
+    if name.startswith(OWN):
+        raise HTTPException(400, f'A project name cannot start with "{OWN}".')
 
 
 def owned(card, meta):

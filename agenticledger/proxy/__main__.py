@@ -36,6 +36,9 @@ Reads config from environment variables. The main ones (the README has the full 
                                         map to nothing is refused (default: none, so everyone is)
     AGENTICLEDGER_PERSONAL_KEYS         on lets each signed-in person make keys for their own agents
                                         (default: off, so only an administrator hands out keys)
+    AGENTICLEDGER_MEMBERS_SEE           own: a signed-in person who is not an administrator sees only
+                                        their own work and the projects their groups grant
+                                        (default: all, everything their role allows)
     AGENTICLEDGER_OIDC_SCOPE_MAP        group=project pairs, comma separated (a group may repeat):
                                         a person in a mapped group sees only those projects,
                                         unfiled work included in nothing; a person in no mapped
@@ -200,6 +203,7 @@ from .listeners import install_log_filters, serve_both
 from .notify import NotifyConfig
 from .oidc import OIDCConfig, parse_role_map, parse_scope_map
 from .otel import init_otel
+from .people import members_see
 from .policy import Policy
 from .providers.openai import stream_usage_mode
 from .ratelimit import RateLimitConfig
@@ -319,6 +323,7 @@ app = serve(
         max_seconds=float(os.environ.get("AGENTICLEDGER_SESSION_MAX_HOURS", "168")) * 3600,
         provider_name=os.environ.get("AGENTICLEDGER_OIDC_PROVIDER_NAME") or None,
     ),
+    members_see_own=members_see(os.environ.get("AGENTICLEDGER_MEMBERS_SEE", "")),
     personal_keys=os.environ.get("AGENTICLEDGER_PERSONAL_KEYS", "").lower() in ("1", "true", "yes", "on"),
     notify_config=NotifyConfig(
         webhook_url=os.environ.get("AGENTICLEDGER_ALERT_WEBHOOK_URL"),

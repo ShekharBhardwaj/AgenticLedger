@@ -66,16 +66,27 @@ def _filing(kind, alias):
     return f"COALESCE({own}, {bound}{inherited})"
 
 
+def mine(person):
+    """A person's own work, written the way it stands among the projects they may see."""
+    return f"('person:' || {person})"
+
+
+# One person's group, or nobody's: a group two people wrote in belongs to neither.
+ONE_PERSON = "CASE WHEN COUNT(DISTINCT COALESCE(person_id, '')) = 1 THEN MAX(person_id) END"
+
+
 def hidden_members(kind: str, refs: str, allowed: str) -> str:
     """Parent IDs containing at least one inaccessible call. A single
     MAX(app_id) or MAX(run_id) is not evidence of access to every member.
-    An explicit session filing covers all of that session's calls."""
+    An explicit session filing covers all of that session's calls.
+    `allowed` is used twice, so its parameter must be a numbered one."""
     field = "run_id" if kind == "run" else "session_id"
     return f"""SELECT m.{field} FROM llm_calls m
         LEFT JOIN labels l ON l.scope = CASE WHEN NULLIF(m.session_id, '') IS NULL
                                             THEN 'run' ELSE 'session' END
                           AND l.ref_id = COALESCE(NULLIF(m.session_id, ''), m.run_id)
-        WHERE m.{field} {refs} AND ({_filing('session', 'm')} {allowed}) IS NOT TRUE"""
+        WHERE m.{field} {refs} AND ({_filing('session', 'm')} {allowed}) IS NOT TRUE
+          AND ({mine('m.person_id')} {allowed}) IS NOT TRUE"""
 
 
 def history_sql(request: History, columns: str, *, pg: bool) -> tuple[str, list]:
@@ -117,6 +128,8 @@ def history_sql(request: History, columns: str, *, pg: bool) -> tuple[str, list]
 
     if filing:
         fields["app_id"] = "MAX(app_id)"
+    if request.projects is not None:
+        fields["person_id"] = event_fields["person_id"] = ONE_PERSON
     if not run and (filing or by_run or q.get("run_id") or palette):
         fields["run_id"] = "MAX(run_id)"
     if not run and (q.get("q") or palette):
@@ -135,9 +148,9 @@ def history_sql(request: History, columns: str, *, pg: bool) -> tuple[str, list]
     if request.projects is not None:
         allowed = (f"= ANY({bind(list(request.projects))}::text[])" if pg else
                    f"IN (SELECT value FROM json_each({bind(json.dumps(list(request.projects)))}))")
-        tests.append(f"{_filing(kind, 'g')} {allowed}")
+        tests.append(f"({_filing(kind, 'g')} {allowed} OR {mine('g.person_id')} {allowed})")
         visible = f"NOT EXISTS ({hidden_members(kind, '= g.ref', allowed)})"
-        tests.append(visible if run else f"(l.project IS NOT NULL OR {visible})")
+        tests.append(visible if run else f"(l.project {allowed} OR {visible})")
     if by_star:
         tests.append("l.pinned")
     elif by_run:
@@ -206,7 +219,7 @@ def history_sql(request: History, columns: str, *, pg: bool) -> tuple[str, list]
             GROUP BY session_id"""
         # A session an agent labelled on its tool calls alone: no model calls
         # through the ledger and no hook or telemetry records.
-        gateway_fields = {"run_id": "MAX(run_id)", "agent_name": "MAX(agent)"}
+        gateway_fields = {"run_id": "MAX(run_id)", "agent_name": "MAX(agent)", "person_id": ONE_PERSON}
         gateway_extra = "".join(f", {gateway_fields.get(name, 'NULL')}" for name in fields)
         first, last = (f"to_timestamp({edge}(timestamp))" if pg else f"{edge}(timestamp)" for edge in ("MIN", "MAX"))
         groups += f""" UNION ALL

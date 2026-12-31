@@ -55,6 +55,7 @@ export interface WhoAmI {
   team: string | null;    // set when the key is a team card (agents only)
   dashboard: boolean;     // can this key open the dashboard?
   person_id?: string | null;
+  own_only?: boolean;      // sees their own work and their projects, nothing else
   personal_keys?: boolean; // may this person make keys for their own agents
 }
 

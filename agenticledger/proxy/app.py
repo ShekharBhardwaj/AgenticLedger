@@ -489,6 +489,7 @@ def create_app(
     replay_targets: Optional[dict] = None,  # {"openai": {"url", "key"}, "anthropic": {...}}
     oidc_config: Optional[OIDCConfig] = None,   # sign in with an identity provider (0.16)
     personal_keys: bool = False,   # may a signed-in person make keys for their own agents
+    members_see_own: bool = False,   # everyone but administrators sees their own work and their projects
     gateway_config: Optional[dict | str] = None,
     managed_gateway: Optional[dict | str] = None,
     managed_transport=None,
@@ -1353,10 +1354,9 @@ def create_app(
             row["last_seen_at"] = now
             with suppress(Exception):
                 await carrier.app.state.store.touch_signin(signin_id, now)
-        projects = row.get("projects")
         return Principal(row["role"], "sso", None, row.get("email") or row.get("name"),
                          person_id=row["person_id"], signin_id=signin_id,
-                         projects=None if projects is None else frozenset(projects))
+                         projects=people.sees(row, members_see_own))
 
     def _same_origin(request: Request) -> bool:
         """A cookie is an ambient credential, so a mutating request must
@@ -1774,7 +1774,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         scoped = who.get("projects")
         principal = Principal(who["role"], "sso", None, label,
                               person_id=person["id"], signin_id=signin_id,
-                              projects=None if scoped is None else frozenset(scoped))
+                              projects=people.sees({**who, "person_id": person["id"]}, members_see_own))
         await _audit(principal, request, "login", person["id"],
                      f"role={who['role']} via {display_name(oidc_config)}"
                      + (f" scope={','.join(scoped)}" if scoped is not None else ""))
@@ -2016,10 +2016,26 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             return None
 
         def allows_project(self, project: Optional[str]) -> bool:
-            return self.unscoped or (project is not None and project in self.projects)
+            return self.unscoped or (project is not None and project in self.projects
+                                     and not project.startswith(people.OWN))
+
+        def mine(self, row: dict) -> bool:
+            """Made with this person's own key, and this person sees their own work."""
+            person = row.get("person_id")
+            return bool(person) and not self.unscoped and people.OWN + person in self.projects
 
         def allows_row(self, row: dict) -> bool:
-            return self.unscoped or self.allows_project(self.project_of(row))
+            return self.unscoped or self.mine(row) or self.allows_project(self.project_of(row))
+
+        def filed(self, calls: list) -> bool:
+            return self.unscoped or all(self.allows_project(self.project_of(c)) for c in calls)
+
+        def part(self, calls: list, rows: list) -> list:
+            """Of what other sources recorded under a session, the rows this
+            person may see. Anyone can write any session's name, so in a
+            session seen only because its calls are one's own, only one's
+            own rows are shown."""
+            return rows if self.unscoped or (calls and self.filed(calls)) else self.keep(rows)
 
         def keep(self, rows: list) -> list:
             return rows if self.unscoped else [r for r in rows if self.allows_row(r)]
@@ -2042,7 +2058,9 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                 return True
             if kind == "session":
                 calls = await store.get_session(ref)
-                return self.allows_calls(calls) if calls else self.allows_row({"session_id": ref})
+                if calls or self.allows_row({"session_id": ref}):
+                    return self.allows_calls(calls)
+                return bool(self.keep([*await store.get_agent_events(ref), *await store.get_gateway_calls(ref)]))
             run = await store.get_run(ref)
             return run is not None and bool(await self.keep_groups(store, "run", [run]))
 
@@ -2080,9 +2098,11 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         scope = _Scope(principal.projects, assigned["session"], assigned["run"], rules)
         run_id = project[4:] if project.startswith("run:") else None
         candidates = None
-        if run_id is None and not (rules or assigned["run"]):
+        own = any(p.startswith(people.OWN) for p in principal.projects or ())
+        if run_id is None and not (rules or assigned["run"] or own):
             # Without inheritance the labels alone determine membership.
             # Don't group every call just to find a handful of filed traces.
+            # A person's own work needs no label, so it is looked up below.
             candidates = [sid for sid, name in assigned["session"].items()
                           if scope.allows_project(name) and (not project or name == project)]
             if not candidates or models_only:
@@ -2095,7 +2115,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                                                    session_ids=candidates,
                                                    projects=principal.projects if candidates is None else None):
             resolved = scope.project_of(st)
-            if not scope.allows_project(resolved):
+            if not scope.allows_row(st):
                 continue
             if run_id is not None:
                 if st.get("run_id") != run_id:
@@ -2378,6 +2398,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             if val is not None and (not isinstance(val, str) or len(val) > limit):
                 raise HTTPException(status_code=400,
                                     detail=f"{field} must be a string ≤ {limit} chars")
+        people.not_reserved(payload.get("project") or "")
         if payload.get("project") and not visible.allows_project(payload["project"]):
             raise HTTPException(status_code=403,
                                 detail="You can file work only under a project in your scope.")
@@ -2458,6 +2479,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         app_id = payload.get("app_id")
         if app_id is not None and (not isinstance(app_id, str) or len(app_id) > 120):
             raise HTTPException(status_code=400, detail="app_id must be a short string")
+        people.not_reserved(name)
         if principal.projects is not None:
             if name not in principal.projects:
                 raise HTTPException(status_code=403, detail="Project outside your scope")
@@ -2483,6 +2505,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         new = str(payload.get("name") or "").strip()
         if not new or len(new) > 60:
             raise HTTPException(status_code=400, detail="name must be 1-60 characters")
+        people.not_reserved(new)
         store = request.app.state.store
         if ((principal.projects is not None and name not in principal.projects)
                 or name not in await store.list_projects()):
@@ -3192,6 +3215,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                 session_id=replay_session_id,
                 agent_name=original.get("agent_name"),
                 user_id=original.get("user_id"),
+                person_id=original.get("person_id"),
+                user_label=original.get("user_label"),
                 framework="replay",
                 parent_action_id=original["action_id"],
                 environment=original.get("environment") or "development",
@@ -3871,7 +3896,10 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         scope = await _scope_for(request, principal)
         if not await scope.allows_group(request.app.state.store, "session", session_id):
             raise HTTPException(status_code=404, detail="session_id not found")
-        events = await request.app.state.store.get_agent_events(session_id)
+        store = request.app.state.store
+        events = await store.get_agent_events(session_id)
+        if not scope.unscoped:
+            events = scope.part(await store.get_session(session_id), events)
         return JSONResponse(events)
 
     @app.get("/api/traces/{session_id}/steps")
@@ -3887,11 +3915,9 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         scope = await _scope_for(request, principal)
         if not scope.allows_calls(calls):
             raise HTTPException(status_code=404, detail="session_id not found")
-        events = await store.get_agent_events(session_id)
-        gateway_calls = await store.get_gateway_calls(session_id)
+        events = scope.part(calls, await store.get_agent_events(session_id))
+        gateway_calls = scope.part(calls, await store.get_gateway_calls(session_id))
         if not calls and not events and not gateway_calls:
-            raise HTTPException(status_code=404, detail="session_id not found")
-        if not calls and not scope.allows_row({"session_id": session_id}):
             raise HTTPException(status_code=404, detail="session_id not found")
         tools = await store.get_tool_executions(session_id)
         return JSONResponse(build_steps(calls, events, tools, gateway_calls))
@@ -3902,11 +3928,9 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         store = request.app.state.store
         calls = await store.get_session(session_id)
         scope = await _scope_for(request, principal)
-        gateway_calls = await store.get_gateway_calls(session_id) if scope.allows_calls(calls) else []
-        if not calls and not (gateway_calls and scope.allows_row(
-                {"session_id": session_id, "run_id": gateway_calls[0]["run_id"]})):
-            raise HTTPException(status_code=404, detail="session_id not found")
-        if not scope.allows_calls(calls):
+        gateway_calls = (scope.part(calls, await store.get_gateway_calls(session_id))
+                         if scope.allows_calls(calls) else [])
+        if not calls and not gateway_calls or not scope.allows_calls(calls):
             raise HTTPException(status_code=404, detail="session_id not found")
         return calls, gateway_calls
 
@@ -4196,7 +4220,9 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             "personal_keys": personal_keys and principal.source == "sso",
             "dashboard": role_satisfies(principal.role, ROLE_VIEWER),
             "person_id": principal.person_id,
-            "projects": sorted(principal.projects) if principal.projects is not None else None,
+            "projects": (sorted(p for p in principal.projects if not p.startswith(people.OWN))
+                         if principal.projects is not None else None),
+            "own_only": any(p.startswith(people.OWN) for p in principal.projects or ()),
         })
 
     async def _token_admin(request):
@@ -4390,6 +4416,9 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
     # upstream. GenAI spans become ledger calls; logs/metrics are acked so
     # exporters don't buffer and retry forever.
 
+    def _key_owner(request: Request) -> Optional[str]:
+        return (getattr(request.state, "card", None) or {}).get("person_id")
+
     async def _check_ingest_gate(request: Request) -> Optional[JSONResponse]:
         supplied = request.headers.get("x-agenticledger-ingest-key")
         if supplied:
@@ -4495,6 +4524,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         spans = extract_otlp_spans(payload)
         if spans:
             apply_event_policy(spans, _capture_level, _redactor)
+            for span in spans:
+                span["person_id"] = _key_owner(request)
             with suppress(Exception):
                 await store.save_agent_events(spans)
         return _otlp_ack(request)
@@ -4562,6 +4593,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             return Response(status_code=200)
         try:
             apply_event_policy([event], _capture_level, _redactor)
+            event["person_id"] = _key_owner(request)
             await request.app.state.store.save_agent_events([event])
         except Exception as exc:  # recording must never fail the agent
             logger.warning("agent event not recorded: %s", exc)

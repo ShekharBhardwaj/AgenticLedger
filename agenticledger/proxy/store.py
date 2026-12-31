@@ -26,7 +26,7 @@ from typing import Any, Optional
 
 from . import agent_checks, dataset_store, governance_store, inbox, platform_admin
 from .governance_store import BUDGET_COST
-from .history import Cursor, History, hidden_members, history_sql
+from .history import ONE_PERSON, Cursor, History, hidden_members, history_sql, mine
 from .normalize import CanonicalRequest, CanonicalResponse, with_system_prompt
 from .pricing import has_price, price_evidence
 
@@ -98,14 +98,15 @@ _RUN_AGGREGATE_COLUMNS_BASE = """
                 SUM(COALESCE(tokens_out, 0))  AS total_tokens_out,
                 MAX(framework)                AS framework,
                 MAX(app_id)                   AS app_id,
+                {person}                      AS person_id,
                 {models_agg}                  AS models,
                 SUM(CASE WHEN loop_flags LIKE '%repeat_tool_call%' OR loop_flags LIKE '%step_budget_exceeded%' THEN 1 ELSE 0 END) AS flagged_calls,
                 MAX(CASE WHEN loop_flags LIKE '%completion_promise%' THEN 1 ELSE 0 END) AS promise_seen
 """
 _RUN_AGGREGATE_COLUMNS = _RUN_AGGREGATE_COLUMNS_BASE.format(
-    models_agg="GROUP_CONCAT(DISTINCT model_id)")
+    models_agg="GROUP_CONCAT(DISTINCT model_id)", person=ONE_PERSON)
 _RUN_AGGREGATE_COLUMNS_PG = _RUN_AGGREGATE_COLUMNS_BASE.format(
-    models_agg="STRING_AGG(DISTINCT model_id, ',')")
+    models_agg="STRING_AGG(DISTINCT model_id, ',')", person=ONE_PERSON)
 
 
 @cache
@@ -164,7 +165,7 @@ def _search_sql(query: str, limit: int, *, pg: bool, filters: dict, projects) ->
         if projects is not None:
             allowed = (f"= ANY({bind(list(projects))}::text[])" if pg else
                        f"IN (SELECT value FROM json_each({bind(json.dumps(list(projects)))}))")
-            where.append(f"{project} {allowed}")
+            where.append(f"({project} {allowed} OR {mine('c.person_id')} {allowed})")
         if "project" in filters:
             where.append(contains(project, bind(filters["project"].casefold())))
 
@@ -185,7 +186,9 @@ def _search_sql(query: str, limit: int, *, pg: bool, filters: dict, projects) ->
                 filing += f""", (SELECT h.project FROM labels h WHERE h.scope = 'run'
                                  AND h.ref_id = (SELECT MAX(x.run_id) {parent}))"""
             hidden = hidden_members(kind, "= label.ref_id", allowed)
-            names += f" AND COALESCE(label.project, {filing}) {allowed} AND NOT EXISTS ({hidden})"
+            owner = mine(f"(SELECT MAX(x.person_id) {parent})")
+            names += (f" AND (COALESCE(label.project, {filing}) {allowed} OR {owner} {allowed})"
+                      f" AND NOT EXISTS ({hidden})")
         where.append(f"({contains(f'c.{column}', needle)} OR c.{column} IN ({names}))")
 
     fields = ["content", "agent_name", "user_id", "system_prompt",
@@ -246,6 +249,7 @@ _SESSION_COLUMNS = f"""
                 MAX(environment) AS environment,
                 MAX(team)        AS team,
                 MAX(app_id)      AS app_id,
+                {ONE_PERSON}     AS person_id,
                 MAX(run_id)      AS run_id,
                 {_ERROR_COUNT_SQL} AS error_count,
                 SUM(CASE WHEN error_detail LIKE 'blocked:%' OR error_detail = 'output withheld by gateway'
@@ -430,11 +434,11 @@ def _report_sessions_sql(*, pg: bool, totals: bool, scoped: bool, projects=None)
     having = ""
     if projects is not None:
         allowed = (f"= ANY(${3 if scoped else 2}::text[])" if pg else
-                   "IN (SELECT value FROM json_each(?))")
+                   f"IN (SELECT value FROM json_each(?{3 if scoped else 2}))")
         hidden = hidden_members("session", "= llm_calls.session_id", allowed)
         having = f"HAVING NOT EXISTS ({hidden})"
     return f"""
-        SELECT session_id, MAX(app_id) AS app_id, MAX(run_id) AS run_id {extra}
+        SELECT session_id, MAX(app_id) AS app_id, MAX(run_id) AS run_id, {ONE_PERSON} AS person_id {extra}
         FROM llm_calls WHERE {_report_where(pg, scoped)} AND session_id IS NOT NULL
         GROUP BY session_id {having}"""
 
@@ -1382,6 +1386,8 @@ class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatase
         """)
         with contextlib.suppress(Exception):   # upgraded DBs: the column arrives later
             await db.execute("ALTER TABLE agent_events ADD COLUMN parent_id TEXT")
+        with contextlib.suppress(Exception):
+            await db.execute("ALTER TABLE agent_events ADD COLUMN person_id TEXT")
         await db.execute("""
             CREATE INDEX IF NOT EXISTS agent_events_session_idx
             ON agent_events (session_id, timestamp)
@@ -1757,8 +1763,8 @@ class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatase
             return [dict(r) for r in await cur.fetchall()]
 
     async def hidden_groups(self, kind, refs, projects):
-        ids = "IN (SELECT value FROM json_each(?))"
-        query = f"SELECT DISTINCT * FROM ({hidden_members(kind, ids, ids)}) denied"
+        hidden = hidden_members(kind, *(f"IN (SELECT value FROM json_each(?{n}))" for n in (1, 2)))
+        query = f"SELECT DISTINCT * FROM ({hidden}) denied"
         async with self._db.execute(query, (json.dumps(refs), json.dumps(list(projects)))) as cur:
             return {row[0] for row in await cur.fetchall()}
 
@@ -2061,8 +2067,8 @@ class _SqliteStore(governance_store.SQLiteGovernance, dataset_store.SQLiteDatase
             INSERT OR REPLACE INTO agent_events
                 (id, session_id, agent_id, agent_type, event, outcome, tool_name, tool_use_id,
                  tool_input, tool_response, reason, duration_ms, prompt_id, cwd, source, detail, timestamp,
-                 parent_id)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                 parent_id, person_id)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             [_agent_event_tuple(e) for e in events],
         )
@@ -2350,7 +2356,7 @@ def _agent_event_tuple(e: dict) -> tuple:
         e["id"], e["session_id"], e.get("agent_id"), e.get("agent_type"), e["event"], e.get("outcome"),
         e.get("tool_name"), e.get("tool_use_id"), e.get("tool_input"), e.get("tool_response"),
         e.get("reason"), e.get("duration_ms"), e.get("prompt_id"), e.get("cwd"), e.get("source", "hook"),
-        e.get("detail"), float(e["timestamp"]), e.get("parent_id"),
+        e.get("detail"), float(e["timestamp"]), e.get("parent_id"), e.get("person_id"),
     )
 
 
@@ -2662,6 +2668,7 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
                 )
             """)
             await conn.execute("ALTER TABLE agent_events ADD COLUMN IF NOT EXISTS parent_id TEXT")
+            await conn.execute("ALTER TABLE agent_events ADD COLUMN IF NOT EXISTS person_id TEXT")
             await conn.execute("""
                 CREATE INDEX IF NOT EXISTS agent_events_session_idx
                 ON agent_events (session_id, timestamp)
@@ -3338,8 +3345,8 @@ class _PostgresStore(governance_store.PostgresGovernance, dataset_store.Postgres
                 INSERT INTO agent_events
                     (id, session_id, agent_id, agent_type, event, outcome, tool_name, tool_use_id,
                      tool_input, tool_response, reason, duration_ms, prompt_id, cwd, source, detail, timestamp,
-                     parent_id)
-                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,to_timestamp($17),$18)
+                     parent_id, person_id)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,to_timestamp($17),$18,$19)
                 ON CONFLICT (id) DO NOTHING
                 """,
                 [_agent_event_tuple(e) for e in events],

@@ -671,6 +671,7 @@ env-always-wins rule.
 | `AGENTICLEDGER_API_KEY` | No | _(none)_ | Master admin key. When set, the dashboard, read, and management endpoints require authentication; the key grants the `admin` role and bootstraps API tokens (below). Skip for local dev; set when the proxy is on a server - you choose the value. |
 | `AGENTICLEDGER_OIDC_ISSUER` / `_CLIENT_ID` / `_CLIENT_SECRET` | No | _(none)_ | Sign in with an identity provider (OpenID Connect, code flow with PKCE). `_ROLE_MAP` (`group=role,...`) decides roles; unmapped people are refused. `_GROUPS_CLAIM` (`groups`), `_SCOPES`, `_PROVIDER_NAME` optional. The redirect uses `AGENTICLEDGER_PUBLIC_URL`. |
 | `AGENTICLEDGER_OIDC_SCOPE_MAP` | No | _(none)_ | `group=project,...` (a group may repeat): people in a mapped group see only those projects, everywhere the ledger reads; unfiled work is invisible to them. People in no mapped group are unscoped. |
+| `AGENTICLEDGER_MEMBERS_SEE` | No | `all` | `own` limits each signed-in person who is not an administrator to work done with their own keys, plus the projects their groups grant. See [Seeing only your own work](#seeing-only-your-own-work). |
 | `AGENTICLEDGER_PERSONAL_KEYS` | No | _(off)_ | `on` lets each signed-in person make keys for their own agents, for up to 90 days. A key opens the relay and reads nothing. |
 | `AGENTICLEDGER_SESSION_IDLE_HOURS` / `_MAX_HOURS` | No | `12` / `168` | How long a sign-in lives: idle limit, and the absolute limit. |
 | `AGENTICLEDGER_INGEST_KEY` | No | _(none)_ | When set, the proxy forwards a request only if it carries a matching `x-agenticledger-ingest-key` header - closing the open relay. Off by default, so set a key before other machines can reach the ledger. One case needs a key even when this is unset: a Bedrock call the ledger signs with its own AWS credentials, from a caller that is not on the ledger's own machine, needs an ingest key or team card. |
@@ -821,6 +822,17 @@ Register `https://ledger.example.com/auth/callback` as the redirect URI with the
 **Keys that belong to a person.** A key can carry its owner. Then every call made with it is recorded under that person, whatever `x-agenticledger-user-id` says. What the caller wrote is kept as `user_label`, and `person_id` marks the name as verified. A call without `person_id` has only the caller's word for its user. Give a person a team card with `person_id` in `POST /api/tokens`, or an agent credential with `person_id` in `POST /api/agents/{name}/credentials`. With `AGENTICLEDGER_PERSONAL_KEYS=on`, people also make their own with `POST /api/me/keys` (`{"name": "Laptop", "days": 30}`).
 
 When someone leaves, `POST /api/people/{id}/remove` ends their sign-ins and every key they own in one step. The ledger does not hear from the identity provider that a person has left, so remove them here too. Their records stay.
+
+##### Seeing only your own work
+
+By default a signed-in person sees everything their role allows. With `AGENTICLEDGER_MEMBERS_SEE=own`, viewers and editors see only the work done with keys they own, plus the projects their groups grant. This holds for lists, search, single traces and runs, reports, exports, replay and the MCP tools. Anything else reads as not found. Administrators see everything, unless their groups are mapped to projects.
+
+Before you switch it on:
+
+- Work from before keys had owners belongs to nobody, so only administrators and project members see it. The same goes for calls made without a personal key.
+- A trace or run that two people wrote in is hidden from both, unless it is filed under a project they can see.
+- To share work, file it under a project the other person's groups grant.
+- API tokens, the master key and the pairing key are not people. They still see everything their role allows, so give them out with care.
 
 To try it without a provider: `agenticledger idp` runs a test provider on loopback with four fake people (alice is an admin, dave has no mapped group), prints the four lines to set, and says on every page that it is not for production.
 
