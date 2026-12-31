@@ -44,6 +44,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   completions over https.
 - OpenAI models get `max_completion_tokens`, which its newer models need.
 
+### Fixed
+
+- A call through the tool gateway shows once in the timeline when the
+  agent respells the tool's name, as Codex does (`get-sum` becomes
+  `get_sum`). It showed twice.
+
+### Upgrading from 0.18.0
+
+- Nothing to run. Two tables are added at the first start, and existing
+  records are not changed. 0.18.0 can still open the ledger afterwards.
+- Guardrails, tool limits and the single address are off or unused until
+  you configure or call them. The one new default is `pin_tools = "warn"`,
+  which reports a changed tool and stops nothing.
+
 ## [0.18.0] - 2026-12-28
 
 ### Sessions that last, for tool servers that need them

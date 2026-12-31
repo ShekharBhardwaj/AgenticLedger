@@ -94,6 +94,13 @@ When you add a feature, add tests next to the module it touches (e.g. changes to
 3. Add a `CHANGELOG.md` entry under "Unreleased".
 4. Open the PR against `main` and fill in the template. Link any related issue.
 
+## Before a release
+
+- `python scripts/live_test.py --simulate`, then with `--keys <file>` to run
+  the same checks against real providers. It keeps to the limit in the file.
+- `python scripts/upgrade_check.py <checkout of the last release>` compares
+  every record before and after the upgrade, and after going back.
+
 ## Reporting bugs and requesting features
 
 Use the issue templates. For security vulnerabilities, **do not** open a public
