@@ -333,4 +333,4 @@ def signin_row(person: dict[str, Any]) -> dict[str, Any]:
     """The fields a person row exposes to the API (never the subject as an
     address, never internal ids beyond the one the API is keyed by)."""
     return {k: person.get(k) for k in ("id", "email", "name", "role", "groups", "projects",
-                                       "created_at", "last_login_at")}
+                                       "created_at", "last_login_at", "removed_at")}

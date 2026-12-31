@@ -55,6 +55,7 @@ import secrets
 import sys
 import time
 import uuid
+from collections import Counter
 from contextlib import ExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -1801,7 +1802,10 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         groups grant and how many sign-ins are alive (admin)."""
         await _require_fleet(request, ROLE_ADMIN)
         rows = await request.app.state.store.list_people()
-        return JSONResponse([{**signin_row(r), "active_signins": r.get("active_signins", 0)}
+        keys = Counter(t["person_id"] for t in await request.app.state.store.list_tokens()
+                       if t.get("person_id") and not t.get("revoked_at")
+                       and (t.get("expires_at") is None or t["expires_at"] > time.time()))
+        return JSONResponse([{**signin_row(r), "active_signins": r.get("active_signins", 0), "active_keys": keys[r["id"]]}
                              for r in rows])
 
     @app.post("/api/people/{person_id}/signout")

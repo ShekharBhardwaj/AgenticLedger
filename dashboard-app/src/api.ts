@@ -54,6 +54,8 @@ export interface WhoAmI {
   name: string | null;
   team: string | null;    // set when the key is a team card (agents only)
   dashboard: boolean;     // can this key open the dashboard?
+  person_id?: string | null;
+  personal_keys?: boolean; // may this person make keys for their own agents
 }
 
 export interface ReplayTarget {

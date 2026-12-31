@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   their own agents (`/api/me/keys`). Off by default.
 - `POST /api/people/{id}/remove` ends a person's sign-ins and all their
   keys at once and refuses a new sign-in. `/restore` lets them back in.
+- Settings has a People and keys page for all of this. Members without
+  admin rights can open it and see only their own keys.
 
 ### Tool gateway
 

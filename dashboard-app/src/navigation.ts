@@ -1,10 +1,11 @@
-import { Bell, History, Home, Route, ShieldCheck, SlidersHorizontal, Users, Wrench } from "lucide-react";
+import { Bell, History, Home, KeyRound, Route, ShieldCheck, SlidersHorizontal, Users, Wrench } from "lucide-react";
 
 export const savingsUrl = "#/evaluations?view=savings";
 
 export const settingsTopics = [
   { path: "", name: "Overview", icon: Home, hint: "Appearance, deployment checklist, usage and billing" },
   { path: "/agents", name: "Agent permissions", icon: Users, hint: "Review credentials, tools and handoffs for each agent." },
+  { path: "/people", name: "People and keys", icon: KeyRound, hint: "Make keys for your own agents, and see who has access." },
   { path: "/governance", name: "Governance", icon: ShieldCheck, hint: "Review policies, approvals, shared budgets and audit exports." },
   { path: "/gateway", name: "Gateway", icon: Route, hint: "Inspect model routing, weights and fallback rules." },
   { path: "/config", name: "Configuration", icon: SlidersHorizontal, hint: "Find proxy settings, change values and update prices." },

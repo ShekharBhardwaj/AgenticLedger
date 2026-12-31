@@ -133,6 +133,8 @@ def test_when_a_person_leaves_everything_of_theirs_ends(team):
     others = key(alice)["token"]
     assert client.get("/agents/me", headers={"authorization": "Bearer " + agent}).status_code == 200
 
+    before = {row["id"]: row for row in alice.get("/api/people").json()}
+    assert before[who]["active_keys"] == 3 and before[who]["removed_at"] is None and before[me]["active_keys"] == 1
     assert carol.post(f"/api/people/{me}/remove").status_code == 403
     assert alice.post(f"/api/people/{me}/remove").status_code == 409
     assert alice.post(f"/api/people/{who}/remove").json() == {"person_id": who, "signins_ended": 1, "keys_ended": 3}
@@ -140,6 +142,9 @@ def test_when_a_person_leaves_everything_of_theirs_ends(team):
     assert call(client, hers).status_code == call(client, team_key).status_code == 403
     assert client.get("/agents/me", headers={"authorization": "Bearer " + agent}).status_code == 403
     assert call(client, others).status_code == 200      # and nobody else's
+
+    after = {row["id"]: row for row in alice.get("/api/people").json()}[who]
+    assert after["removed_at"] and after["active_keys"] == after["active_signins"] == 0
 
     # The identity provider still knows her, and that is not enough.
     _, refused = person("carol")

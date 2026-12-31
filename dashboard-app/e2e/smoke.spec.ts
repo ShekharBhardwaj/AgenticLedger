@@ -1934,3 +1934,65 @@ test("managed enterprise walkthrough uses the live gateway with simulated provid
   await page.setViewportSize({ width: 390, height: 844 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
 });
+
+test("a member without admin rights makes and ends their own key, and sees nobody else", async ({ page }) => {
+  const token = "agl_fake_personal_key";
+  let keys: unknown[] = [];
+  let sent: unknown;
+  await page.route("**/auth/status", route => route.fulfill({ json: { enabled: true, provider: "Test", login: "/auth/login" } }));
+  await page.route("**/api/whoami", route => route.fulfill({ json: { auth: true, role: "viewer", source: "sso",
+    name: "carol@example.test", team: null, dashboard: true, projects: null, person_id: "p2", personal_keys: true } }));
+  await page.route("**/api/settings", route => route.fulfill({ status: 403, json: { detail: "admin only" } }));
+  await page.route("**/api/me/keys", route => {
+    if (route.request().method() === "GET") return route.fulfill({ json: keys });
+    sent = route.request().postDataJSON();
+    const key = { token_id: "k1", name: "Laptop", expires_at: Date.now() / 1000 + 7 * 86400 };
+    keys = [{ ...key, role: "ingest", created_at: 1, revoked_at: null, personal: true }];
+    return route.fulfill({ status: 201, json: { ...key, token } });
+  });
+  await page.route("**/api/me/keys/k1", route => { keys = []; return route.fulfill({ json: { revoked: true } }); });
+  await page.goto("/app#/settings/people");
+  const mine = page.getByRole("group", { name: "My keys" });
+  await expect(mine.getByText("You have no key yet.")).toBeVisible();
+  await mine.getByLabel("Name, such as the computer it is for").fill("Laptop");
+  await mine.getByLabel("Works for").selectOption("7");
+  await mine.getByRole("button", { name: "Make a key" }).click();
+  await expect(mine.getByLabel("Copy this key now. It is shown only once.")).toHaveValue(token);
+  expect(sent).toEqual({ name: "Laptop", days: 7 });
+  await mine.getByText("Claude Code, in the terminal that starts it").click();
+  await expect(mine.getByText("x-agenticledger-ingest-key: " + token)).toBeVisible();
+  expect(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]))).not.toContain(token);
+  await mine.getByRole("button", { name: "I have copied it, hide the key" }).click();
+  await expect(page.getByText(token)).toHaveCount(0);
+  await expect(page.getByRole("group", { name: "Everyone" })).toHaveCount(0);
+  page.once("dialog", dialog => dialog.accept());
+  await mine.getByRole("button", { name: "End key Laptop" }).click();
+  await expect(mine.getByText("You have no key yet.")).toBeVisible();
+});
+
+test("an administrator removes a person and lets them back in", async ({ page }) => {
+  let removed: string | null = null;
+  await page.route("**/auth/status", route => route.fulfill({ json: { enabled: true, provider: "Test", login: "/auth/login" } }));
+  await page.route("**/api/whoami", route => route.fulfill({ json: { auth: true, role: "admin", source: "sso",
+    name: "alice@example.test", team: null, dashboard: true, projects: null, person_id: "p1", personal_keys: false } }));
+  await page.route("**/api/people", route => route.fulfill({ json: [
+    { id: "p1", email: "alice@example.test", name: "Alice", role: "admin", last_login_at: "2026-12-01T10:00:00+00:00", removed_at: null, active_signins: 1, active_keys: 0 },
+    { id: "p2", email: "carol@example.test", name: "Carol", role: "viewer", last_login_at: "2026-12-01T10:00:00+00:00", removed_at: removed,
+      active_signins: removed ? 0 : 1, active_keys: removed ? 0 : 2 },
+  ] }));
+  await page.route("**/api/people/p2/remove", route => { removed = "2026-12-02T10:00:00+00:00";
+    return route.fulfill({ json: { person_id: "p2", signins_ended: 1, keys_ended: 2 } }); });
+  await page.route("**/api/people/p2/restore", route => { removed = null;
+    return route.fulfill({ json: { person_id: "p2", removed: false } }); });
+  await page.goto("/app#/settings/people");
+  const everyone = page.getByRole("group", { name: "Everyone" });
+  await expect(page.getByText("Making your own keys is off.")).toBeVisible();
+  await expect(everyone.getByRole("button", { name: "Remove alice@example.test" })).toHaveCount(0);
+  page.once("dialog", dialog => dialog.accept());
+  await everyone.getByRole("button", { name: "Remove carol@example.test" }).click();
+  await expect(everyone.getByText("1 sign-in and 2 keys ended.")).toBeVisible();
+  await expect(everyone.getByText("Invalid Date")).toHaveCount(0);
+  await expect(everyone.getByText(/carol@example.test · viewer · removed .*2026/)).toBeVisible();
+  await everyone.getByRole("button", { name: "Let carol@example.test back in" }).click();
+  await expect(everyone.getByRole("button", { name: "Remove carol@example.test" })).toBeVisible();
+});
