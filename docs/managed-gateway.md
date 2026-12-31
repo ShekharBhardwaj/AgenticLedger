@@ -76,10 +76,37 @@ curl -i http://127.0.0.1:8000/ai/v1/chat/completions \
 Use `/ai/v1` as an OpenAI-style client base URL. Only POST chat completions
 are supported here. Supply alternating user and assistant text messages,
 optionally preceded by one system message. End with a user message.
-The supported options are `temperature` from 0 to 1, `max_tokens` from 1
-to 16,384 (default 512) and `stream: false`. Provider limits still apply.
-Tools, images, streams, extra options, browser origins and query strings
-are rejected. Use [the agent gateway](agent-governance.md) for tool calls.
+The supported options are `temperature` from 0 to 1, `max_tokens` (or
+`max_completion_tokens`) from 1 to 16,384 (default 512), `stream`,
+`stream_options` and, on routes that allow them, tools. Provider limits still
+apply. Images, extra options, browser origins and query strings are rejected.
+
+**Options a model does not take.** Some newer OpenAI and Anthropic models
+refuse a temperature, and some of OpenAI's take tools here only without
+reasoning. When a model refuses a request for that reason, the gateway asks
+once more without the temperature, or with reasoning off, and remembers it
+for that model until the restart. So one app works with old and new models.
+
+**Streaming.** With `stream: true` the answer has the streaming format, but
+it is sent only after the whole answer has passed the output rules. Clients
+that need the format work. The first words do not arrive earlier.
+
+**Tools.** Set `tools = true` on a route to let models ask for tools:
+
+```toml
+[managed_gateway.routes.helpdesk]
+teams = ["Support"]
+targets = ["gpt-4o", "claude-sonnet-4"]
+tools = true
+```
+
+`tools`, `tool_choice`, `tool_calls` and tool results then work across every
+provider below, Bedrock included. The input rules look over tool results and
+the output rules look over the arguments a model writes. A call for a tool
+the request did not offer, or with arguments that are not JSON, is not passed
+on. A route with tools cannot have a trial candidate. Your app still runs the
+tools: put them behind [the agent gateway](agent-governance.md) to check and
+record each run.
 
 The response includes the selected model, token counts and
 `x-agenticledger-attempts`. A 403 can mean a revoked key, a route outside
@@ -100,6 +127,7 @@ beginning with `AGENTICLEDGER_MODEL_SECRET_` where required.
 | `anthropic` | [Anthropic compatibility API](https://platform.claude.com/docs/en/api/openai-sdk) with an Anthropic key |
 | `gemini` | [Gemini compatibility API](https://ai.google.dev/gemini-api/docs/openai) with a Gemini key |
 | `bedrock` | [Converse](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html) using the `bedrock` package extra, AWS region and credential chain. Omit `key_env`. The catalog probe uses ListFoundationModels. |
+| `compatible` | Any other service that speaks OpenAI chat completions. Set `url` to its https address up to and including the version, such as `https://models.example.org/v1`. The probe reads `/models` |
 | `local` | Set `port` for an OpenAI-compatible server at 127.0.0.1 on the worker. Its key is optional. |
 
 Only connection establishment failures and HTTP 429, 502, 503, 504 or 529

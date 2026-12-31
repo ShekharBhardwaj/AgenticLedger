@@ -221,6 +221,164 @@ lock code, and the desk still checks the guest at the door each time.
 
 Servers without `sessions = true` behave exactly as before.
 
+### A tool server the gateway starts itself
+
+Most published tool servers are programs that speak over their input and
+output. The gateway can run them:
+
+```toml
+[agents.servers.notes]
+command = ["npx", "-y", "some-notes-server"]
+env = { NOTES_TOKEN = "$AGENTICLEDGER_AGENT_SECRET_NOTES", NOTES_LANG = "en" }
+cwd = "/srv/notes"
+```
+
+- **Its own environment.** The program gets `env` and the few variables a
+  program needs to start, such as `PATH` and `HOME`. It does not inherit
+  the ledger's keys. A value that starts with `$` is read from a variable
+  whose name starts with `AGENTICLEDGER_AGENT_SECRET_`.
+- **One program for each agent.** Two agents never share a process. Two
+  clients of the *same* agent do share one by default, and can see what it
+  remembers. Set `sessions = true` to give every connection its own.
+- **Kept warm.** A program stays up for ten minutes after its last call.
+  The next call does not wait for it to start.
+- **After a crash.** The call that crashed it is reported as unconfirmed
+  and never repeated. The next call gets a new program. What the program
+  printed as an error is in the ledger's log.
+
+### Tools from an OpenAPI file
+
+A web API with an OpenAPI 3.0 or 3.1 file needs no tool server:
+
+```toml
+[agents.servers.orders]
+url = "https://orders.example.org/api"
+openapi = "/etc/agenticledger/orders.json"
+key_env = "AGENTICLEDGER_AGENT_SECRET_ORDERS"
+key_header = "X-Api-Key"                        # leave out for a bearer key
+```
+
+- Each operation becomes a tool named by its `operationId`. Parameters are
+  plain arguments. A JSON body is the argument `body`.
+- Calls go to `url` and nowhere else. Addresses inside the file are
+  ignored.
+- An unknown or missing argument is refused before anything is sent.
+- An operation the gateway cannot offer faithfully, such as a file upload,
+  is left out. The rest still work. **Settings → Agent permissions** lists
+  what was left out and why.
+- `GET` tools are marked read-only and `DELETE` tools destructive, so
+  clients can ask before running them.
+
+### One address for every tool server
+
+An agent can connect to `/agents/mcp` instead of `/agents/mcp/{server}`.
+It then sees every tool it may use, on every server, named
+`server__tool`. Grants, rules, records and limits are the same.
+
+If one server is down, the others are still listed, and the answer names
+the missing one under `_meta` → `agenticledger/unavailable`.
+
+### Search instead of a long list
+
+Every tool in the list takes room in the model's context. With many tools,
+add the header `x-agenticledger-tools: search` to the client's settings for
+`/agents/mcp`. The agent then sees two tools:
+
+- `find_tools` takes a few words and returns the best matches with their
+  full definitions.
+- `call_tool` calls one of them by name.
+
+Only tools the agent may use are found. A call is decided, limited and
+recorded under the tool's own name, as if it had been called directly. The
+search compares words, not meaning, so a tool needs a useful name or
+description. If nothing fits, the agent is told to try other words.
+
+### Tools that change after they were approved
+
+A tool's description is read by the model, so a tool server that changes
+it can change what your agent does. The gateway remembers each definition
+it first saw and compares it at every listing.
+
+```toml
+[agents]
+pin_tools = "block"
+```
+
+| Value | What happens to a changed, added or suspicious tool |
+|---|---|
+| `warn` (default) | It is audited and shown in the dashboard. Agents still see it |
+| `block` | It is held back from listing and calling until accepted |
+| `off` | Nothing |
+
+Suspicious means characters nobody can see, or text that orders the model
+to hide something from the user. **Settings → Agent permissions** shows the
+text before and after. **Accept this definition** accepts exactly the one
+you read: if it changed again meanwhile, nothing is accepted. A server can
+have its own `pin_tools`.
+
+The first sight is trusted. A tool that was malicious from the beginning
+is caught only if its text is suspicious. With `block`, a tool that nobody
+has listed yet is not called either. The agent is told to list the tools
+first, which is what MCP clients do anyway.
+
+### Limits on calls
+
+```toml
+[[agents.limits]]
+tool = "orders/refund"
+per_hour = 10
+
+[[agents.limits]]
+repeats = 5
+```
+
+- `agent` is one configured agent, or `issuer:subject` for one that signs in
+  with an identity service, or left out for each agent. `tool` is
+  `server/tool`, `server/*`, or left out for all tools together.
+- `per_minute`, `per_hour` and `per_day` count calls in fixed windows.
+- `repeats` counts identical calls, with the same arguments, in ten
+  minutes. It stops an agent that is stuck.
+- The counts are in the database, so replicas share them and a restart
+  does not reset them. A call over a limit is not sent. The agent is told
+  the limit and when it starts again, and the record says `limit` or
+  `repeats`.
+
+### Rehearse a session
+
+Send `x-agenticledger-rehearse: <session-id>` with a tool call, and the
+gateway answers from that session's record. The tool does not run. This
+lets you try a new model or prompt against yesterday's tool answers,
+refunds included.
+
+- Only the agent that made the original call can rehearse it, and it still
+  needs the grant.
+- A call that was not recorded is refused (`no_recording`), never sent.
+  So are resources and prompts, which cannot be rehearsed.
+- The outcome is `rehearsed`, so nobody mistakes it for a real call.
+- It needs full capture. A call whose arguments were redacted in the record
+  is refused, because two different calls could look the same there. A
+  result cut short or redacted in the record is not the original.
+
+### Bring the settings you already have
+
+```sh
+agenticledger agents import .mcp.json --agent assistant --discover
+```
+
+Reads the MCP settings of Claude Code, Claude Desktop, Cursor and VS Code,
+and prints the matching `[agents]` settings. Secrets are never printed: each becomes a variable name to set.
+`--discover` starts or reaches each server once and fills in its tools.
+What cannot be carried over is named. Nothing is written.
+
+### Try all of it
+
+```sh
+python examples/tool-gateway/try_it.py
+```
+
+starts a ledger of its own with a small tool program and a small web API,
+and checks each claim above that it can. It needs no provider key.
+
 ## Issue and revoke agent credentials
 
 Use **Settings → Agent permissions**, select an agent, expand **Manage
@@ -593,6 +751,9 @@ After initialization, an example request body is
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"lookup","arguments":{"order":"7332"}}}
 ```
 
+Clients that speak MCP 2025-11-25 are answered in that version, and tool
+servers that still speak an older one are understood.
+
 Discovery filters the upstream catalog to the agent's grants. Calling a
 hidden tool directly returns JSON-RPC error `-32003`. Each operation opens
 its own upstream session, unless the server keeps sessions. JSON replies and individual responses from SSE
@@ -673,7 +834,8 @@ Each record holds:
 | `delivered` | The tool server answered | |
 | `tool_error` | The tool server answered with an error of its own | |
 | `failed` | No confirmed answer | `no_confirmed_result` (it may or may not have arrived), `destination_not_local` (nothing was sent), `session_ended` (the kept session had ended, nothing was sent), `session_lost` (the tool server had dropped the session, the call did not run) |
-| `denied` | Refused by the agent's grants or by the rules. Nothing was sent | `not_granted`, `no_server_access`, `forbidden` (a rule forbids it), `policy_error` (a rule could not be evaluated), `unsafe_arguments` (an argument name starts with two underscores) |
+| `rehearsed` | Answered from an earlier recording. The tool did not run | |
+| `denied` | Refused by the agent's grants or by the rules. Nothing was sent | `not_granted`, `no_server_access`, `forbidden` (a rule forbids it), `policy_error` (a rule could not be evaluated), `unsafe_arguments` (an argument name starts with two underscores), `rejected_arguments` (they do not fit the tool), `limit` or `repeats` (a limit is used up), `tool_changed` (its definition waits to be accepted), `tool_unseen` (nobody has listed it yet), `sensitive_arguments` (a guardrail found a secret), `no_recording` (nothing to rehearse) |
 | `stopped` | Refused or cut off by an operator stop | `operator_stop`, `run_stopped`, `interrupted` (it may or may not have arrived) |
 | `sent` | The call went out and no outcome is recorded yet | |
 
@@ -764,8 +926,8 @@ session) and `agent_session_lost`.
 
 A failed dispatch or timeout can leave an unknown outcome. Check the
 destination before repeating a side-effecting request. Model budgets and
-model rate limits are separate from tool execution. Configure limits at
-the ingress and the receiving service.
+model rate limits are separate from tool execution. See "Limits on calls"
+for tools.
 
 ## Connect an A2A client
 

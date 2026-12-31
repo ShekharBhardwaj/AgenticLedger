@@ -763,9 +763,9 @@ def test_registry_describes_servers_without_addresses_or_keys(proxy, settings):
     config["servers"]["web"] = {"url": "https://web.invalid/mcp", "timeout_seconds": 120}
     listed = c_text = proxy(agent_config=config).get(BASE, headers=ADMIN)
     assert listed.json()["servers"] == [
-        {"id": "shop", "local": True, "encrypted": False, "timeout_seconds": 30, "sessions": False,
+        {"id": "shop", "transport": "http", "local": True, "encrypted": False, "timeout_seconds": 30, "sessions": False,
          "session_minutes": None},
-        {"id": "web", "local": False, "encrypted": True, "timeout_seconds": 120, "sessions": False,
+        {"id": "web", "transport": "http", "local": False, "encrypted": True, "timeout_seconds": 120, "sessions": False,
          "session_minutes": None}]
     for secret in ("8931", "web.invalid", "only-shop"):
         assert secret not in c_text.text

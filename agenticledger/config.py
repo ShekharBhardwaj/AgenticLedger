@@ -281,12 +281,49 @@ TEMPLATE = '''\
 # openai_url = "http://localhost:1234"
 # openai_key = "lm-studio"
 
+# Keep secrets out of model calls. The provider sees a stand-in, and the agent
+# gets the real value back in the answer. See docs/guardrails.md.
+# [guardrails]
+# mode = "enforce"                                # or "observe": only report what would be masked
+# sensitive = "mask"                              # or "block": refuse the call. "allow" switches it off
+# categories = ["api_key", "private_key", "credit_card", "ssn"]   # also: email, ip
+# patterns = { customer_id = "CUST-[0-9]{6}" }    # your own, as regular expressions
+# deny = ["project aurora"]                       # a call with one of these terms is refused
+# tool_results = "mask"                           # answers from tool servers: mask, block or allow
+# tool_arguments = "allow"                        # or "block": refuse a tool call that carries a secret
+# injection = "flag"                              # text in a tool's answer that gives the model orders
+
 # Optional agent gateway. See docs/agent-governance.md.
 # [agents.servers.orders]
 # url = "https://orders.example.org/mcp"
 # key_env = "AGENTICLEDGER_AGENT_SECRET_ORDERS"
 # [agents.identities.support]
 # tools = ["orders/lookup"]
+#
+# Turn MCP settings you already have into this section:
+#   agenticledger agents import .mcp.json --discover
+#
+# A tool server the ledger starts itself. It does not inherit the ledger's keys.
+# [agents.servers.notes]
+# command = ["npx", "-y", "some-notes-server"]
+# env = { NOTES_TOKEN = "$AGENTICLEDGER_AGENT_SECRET_NOTES" }
+#
+# A web API with an OpenAPI file, as tools.
+# [agents.servers.billing]
+# url = "https://billing.example.org/api"
+# openapi = "/etc/agenticledger/billing.json"
+# key_env = "AGENTICLEDGER_AGENT_SECRET_BILLING"
+# key_header = "X-Api-Key"                        # leave out for a bearer key
+#
+# Hold back a tool whose definition changed until you accept it: warn, block or off.
+# [agents]
+# pin_tools = "block"
+#
+# How often a tool may be called, and how often with the same arguments in 10 minutes.
+# [[agents.limits]]
+# tool = "orders/refund"
+# per_hour = 10
+# repeats = 3
 #
 # A tool server on the private network that keeps a session between calls,
 # such as a browser tool. Every call in a session is still checked.
@@ -580,7 +617,7 @@ def _read_file(path: Path, choice: _DbChoice, in_effect: bool) -> dict[str, str]
     except Exception as exc:
         raise SystemExit(f"Could not read {path}: {exc}") from None
     for section, keys in data.items():
-        if section in ("gateway", "managed_gateway", "governance", "agents", "billing"):
+        if section in ("gateway", "managed_gateway", "governance", "agents", "billing", "guardrails"):
             # Keep ordered rules and integer weights intact across restarts.
             values["AGENTICLEDGER_" + section.upper()] = json.dumps(keys)
             continue

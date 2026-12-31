@@ -7,6 +7,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Tool gateway
+
+- Runs tool servers that are programs (`command`, `env`, `cwd`), one
+  process for each agent, without the ledger's own keys.
+- Makes tools from an OpenAPI 3.0 or 3.1 file (`openapi`).
+- `POST /agents/mcp` offers every tool an agent may use at one address.
+  A server that is down is named and the others still work.
+- With the header `x-agenticledger-tools: search`, that address offers two
+  tools, `find_tools` and `call_tool`, in place of a long list.
+- Remembers each tool's definition. A change is audited and shown, and
+  with `pin_tools = "block"` held back until an operator accepts it.
+  **New by default:** `pin_tools` is `"warn"`, which only reports.
+- `[[agents.limits]]`: calls per minute, hour or day, and repeats of the
+  same call. Shared by replicas.
+- `x-agenticledger-rehearse` answers tool calls from an earlier session's
+  record without running the tool. New outcome `rehearsed`.
+- `key_header` for tool servers whose key is not a bearer credential.
+- Clients that speak MCP 2025-11-25 are answered in that version.
+- Connections to tool servers are kept and used again.
+- `agenticledger agents import` turns existing MCP settings into
+  `[agents]` settings without printing secrets.
+
+### Guardrails
+
+- `[guardrails]` replaces secrets in outgoing model calls with stand-ins
+  and puts them back in answers, streamed ones and tool calls included.
+  It also covers what tool servers answer. Off until configured.
+
+### Managed endpoint
+
+- Tool calls on routes with `tools = true`, on every provider.
+- `stream: true` is accepted. The stream is sent after the whole answer
+  passed the output rules.
+- `provider = "compatible"` for any service that speaks OpenAI chat
+  completions over https.
+- OpenAI models get `max_completion_tokens`, which its newer models need.
+- Newer models that refuse a temperature, or tools beside reasoning, are
+  asked again without it. The app got HTTP 502 before.
+
+### Fixed
+
+- A call through the tool gateway shows once in the timeline when the
+  agent respells the tool's name, as Codex does (`get-sum` becomes
+  `get_sum`). It showed twice.
+
+### Upgrading from 0.18.0
+
+- Nothing to run. Two tables are added at the first start, and existing
+  records are not changed. 0.18.0 can still open the ledger afterwards.
+- Guardrails, tool limits and the single address are off or unused until
+  you configure or call them. The one new default is `pin_tools = "warn"`,
+  which reports a changed tool and stops nothing.
+
 ## [0.18.0] - 2026-12-28
 
 ### Sessions that last, for tool servers that need them

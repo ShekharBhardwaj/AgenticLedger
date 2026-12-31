@@ -289,3 +289,18 @@ def test_a_malformed_tool_id_does_not_break_thread_tracking():
         provider.normalize_response({"output": [], "usage": {}}, 1, "m"), {"session_id": "s"})
     assert second["thread_id"] == first["thread_id"] and second["step_index"] is not None
     assert [e["tool_call_id"] for e in second["tool_executions"]] == ["call_0"]
+
+
+def test_a_gateway_record_joins_the_step_of_an_agent_that_respells_tool_names():
+    t = 1_700_000_000.0
+    calls = [
+        _call("c1", t, tool_calls=[{"id": "call_1", "name": "everything__get_sum", "arguments": '{"a": 7000, "b": 332}'}]),
+        _call("c2", t + 3, tool_results=[{"tool_use_id": "call_1", "content": "7332"}]),
+    ]
+    row = {"id": "g1", "timestamp": t + 1, "latency_ms": 5, "agent": "coder", "server": "everything", "tool": "get-sum",
+           "kind": "tool", "session_id": SESSION, "arguments": {"a": 7000, "b": 332}, "result": None,
+           "outcome": "delivered", "reason": None, "decided_by": ["grants"], "truncated": False}
+    tools = [{"tool_call_id": "call_1", "tool_name": "everything__get_sum", "arguments": '{"a": 7000, "b": 332}',
+              "issued_by_action_id": "c1", "resolved_by_action_id": "c2", "timestamp": t + 0.5, "result": "7332"}]
+    steps = [s for s in build_steps(calls, [], tools, [row])["steps"] if s["kind"] == "tool"]
+    assert len(steps) == 1 and steps[0]["detail"]["gateway"], steps

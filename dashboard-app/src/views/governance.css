@@ -27,3 +27,6 @@
 .agent-target { flex: 1 1 260px; }
 .agent-target input { margin-bottom: 0; }
 .governance [role=alert] { color: var(--red); }
+
+.tool-change-sides { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; margin: 8px 0; }
+.tool-change-sides pre { max-height: 260px; overflow: auto; }

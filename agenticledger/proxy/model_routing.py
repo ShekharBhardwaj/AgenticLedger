@@ -20,6 +20,7 @@ class Route(Strict):
     max_latency_ms: int = Field(default=30000, ge=1, le=60000)
     samples: int = Field(default=10, ge=1, le=100)
     every: int = Field(default=10, ge=1, le=1000)
+    tools: bool = False
 
 
 def price(name, incoming, outgoing):
@@ -90,7 +91,8 @@ class Decisions:
             eligible = [n for n in self.rule.targets if healthy(state, n)]
             if not eligible:
                 raise HTTPException(503, "All targets are cooling down.")
-            size = sum(len(m["content"]) for m in body["messages"]) / 4
+            size = (sum(len(m["content"]) + len(json.dumps(m.get("tool_calls") or "")) for m in body["messages"])
+                    + len(json.dumps(body.get("tools") or ""))) / 4
 
             def rank(name):
                 data = metrics.get(name, {})
@@ -128,8 +130,9 @@ class Decisions:
             cost = saving = 0
             if value:
                 choice = value["choices"][0]
-                text = choice["message"]["content"]
-                passed = (not blocked and elapsed <= self.rule.max_latency_ms and choice["finish_reason"] == "stop"
+                text = choice["message"]["content"] or ""
+                passed = (not blocked and elapsed <= self.rule.max_latency_ms
+                          and choice["finish_reason"] in ("stop", "tool_calls")
                           and (self.required is None or self.required.search(text.casefold()) is not None))
                 usage = value["usage"]
                 incoming, outgoing = usage["prompt_tokens"], usage["completion_tokens"]

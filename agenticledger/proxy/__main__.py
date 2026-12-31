@@ -15,6 +15,8 @@ Reads config from environment variables. The main ones (the README has the full 
                                         Set it to pin one upstream (a gateway or provider).
     AGENTICLEDGER_GOVERNANCE           JSON shared budgets and policy rules
     AGENTICLEDGER_AGENTS               JSON agent permissions, destinations and inboxes
+    AGENTICLEDGER_GUARDRAILS           JSON masking and blocking rules for model and tool calls
+    AGENTICLEDGER_GUARDRAIL_KEY        Optional secret that keeps stand-ins the same across restarts
     AGENTICLEDGER_HANDOFF_KEY          Fernet key for queued handoffs
     AGENTICLEDGER_BILLING              JSON tenant usage plan
     AGENTICLEDGER_BILLING_KEY          Separate key for signing usage statements
@@ -270,6 +272,7 @@ app = serve(
     managed_gateway=os.environ.get("AGENTICLEDGER_MANAGED_GATEWAY") or None,
     gateway_config=os.environ.get("AGENTICLEDGER_GATEWAY") or None,
     governance_config=os.environ.get("AGENTICLEDGER_GOVERNANCE") or None,
+    guardrail_config=os.environ.get("AGENTICLEDGER_GUARDRAILS") or None,
     agent_config=os.environ.get("AGENTICLEDGER_AGENTS") or None,
     billing_config=os.environ.get("AGENTICLEDGER_BILLING") or None,
     listen_host=host,

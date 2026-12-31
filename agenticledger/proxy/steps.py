@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import re
 import time
 from typing import Any, Optional
 
@@ -220,12 +221,14 @@ def _args_key(value) -> Optional[str]:
 
 
 def _same_tool(model_name: str, tool: str) -> bool:
-    """Agents name a served tool on its own or behind a prefix of their own (mcp__mail__send)."""
+    """Agents name a served tool on its own or behind a prefix of their own (mcp__mail__send).
+    Codex also turns what a function name may not hold into "_", so get-sum becomes get_sum."""
+    model_name, tool = (re.sub(r"[^A-Za-z0-9_./]", "_", name) for name in (model_name, tool))
     return model_name == tool or any(model_name.endswith(sep + tool) for sep in ("__", ".", "/"))
 
 
 _GATEWAY_STATUS = {"delivered": "ok", "tool_error": "error", "failed": "error", "denied": "denied",
-                   "stopped": "blocked"}
+                   "stopped": "blocked", "rehearsed": "ok"}
 
 
 _GATEWAY_FULL = "in this session's tool gateway records"
