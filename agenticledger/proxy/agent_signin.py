@@ -18,18 +18,16 @@ import uuid
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from fastapi import HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 
 from .auth import hash_token
+from .signin_page import HEADERS, signin_page
 
 GATEWAY = "/agents/mcp"
 DAYS = 30
 MOST_WAITING = 1000
 _HOSTS = ("localhost", "127.0.0.1", "[::1]")
 _PRIVATE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
-_PAGE = {"Cache-Control": "no-store", "X-Frame-Options": "DENY", "Referrer-Policy": "same-origin",
-         "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"}
-
 
 def signed_in(card):
     """The program a credential was allowed for by signing in, or None for one an administrator issued."""
@@ -169,12 +167,6 @@ def install(app, gateway, *, signed_in_person, same_origin, public_base, audit, 
                              "redirect_uris": places, "grant_types": ["authorization_code"], "response_types": ["code"],
                              "token_endpoint_auth_method": "none"}, status_code=201, headers=_PRIVATE)
 
-    def page(title, body, status=200):
-        return HTMLResponse(f"""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-<title>{title}</title><style>:root{{color-scheme:light dark}}body{{font:16px/1.5 system-ui;margin:12vh auto;max-width:460px;padding:0 20px}}
-h1{{font-size:22px}}label{{display:block;margin:8px 0}}button,a.way{{display:inline-block;font:inherit;padding:8px 16px;margin:8px 8px 0 0}}</style>
-<h1>{title}</h1>{body}</html>""", status_code=status, headers=_PAGE)
-
     def target(request, address):
         """The gateway address a client means, when it names one."""
         base = public_base(request) + GATEWAY
@@ -187,13 +179,13 @@ h1{{font-size:22px}}label{{display:block;margin:8px 0}}button,a.way{{display:inl
         known, place = _client(q.get("client_id") or ""), q.get("redirect_uri") or ""
         # Until these two hold, nothing is sent back to the address: it may not be the client's.
         if known is None or _own_machine(place) not in [_own_machine(p) for p in known[1]]:
-            return page("This request is not valid", "<p>The program that sent you here did not say properly where it runs. "
+            return signin_page("This request is not valid", "<p>The program that sent you here did not say properly where it runs. "
                                                      "Start again from the program.</p>", 400)
         state, base = q.get("state"), public_base(request)
 
         def back(error, text):
             answer = {"error": error, "error_description": text, "iss": base, **({"state": state} if state else {})}
-            return RedirectResponse(place + ("&" if "?" in place else "?") + urlencode(answer), status_code=302, headers=_PAGE)
+            return RedirectResponse(place + ("&" if "?" in place else "?") + urlencode(answer), status_code=302, headers=HEADERS)
         if q.get("response_type") != "code":
             return back("unsupported_response_type", "Use response_type=code.")
         proof = q.get("code_challenge") or ""
@@ -204,17 +196,16 @@ h1{{font-size:22px}}label{{display:block;margin:8px 0}}button,a.way{{display:inl
         who = await signed_in_person(request)
         if who is None:
             here = urlencode({"next": f"{request.url.path}?{request.url.query}"})
-            links = "".join(f'<a class="way" href="{html.escape(address)}?{html.escape(here)}">Sign in with {html.escape(name)}</a>'
-                            for name, address in ways)
-            return page("Sign in first", (f"<p>Sign in, and you come back here.</p>{links}" if links else "") +
-                        "<p>If you joined with an invite link, open this ledger's dashboard in this browser. If it asks for a "
-                        "sign-in, ask an administrator for a new link. Then start again from the program.</p>", 401)
+            return signin_page("Sign in first", ("<p>Sign in, and you come back here.</p>" if ways else "") +
+                               "<p>If you joined with an invite link, open this ledger's dashboard in this browser. If it asks for "
+                               "a sign-in, ask an administrator for a new link. Then start again from the program.</p>", 401,
+                               actions=[(f"Sign in with {name}", f"{address}?{here}") for name, address in ways])
         person = await app.state.store.get_person(who.person_id)
         agents = agents_for(gateway, person)
         name = html.escape(known[0])
         if not agents:
             await audit(who, request, "agent_signin_refused", known[0], "no agent is open to this person")
-            return page("Nothing to connect to", f"<p>{html.escape(who.name or '')} may not connect as any agent here. An "
+            return signin_page("Nothing to connect to", f"<p>{html.escape(who.name or '')} may not connect as any agent here. An "
                         "administrator can add you under <code>people</code> in the agent's settings.</p>", 403)
         tidy(asked, 600)
         ticket = secrets.token_urlsafe(24)
@@ -223,11 +214,11 @@ h1{{font-size:22px}}label{{display:block;margin:8px 0}}button,a.way{{display:inl
         choice = "".join(f'<label><input type="radio" name="agent" value="{a}"{" checked" if i == 0 else ""}> {a}</label>'
                          for i, a in enumerate(agents)) if len(agents) > 1 else (
                  f'<input type="hidden" name="agent" value="{agents[0]}"><p>It will act as the agent <b>{agents[0]}</b>.</p>')
-        return page("Connect a program", f"""<p>A program on this computer that calls itself <b>{name}</b> wants to use the
+        return signin_page("Connect a program", f"""<p>A program on this computer that calls itself <b>{name}</b> wants to use the
 tools of this ledger in your name, {html.escape(who.name or '')}. Allow it only if you just started this.</p>
 <form method="post" action="/oauth/authorize"><input type="hidden" name="ticket" value="{ticket}">
 {"<p>It will act as:</p>" if len(agents) > 1 else ""}{choice}<p>This lasts {DAYS} days. You can end it any time under People and keys.</p>
-<button name="answer" value="allow">Allow</button><button name="answer" value="deny">Do not allow</button></form>""")
+<div class="actions"><button name="answer" value="allow">Allow</button><button name="answer" value="deny">Do not allow</button></div></form>""")
 
     @app.post("/oauth/authorize")
     async def decide(request: Request):
@@ -237,7 +228,7 @@ tools of this ledger in your name, {html.escape(who.name or '')}. Allow it only 
         data, who = await form(request), await signed_in_person(request)
         held = asked.pop(data.get("ticket") or "", None)
         if held is None or time.time() - held["at"] > 600 or who is None or who.signin_id != held["signin"]:
-            return page("This page has expired", "<p>Start again from the program.</p>", 400)
+            return signin_page("This page has expired", "<p>Start again from the program.</p>", 400)
         answer = {"iss": public_base(request), **({"state": held["state"]} if held["state"] else {})}
         agent = data.get("agent")
         if data.get("answer") != "allow" or agent not in held["agents"]:
@@ -248,7 +239,7 @@ tools of this ledger in your name, {html.escape(who.name or '')}. Allow it only 
             codes[code] = {**held, "at": time.time(), "agent": agent}
             answer["code"] = code
         place = held["place"]
-        return RedirectResponse(place + ("&" if "?" in place else "?") + urlencode(answer), status_code=303, headers=_PAGE)
+        return RedirectResponse(place + ("&" if "?" in place else "?") + urlencode(answer), status_code=303, headers=HEADERS)
 
     @app.post("/oauth/token")
     async def token(request: Request):

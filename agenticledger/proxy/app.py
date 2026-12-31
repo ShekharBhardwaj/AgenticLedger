@@ -188,6 +188,7 @@ from .reservations import (
     release_reservation,
 )
 from .shield import Blocked, Restorer, Shield
+from .signin_page import signin_page
 from .steps import build_steps
 from .store import Store
 from .stream import (
@@ -1695,11 +1696,6 @@ def create_app(
 
     # ── Sign in with the identity provider (0.16) ─────────────────────────
 
-    def _html(body: str, status: int = 200) -> HTMLResponse:
-        return HTMLResponse(f"""<!doctype html><meta charset="utf-8"><title>Agentic Ledger</title>
-<style>body{{font:15px system-ui;margin:48px auto;max-width:520px;color:#222;line-height:1.5}}
-a{{color:#2f6fd0}}</style>{body}""", status_code=status)
-
     @app.get("/auth/status")
     async def auth_status(request: Request) -> JSONResponse:
         """Whether sign-in exists here and where it starts. Unauthenticated:
@@ -1756,9 +1752,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             # The person at the browser gets plain words; the detail is for
             # the operator and stays in the server log, never on the page.
             logger.warning("Sign-in unavailable: %s", _one_line(exc))
-            return _html("<h2>Sign-in is not available</h2><p>The ledger could not "
-                         "reach the identity provider. The server log has the "
-                         "detail.</p>", 503)
+            return signin_page("Sign-in is not available", "<p>The ledger could not reach the identity provider. Try again "
+                               "in a moment. The server log has the detail.</p>", 503, actions=[("Try again", "/auth/login")])
         return RedirectResponse(url, status_code=302)
 
     @app.get("/auth/callback")
@@ -1772,35 +1767,33 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         if pending is None or time.time() - pending["created"] > 600:
             await _audit(None, request, "auth_failed", "/auth/callback",
                          "sign-in state unknown or expired", actor_source="rejected")
-            return _html("<h2>That sign-in link has expired</h2>"
-                         "<p><a href=\"/auth/login\">Start again</a>.</p>", 400)
+            return signin_page("This sign-in has expired", "<p>It took more than ten minutes, or was already used.</p>", 400,
+                               actions=[("Start again", "/auth/login")])
         if q.get("error"):
             await _audit(None, request, "auth_failed", "/auth/callback",
                          f"provider error: {q.get('error')}", actor_source="rejected")
-            return _html(f"<h2>The identity provider said no</h2>"
-                         f"<p>{_htmllib.escape(q.get('error') or '')}: "
-                         f"{_htmllib.escape(q.get('error_description') or '')}</p>", 400)
+            return signin_page("The identity provider said no", f"<p>{_htmllib.escape(q.get('error') or '')}: "
+                               f"{_htmllib.escape(q.get('error_description') or '')}</p>", 400, actions=[("Try again", "/auth/login")])
         try:
             who = await _oidc.sign_in(q.get("code") or "", pending["verifier"], pending["nonce"],
                                       _public_base(request) + "/auth/callback")
         except OIDCError as exc:
             await _audit(None, request, "auth_failed", "/auth/callback", str(exc)[:200],
                          actor_source="rejected")
-            return _html("<h2>Sign-in did not complete</h2><p>The ledger could not "
-                         "verify the sign-in. The audit trail has the detail.</p>"
-                         "<p><a href=\"/auth/login\">Try again</a>.</p>", 400)
+            return signin_page("Sign-in did not complete", "<p>The ledger could not verify the sign-in. The audit trail has "
+                               "the detail.</p>", 400, actions=[("Try again", "/auth/login")])
         label = who.get("email") or who.get("name") or who["subject"]
         if who["role"] is None:
             await _audit(None, request, "auth_refused", label,
                          f"no role for groups {', '.join(who['groups']) or '(none)'}",
                          actor_source="rejected")
             groups = ", ".join(who["groups"]) or "no groups"
-            return _html(
-                f"<h2>Signed in, but not let in</h2>"
-                f"<p>{_htmllib.escape(label)} has no role in this ledger. The identity "
-                f"provider reports these groups: <b>{_htmllib.escape(groups)}</b>. "
-                f"Ask the ledger admin to map one of them to a role "
-                f"(AGENTICLEDGER_OIDC_ROLE_MAP), then sign in again.</p>", 403)
+            return signin_page(
+                "You do not have access yet",
+                f"<p>Your sign-in worked, but this account has no role in this ledger. The identity provider reports "
+                f"these groups: <b>{_htmllib.escape(groups)}</b>.</p><p>Ask the ledger's administrator to map one of them to "
+                f"a role (<code>AGENTICLEDGER_OIDC_ROLE_MAP</code>), then sign in again.</p>", 403,
+                account=(f"Signed in with {display_name(oidc_config)} as", label), actions=[("Sign in again", "/auth/login")])
         now = time.time()
         person = await request.app.state.store.upsert_person(
             oidc_config.issuer, who["subject"], email=who.get("email"), name=who.get("name"),
@@ -1808,8 +1801,9 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         if person.get("removed_at"):
             await _audit(None, request, "auth_refused", label, "removed from this ledger",
                          actor_source="rejected")
-            return _html(f"<h2>Signed in, but not let in</h2><p>{_htmllib.escape(label)} was removed from "
-                         "this ledger. An administrator can let you back in.</p>", 403)
+            return signin_page("Your access was removed", "<p>You were removed from this ledger. An administrator can let "
+                               "you back in.</p>", 403,
+                               account=(f"Signed in with {display_name(oidc_config)} as", label))
         return await _open_signin(request, person, RedirectResponse(pending["next"], status_code=302),
                                   display_name(oidc_config))
 
@@ -1858,7 +1852,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
 
     people.install(app, _require, _require_fleet, _audit, _forget_signins, personal_keys)
     joining.install(app, ways=_ways, invites=_invites, require_fleet=_require_fleet, audit=_audit,
-                    same_origin=_same_origin, public_base=_public_base, open_signin=_open_signin, page=_html,
+                    same_origin=_same_origin, public_base=_public_base, open_signin=_open_signin,
                     forget=_forget_signins, state_ok=_own_page)
 
     @app.post("/api/ws/ticket")

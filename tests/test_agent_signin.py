@@ -165,7 +165,7 @@ def test_only_the_person_can_allow_it(ledger):
     dana, sam, program = joined(c), joined(c, "Sam"), visitor(c)
     client_id = registered(program, client_name="<script>x</script>").json()["client_id"]
     page = dana.get("/oauth/authorize", params=request_for(client_id))
-    assert "<script>" not in page.text and "&lt;script&gt;" in page.text
+    assert "<script>x" not in page.text and "&lt;script&gt;x" in page.text
     ticket = re.search(r'name="ticket" value="([^"]+)"', page.text)[1]
     data = {"ticket": ticket, "agent": "helper", "answer": "allow"}
     hostile = visitor(c, headers={"origin": "https://evil.example", "sec-fetch-site": "cross-site"}, cookies=dict(dana.cookies))

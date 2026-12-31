@@ -25,12 +25,14 @@ from .oidc import (
     pkce_pair,
 )
 from .people import not_reserved
+from .signin_page import signin_page
 
 LINK = "invite"             # the issuer of a person who joined by link alone
 MOST_DAYS = 30
 MOST_WAITING = 1000         # sign-ins that may be under way at once
 _STATE = "agenticledger_state"
 _PRIVATE = {"Cache-Control": "no-store"}
+_PICK = {"prompt": "select_account"}     # ask which account, also when only one is signed in there
 
 
 class Google:
@@ -43,8 +45,8 @@ class Google:
     def through(self, transport):
         self.oidc.transport = transport
 
-    async def address(self, redirect, state, nonce, challenge):
-        return await self.oidc.authorize_url(redirect, state, nonce, challenge)
+    async def address(self, redirect, state, nonce, challenge, pick):
+        return await self.oidc.authorize_url(redirect, state, nonce, challenge, **(_PICK if pick else {}))
 
     async def who(self, code, verifier, nonce, redirect):
         tokens = await self.oidc.exchange(code, verifier, redirect)
@@ -64,10 +66,10 @@ class GitHub:
     def through(self, transport):
         self.transport = transport
 
-    async def address(self, redirect, state, nonce, challenge):
+    async def address(self, redirect, state, nonce, challenge, pick):
         return self.issuer + "/login/oauth/authorize?" + urlencode({
             "client_id": self.client_id, "redirect_uri": redirect, "scope": "user:email", "state": state,
-            "code_challenge": challenge, "code_challenge_method": "S256"})
+            "code_challenge": challenge, "code_challenge_method": "S256", **(_PICK if pick else {})})
 
     async def who(self, code, verifier, nonce, redirect):
         async with httpx.AsyncClient(timeout=10.0, transport=self.transport) as http:
@@ -152,7 +154,7 @@ async def _body(request, allowed):
     return body
 
 
-def install(app, *, ways, invites, require_fleet, audit, same_origin, public_base, open_signin, page, forget, state_ok):
+def install(app, *, ways, invites, require_fleet, audit, same_origin, public_base, open_signin, forget, state_ok):
     """`ways`: the accounts people can sign in with. `invites`: whether an administrator may invite."""
     waiting = {}        # sign-ins under way: state -> what was asked
 
@@ -308,7 +310,7 @@ def install(app, *, ways, invites, require_fleet, audit, same_origin, public_bas
                                                groups=[], projects=projects, now=now)
         return await open_signin(request, person, JSONResponse({"signed_in": True}, headers=_PRIVATE), "an invite link")
 
-    async def start(request, way_id, next_page, invite_id=None):
+    async def start(request, way_id, next_page, invite_id=None, pick=False):
         way = ways.get(way_id)
         if way is None:
             raise HTTPException(404, "That way to sign in is not set up here.")
@@ -320,7 +322,7 @@ def install(app, *, ways, invites, require_fleet, audit, same_origin, public_bas
         state, nonce = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
         verifier, challenge = pkce_pair()
         try:
-            url = await way.address(f"{public_base(request)}/auth/{way.id}/callback", state, nonce, challenge)
+            url = await way.address(f"{public_base(request)}/auth/{way.id}/callback", state, nonce, challenge, pick)
         except (OIDCError, httpx.HTTPError):
             raise HTTPException(503, f"{way.name} could not be reached. Try again in a moment.") from None
         waiting[state] = {"way": way.id, "at": now, "nonce": nonce, "verifier": verifier, "next": next_page,
@@ -336,20 +338,20 @@ def install(app, *, ways, invites, require_fleet, audit, same_origin, public_bas
     @app.get("/auth/{way_id}/login")
     async def login(way_id: str, request: Request):
         after = request.query_params.get("next") or "/app"
-        url, state = await start(request, way_id, after if state_ok(after) else "/app")
+        url, state = await start(request, way_id, after if state_ok(after) else "/app",
+                                 pick=request.query_params.get("choose") == "1")
         return remember(request, RedirectResponse(url, status_code=302), state)
 
     @app.post("/auth/{way_id}/join")
     async def join_with(way_id: str, request: Request):
         from_here(request)
         row = await invited((await _body(request, {"link"})).get("link"))
-        url, state = await start(request, way_id, "/app", row["id"])
+        url, state = await start(request, way_id, "/app", row["id"], pick=True)
         waiting[state]["link"] = row["token_hash"]
         return remember(request, JSONResponse({"url": url}, headers=_PRIVATE), state)
 
-    async def refused(request, who, why, text, status=403):
-        await audit(None, request, "auth_refused", who, why, actor_source="rejected")
-        return page("<h2>Not let in</h2><p>" + text + "</p><p><a href=\"/app\">Open the dashboard</a></p>", status)
+    def again(way, next_page="/app", choose=False):
+        return f"/auth/{way.id}/login?" + urlencode({**({"choose": 1} if choose else {}), "next": next_page})
 
     @app.get("/auth/{way_id}/callback")
     async def callback(way_id: str, request: Request):
@@ -358,8 +360,12 @@ def install(app, *, ways, invites, require_fleet, audit, same_origin, public_bas
         way = ways.get(way_id)
         if (held is None or way is None or held["way"] != way.id or time.time() - held["at"] > 600
                 or not secrets.compare_digest(request.cookies.get(_STATE, "").encode(), q["state"].encode())):
-            return await refused(request, f"/auth/{way.id if way else 'unknown'}", "sign-in unknown, expired or from another browser",
-                                 "That sign-in has expired or was started in another browser. Start again.", 400)
+            await audit(None, request, "auth_refused", f"/auth/{way.id if way else 'unknown'}",
+                        "sign-in unknown, expired or from another browser", actor_source="rejected")
+            return signin_page("This sign-in has expired", "<p>It took more than ten minutes, or was started in another browser.</p>"
+                               "<p>If you have an invite, open its link again.</p>", 400,
+                               actions=[(f"Sign in with {way.name}", again(way)) if way else ("Back to sign-in", "/app")])
+        retry = "<p>To try again, open your invite link again.</p>" if held["invite"] else ""
         try:
             if q.get("error") or not q.get("code"):
                 raise OIDCError("the sign-in was not completed there")
@@ -367,26 +373,54 @@ def install(app, *, ways, invites, require_fleet, audit, same_origin, public_bas
         except (OIDCError, httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as error:
             why = str(error)[:200] if isinstance(error, OIDCError) else "an answer that could not be read"
             await audit(None, request, "auth_failed", f"/auth/{way.id}", why, actor_source="rejected")
-            return page(f"<h2>Sign-in did not complete</h2><p>{way.name} did not confirm a verified account. The audit "
-                        "trail has the detail.</p><p><a href=\"/app\">Open the dashboard</a></p>", 400)
+            text = (f"<p>The sign-in was stopped at {way.name}.</p>" if q.get("error") else
+                    f"<p>{way.name} did not confirm an account with a verified email address. Check there that your main address "
+                    "is verified. An administrator can see the reason in the audit trail.</p>")
+            return signin_page("Sign-in did not complete", text + retry, 400,
+                               actions=[] if retry else [("Try again", again(way, held["next"], choose=True))])
         store, now = app.state.store, time.time()
+        another = ("Use another account", again(way, held["next"], choose=True))
+
+        async def refused(why, title, text, actions, status=403):
+            await audit(None, request, "auth_refused", who["email"], why, actor_source="rejected")
+            return signin_page(title, text, status, account=(f"Signed in with {way.name} as", who["email"]), actions=actions)
+
         person = await store.find_person(way.issuer, who["subject"])
         if person and person.get("removed_at"):
-            return await refused(request, who["email"], "removed from this ledger",
-                                 "You were removed from this ledger. An administrator can let you back in.")
+            return await refused("removed from this ledger", "Your access was removed",
+                                 "<p>You were removed from this ledger. An administrator can let you back in.</p>", [another])
         row = await store.get_invite(held["link"]) if held["invite"] else None
-        if held["invite"] and (row is None or shown(row, now)["state"] != "open"):
-            return await refused(request, who["email"], "invite no longer open",
-                                 "This invite was used or has run out. Ask for a new one.", 404)
-        if row is None and person is None:
-            return await refused(request, who["email"], f"no invite, via {way.name}",
-                                 f"This {way.name} account has no access here. Ask an administrator for an invite.")
+        state = shown(row, now)["state"] if row else None
+        if held["invite"] and state != "open":
+            title = {"used": "This invite was already used", "expired": "This invite has run out"}.get(
+                state, "This invite no longer works")
+            return await refused("invite no longer open", title,
+                                 "<p>You already joined with this account, so you can sign in without an invite.</p>" if person else
+                                 "<p>An invite works once, for one person. Ask an administrator for a new one.</p>",
+                                 [(f"Sign in with {way.name}", again(way))] if person else [], 404)
         if row and row["who"] and row["who"].lower() != who["email"].lower():
-            return await refused(request, who["email"], f"invite {row['id']} is for another address",
-                                 "This invite is for another email address. Sign in with that account, or ask for a new invite.")
-        if await taken(who["email"], person and person["id"]):
-            return await refused(request, who["email"], "another person here has this address",
-                                 "Someone here already uses this address with another way to sign in. Use that one.", 409)
+            return await refused(f"invite {row['id']} is for another address", "This invite is for another address",
+                                 "<p>The invite was made for another email address, and it still works for that one.</p><p>Open the "
+                                 "link again and choose that account, or ask an administrator for an invite for this address.</p>", [])
+        other = await taken(who["email"], person and person["id"])
+        if other:
+            # They have shown that the address is theirs, so they may hear how it gets in.
+            theirs = next((w for w in ways.values() if w.issuer == other.get("issuer")), None) \
+                if (other.get("email") or "").lower() == who["email"].lower() else None
+            if theirs and theirs is not way:
+                return await refused("another person here has this address", f"Sign in with {theirs.name} instead",
+                                     f"<p>This address already has access here through {theirs.name}. One address belongs to one "
+                                     "person, so use the account you joined with.</p>",
+                                     [(f"Sign in with {theirs.name}", again(theirs, held["next"])), another], 409)
+            return await refused("another person here has this address", "This address is already in use here",
+                                 "<p>Someone here already uses this address with another way to sign in. If that is you, sign in "
+                                 "that way, or ask an administrator for a new sign-in link.</p>", [another], 409)
+        if row is None and person is None:
+            return await refused(f"no invite, via {way.name}", "You need an invite",
+                                 "<p>Your sign-in worked, but this account has not been invited to this ledger yet.</p>"
+                                 f"<ul><li><b>Have an invite link?</b> Open it, then choose {way.name}.</li>"
+                                 "<li><b>No link yet?</b> Ask an administrator for an invite, and tell them the address above.</li></ul>",
+                                 [another, ("Back to sign-in", "/app")])
         if row:
             await use(row)
         role, projects = ((row["role"], json.loads(row["projects"]) if row["projects"] else None) if row
