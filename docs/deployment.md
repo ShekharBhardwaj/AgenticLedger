@@ -171,9 +171,8 @@ container itself.
 ### Back up and upgrade
 
 1. Record the configuration and DSN. Check the current version at `/health`. Back up
-   Postgres with `pg_dump`. For SQLite, stop the writer and back up the
-   database directory, or run `sqlite3 "$HOME/.agenticledger/agenticledger.db" ".backup ledger-backup.db"`
-   on the host for the default background service.
+   Postgres with `pg_dump`. For SQLite, run `agenticledger backup`, also
+   while the ledger is running.
 2. **Python**: Upgrade using the same installation method and database. For the
    [quick start](../README.md#quick-start) service, run
    `agenticledger stop` if still running, then `agenticledger upgrade` and
@@ -196,11 +195,35 @@ curl -fsS http://127.0.0.1:8000/readyz
 
 ## Test a restore before upgrading
 
-Keep backups on restricted storage. For SQLite, use the online backup command
-above, check the copy with `sqlite3 ledger-backup.db "PRAGMA integrity_check;"`
-and point a separate proxy at the copy. For PostgreSQL, use a new empty
-restore database with a separate DSN. The following example assumes the two
-DSNs are configured locally.
+Keep backups on restricted storage. They hold everything the ledger recorded.
+Your settings file and keys are not in them, so keep those separately,
+including `AGENTICLEDGER_AUDIT_HMAC_KEY` if you set one.
+
+**SQLite**
+
+```sh
+agenticledger backup ledger.backup
+agenticledger backup --check ledger.backup
+agenticledger restore ledger.backup --to trial.db
+```
+
+`backup` copies one moment of the database, restores the copy to a temporary
+folder, compares every table row by row, opens it as a ledger and walks the
+audit trail. It says it is done only after that. `--check` repeats the proof
+later and changes nothing. It needs free space for about two more copies.
+
+To put a backup in place, stop the ledger and run
+`agenticledger restore ledger.backup --replace`. The present database is kept
+beside it. People removed, keys ended, and users or sessions erased since the
+backup stay that way. On a new machine there is no present database to read
+that from, so the command reminds you to do it by hand.
+
+In a container, run `backup` with `docker compose exec` and write to a mounted
+folder. For `restore`, stop the service and use `docker compose run --rm`.
+The command cannot see a ledger that runs in another container.
+
+**PostgreSQL**: use a new empty restore database with a separate DSN. The
+following example assumes the two DSNs are configured locally.
 
 ```sh
 pg_dump --format=custom --file=ledger.dump "$SOURCE_DSN"
@@ -210,7 +233,8 @@ pg_restore --exit-on-error --single-transaction --no-owner --dbname="$RESTORE_DS
 Start the candidate against the restored copy with retention disabled.
 Check a known call, its pricing evidence, project, replay and tool history.
 Write a synthetic trace, restart and confirm both old and new records.
-Reapply erasures made after the backup before serving restored data.
+For PostgreSQL, reapply erasures, removals and ended keys made after the
+backup before serving restored data.
 
 Readiness queries the calls table. During an outage, a proxy can still
 forward requests and fail to record them. Monitor capture drops and reconcile

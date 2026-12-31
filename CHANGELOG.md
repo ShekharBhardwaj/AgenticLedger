@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Backups that prove themselves
+
+- `agenticledger backup` copies a SQLite ledger to one file, also while it
+  runs, and proves that it restores with every record before it says so.
+  `--check` repeats the proof later.
+- `agenticledger restore` checks a backup before it is put in place and keeps
+  the database it replaces. People removed, keys ended and records erased
+  since the backup stay that way.
+
 ### Tool settings without a restart
 
 - Changes to `[agents]` and the rules file can be looked at and applied
