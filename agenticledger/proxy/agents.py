@@ -1,5 +1,6 @@
 """Agent identities, exact MCP grants and directed agent-to-agent handoffs."""
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -7,6 +8,7 @@ import secrets
 import time
 import uuid
 from contextlib import suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -15,10 +17,12 @@ from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from starlette.datastructures import Headers
 
+from . import agent_signin
 from .agent_checks import PIN_MODES, SEARCH_TOOLS, Limits, Over, Pins, best_tools
 from .agent_openapi import Caller as ApiCall
 from .agent_policy import ACTIONS, Decision, Policy, attribute_types, names, typed
 from .agent_sessions import Full, Sessions
+from .agent_signin import signed_in, still_allowed
 from .agent_stdio import Pipe, Processes
 from .agent_tokens import TokenError, issuers, unverified
 from .agent_transport import (
@@ -37,6 +41,7 @@ from .agent_transport import (
 from .auth import ROLE_ADMIN, Principal, hash_token
 from .inbox import Inbox
 from .mcp import _err, _ok
+from .people import name_of, owner
 from .tool_record import ISSUER, REASONS, labels, recorded
 
 logger = logging.getLogger("agenticledger.agents")
@@ -71,6 +76,7 @@ class Caller(Principal):
     attributes: dict = field(default_factory=dict)
     entity: str = ""          # the ID the rules see: unique across issuers
     expires: float | None = None   # when a credential the ledger issued runs out
+    person: str = ""          # who the credential belongs to, as records write them
 
     @property
     def identity(self):
@@ -82,6 +88,7 @@ class Caller(Principal):
         """How the audit trail points at the credential, and at the rules that decided."""
         parts = [self.token_id] if self.issuer == ISSUER else [
             "issuer=" + self.issuer, self.token_id and "jti=" + self.token_id]
+        parts.append(self.person_id and "person=" + self.person_id)
         if decision is not None and decision.rules != ("grants",):
             # A rule that could not be evaluated is marked with "!".
             rules = decision.rules + tuple("!" + name for name in decision.errors)
@@ -183,12 +190,16 @@ async def _body(request):
     raise HTTPException(400, "Expected a single JSON object.")
 
 
-class AgentGateway:
+class Settings:
+    """Everything the [agents] settings decide, read and checked in one go. Never changed afterwards:
+    new settings are a new object, so a request that started under one never sees half of another."""
+
     def __init__(self, config, authenticated, audit_enabled):
         if isinstance(config, str):
             config = json.loads(config)
         if config is None:
             config = {}
+        self.config, rules_text = config, ""
         if not isinstance(config, dict) or config.keys() - {
                 "servers", "identities", "preview_only", "a2a_url", "local_networks",
                 "roles", "attributes", "issuers", "policy_file", "policy_mode", "sessions_per_agent",
@@ -221,26 +232,30 @@ class AgentGateway:
         per_agent = config.get("sessions_per_agent", 8)
         if type(per_agent) is not int or not 1 <= per_agent <= 64:
             raise ValueError("sessions_per_agent must be a whole number from 1 to 64.")
-        self.sessions = Sessions(per_agent)
-        self.processes = Processes()
-        self.connections = {}
+        self.per_agent = per_agent
         identities = _table(config.get("identities", {}))
         self.a2a_url = Destination.parse({"url": config["a2a_url"]}).url.rstrip("/") if "a2a_url" in config else None
         self.a2a_peers = set()
         self.inboxes = {}
         self.queued = set()
+        self.people = {}        # who may connect as each agent by signing in
         self.tools = {}
         self.handoffs = {}
         self.templates = {}
         self.grants = {"tools": self.tools, "resources": {}, "prompts": {}}
         for name, policy in identities.items():
-            if not isinstance(policy, dict) or policy.keys() - {"tools", "resources", "prompts", "handoffs", "inbox", "templates"}:
+            if not isinstance(policy, dict) or policy.keys() - {"tools", "resources", "prompts", "handoffs", "inbox", "templates", "people"}:
                 raise ValueError("Unknown agent permission.")
             if self.mode == "enforce" and policy.keys() & set(_LISTS):
                 # One source of policy: lists and a policy file are never both in force.
                 raise ValueError(
                     f"The policy file decides, so remove {', '.join(sorted(policy.keys() & set(_LISTS)))} from "
                     f"agent {name}. To try the rules while the lists still decide, set policy_mode = \"log_only\".")
+            people = policy.get("people", [])
+            if (not isinstance(people, list) or len(people) > 500
+                    or not all(isinstance(p, str) and p.strip() == p and 0 < len(p) <= 200 for p in people)):
+                raise ValueError(f'people of agent {name} is a list of names or email addresses, "group:NAME", or "*".')
+            self.people[name] = frozenset(p.lower() for p in people)
             if policy.get("inbox") == {"mode": "queue"}:
                 self.queued.add(name)
                 self.inboxes[name] = None
@@ -279,10 +294,7 @@ class AgentGateway:
             raise ValueError("Agent execution requires dashboard authentication and auditing.")
         self.enabled = bool(identities or self.issuers) and not self.preview
         self.inbox = Inbox() if self.enabled and self.queued else None
-        self.transport = None
-        self.keys_transport = None
-        self.resolve = resolve
-        self.rules, self.differences = None, 0
+        self.rules = None
         if policy_file is not None:
             path = Path(policy_file).expanduser() if isinstance(policy_file, str) else None
             if path is None or not path.is_absolute():
@@ -293,8 +305,32 @@ class AgentGateway:
                 text = path.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError) as error:
                 raise ValueError(f"Cannot read the policy file {path}: {error}") from None
+            rules_text = text
             self.rules = Policy(text, roles=self.roles, attributes=self.attributes, servers=self.servers,
                                 identities=identities, issuers=self.issuers)
+        described = [[name, d.api.described] for name, d in sorted(self.servers.items()) if d.api]
+        # Names exactly these settings, the rules and API descriptions they point at included.
+        self.mark = hashlib.sha256(json.dumps([config, rules_text, described], sort_keys=True).encode()).hexdigest()
+
+    def changes(self, new):
+        """What another version of the settings would change, by name. No address and no key."""
+        def named(old, new):
+            return {word: names for word, names in (
+                ("added", sorted(new.keys() - old.keys())), ("removed", sorted(old.keys() - new.keys())),
+                ("changed", sorted(k for k in old.keys() & new.keys() if old[k] != new[k]))) if names}
+
+        def servers(settings):
+            raw = settings.config.get("servers", {})
+            return {k: (raw[k], d, d.api and d.api.described) for k, d in settings.servers.items()}
+
+        apart = ("servers", "identities")
+        other = {k for k in self.config.keys() | new.config.keys()
+                 if k not in apart and self.config.get(k) != new.config.get(k)}
+        if (self.rules and self.rules.text) != (new.rules and new.rules.text):
+            other.add("policy_file")
+        return {"servers": named(servers(self), servers(new)),
+                "agents": named(self.config.get("identities", {}), new.config.get("identities", {})),
+                "other": sorted(other)}
 
     def local(self, name):
         """A caller for a configured identity, as the permission check builds one."""
@@ -341,11 +377,47 @@ class AgentGateway:
                 for name, d in sorted(self.servers.items())]
 
     def policy(self, name):
-        return dict(id=name, handoffs=sorted(self.handoffs[name]), receives=name in self.inboxes,
+        return dict(id=name, handoffs=sorted(self.handoffs[name]), receives=name in self.inboxes, people=sorted(self.people[name]),
                     **{k: sorted(grants[name]) for k, grants in self.grants.items()})
 
     def permits(self, name, kind, target):
         return target in (self.handoffs if kind == "handoff" else self.grants[kind + "s"]).get(name, ())
+
+
+# The settings a request started under. It keeps them to its end, whatever is applied meanwhile.
+_HELD: ContextVar[Settings | None] = ContextVar("agent_settings", default=None)
+
+
+class AgentGateway:
+    def __init__(self, config, authenticated, audit_enabled, source=None):
+        self.proven = (authenticated, audit_enabled)
+        self.current = Settings(config, *self.proven)
+        self.source = source            # reads the settings as they are written now
+        self.applying = asyncio.Lock()
+        self.sessions = Sessions(self.current.per_agent)
+        self.processes = Processes()
+        self.connections = {}
+        self.prefix = PREFIX
+        self.transport = None
+        self.keys_transport = None
+        self.resolve = resolve
+        self.differences = 0
+
+    def __getattr__(self, name):
+        # Only for what is not the gateway's own: the settings answer.
+        if name in ("current", "proven"):
+            raise AttributeError(name)
+        return getattr(_HELD.get() or self.current, name)
+
+    async def apply(self, new):
+        """Put new settings in force for every request from here on. Calls in flight finish under the old ones."""
+        self.current, self.sessions.per_agent = new, new.per_agent
+        for session in list(self.sessions.open.values()):
+            actor = session.actor
+            known = actor.name in new.tools if actor.issuer == ISSUER else actor.issuer in new.issuers
+            if not new.enabled or not known or new.servers.get(session.server) != session.delivery_to:
+                await self.sessions.end(session, "settings")
+        self.processes.keep(new.servers)
 
     def summary(self):
         """How access is decided, for the operator's page. No rule text and no key."""
@@ -376,7 +448,7 @@ class AgentGateway:
             return Pipe(self.processes.take(server, owner, destination), guard)
         return (ApiCall if destination.api else Delivery)(destination, guard, self.wire(destination))
 
-    def install(self, app, require, audit, leader, recorder=None, run_stopped=None, shield=None):
+    def install(self, app, require, audit, leader, recorder=None, run_stopped=None, shield=None, own_keys=(), signin=None):
         def record(request, actor, server, kind, item, arguments, marks, ref=None):
             # The tool column is plain data that survives metadata-only capture.
             # A resource address may carry private path segments, so it is content instead.
@@ -389,7 +461,42 @@ class AgentGateway:
                 raise HTTPException(403, "Agent management requires fleet access.")
             return actor
 
+        def own_inbox_key(settings):
+            if settings.inbox and settings.inbox.key.decode() in own_keys:
+                raise ValueError("Use a dedicated handoff encryption key.")
+            return settings
+
+        own_inbox_key(self.current)
+        challenge = agent_signin.install(app, self, audit=audit, **signin) if signin else lambda *_, **__: None
+
+        @app.post("/api/agents/reload")
+        async def reload(request: Request):
+            """Read the settings again. Without `apply`, say what would change. With it, put exactly those in force."""
+            actor = await admin(request)
+            data = await _body(request)
+            if data.keys() - {"apply"} or ("apply" in data and not isinstance(data["apply"], str)):
+                raise HTTPException(400, "Send nothing to look, or apply with the mark you were shown.")
+            if self.source is None:
+                raise HTTPException(409, "This ledger was started without a settings file it can read again.")
+            async with self.applying:
+                try:
+                    new = own_inbox_key(await asyncio.to_thread(lambda: Settings(self.source(), *self.proven)))
+                except (ValueError, OSError) as error:
+                    # The settings in force stay as they are.
+                    raise HTTPException(400, f"Nothing was changed. {error}") from None
+                changes = self.current.changes(new)
+                answer = {"mark": new.mark, "changes": changes, "applied": False}
+                if "apply" not in data:
+                    return JSONResponse(answer, headers=_PRIVATE)
+                if data["apply"] != new.mark:
+                    raise HTTPException(409, "The settings changed again since you looked. Look at them once more.")
+                await audit(actor, request, "agent_settings_apply", new.mark[:16], json.dumps(changes), required=True)
+                await self.apply(new)
+            return JSONResponse(dict(answer, applied=True), headers=_PRIVATE)
+
         async def identify(request):
+            if _HELD.get() is None:
+                _HELD.set(self.current)
             if not self.enabled:
                 raise HTTPException(404, "Agent execution is disabled.")
             if "origin" in request.headers or request.url.query:
@@ -397,17 +504,22 @@ class AgentGateway:
             headers = request.headers.getlist("authorization")
             raw = headers[0].split() if len(headers) == 1 else []
             if len(raw) != 2 or raw[0].lower() != "bearer":
-                raise HTTPException(401, "An agent bearer credential is required.")
+                raise HTTPException(401, "An agent bearer credential is required.", headers=challenge(request))
             if not raw[1].startswith(PREFIX):
                 return await vouched(request, raw[1])
             card = await app.state.store.get_token_by_hash(hash_token(raw[1]))
-            if (not card or card["role"] != "agent" or card.get("revoked_at") is not None
-                    or (card.get("expires_at") or 0) <= time.time() or card["name"] not in self.tools):
+            if (not card or card["role"] != "agent" or card.get("revoked_at") is not None or card.get("person_removed_at")
+                    or (card.get("expires_at") or 0) <= time.time() or card["name"] not in self.tools
+                    or (signed_in(card) and not still_allowed(self, card))):
                 await audit(None, request, "agent_rejected", actor_source="rejected")
+                if card and signed_in(card):
+                    # Its program can ask the person to sign in again.
+                    raise HTTPException(401, "This sign-in has ended.", headers=challenge(request, stale=True))
                 raise HTTPException(403, "Invalid, disabled or expired agent.")
             roles, attributes = stored_entitlements(card)
             return Caller("agent", "agent", card["token_id"], card["name"], roles=roles, attributes=attributes,
-                          entity=card["name"], expires=card["expires_at"])
+                          entity=card["name"], expires=card["expires_at"], person_id=card.get("person_id"),
+                          person=name_of(card) or "")
 
         def stored_entitlements(card):
             """What a credential was issued with, less anything the configuration no longer declares."""
@@ -424,7 +536,7 @@ class AgentGateway:
             """A caller an identity service vouches for, from a signed token."""
             parsed = unverified(token) if self.issuers else None
             if parsed is None:
-                raise HTTPException(401, "An agent bearer credential is required.")
+                raise HTTPException(401, "An agent bearer credential is required.", headers=challenge(request))
             header, claims = parsed
             issuer = next((i for i in self.issuers.values() if i.issuer == claims.get("iss")), None)
             try:
@@ -472,7 +584,7 @@ class AgentGateway:
                 if app.state.calls_stopped:
                     due.append((session, "stop"))
                 elif session.actor.issuer == ISSUER and (
-                        card is None or card.get("revoked_at") is not None or (card.get("expires_at") or 0) <= now):
+                        card is None or card.get("revoked_at") is not None or card.get("person_removed_at") or (card.get("expires_at") or 0) <= now):
                     due.append((session, "credential"))
                 elif not session.lock.locked() and now - session.used > session.idle:
                     due.append((session, "idle"))
@@ -498,14 +610,15 @@ class AgentGateway:
                         roles, attributes = stored_entitlements(row)
                         credentials.append({"agent": row["name"], "token_id": row["token_id"],
                                             "expires_at": row["expires_at"], "roles": list(roles),
-                                            "attributes": attributes})
+                                            "attributes": attributes, "person_id": row.get("person_id"),
+                                            "person": name_of(row), "program": signed_in(row)})
             return JSONResponse({"agents": [self.policy(name) for name in sorted(self.tools)],
                                  "servers": self.server_rows(), "policy": self.summary(),
                                  "sessions": self.sessions.rows(), "sessions_per_agent": self.sessions.per_agent,
                                  "tool_changes": await self.pins.pending(app.state.store),
                                  "pin_tools": self.pins.default, "limits": self.limits.rules,
                                  "credentials": credentials, "enabled": self.enabled,
-                                 "preview_only": self.preview}, headers=_PRIVATE)
+                                 "preview_only": self.preview, "can_reload": self.source is not None}, headers=_PRIVATE)
 
         @app.post("/api/agents/tools/accept")
         async def accept_tool(request: Request):
@@ -565,24 +678,25 @@ class AgentGateway:
                 raise HTTPException(404, "No executable agent with that ID.")
             data = await _body(request)
             hours = data.get("hours", 24)
-            if data.keys() - {"hours", "roles", "attributes"} or type(hours) is not int or not 1 <= hours <= 720:
+            if data.keys() - {"hours", "roles", "attributes", "person_id"} or type(hours) is not int or not 1 <= hours <= 720:
                 raise HTTPException(400, "Choose an expiry from 1 to 720 hours.")
             try:
                 # Fixed for the life of the credential. A change means a new credential.
                 roles, attributes = self.entitled(data.get("roles", []), data.get("attributes", {}))
             except ValueError as error:
                 raise HTTPException(400, str(error)) from None
+            person_id = await owner(app.state.store, data.get("person_id"))
             now = time.time()
             token_id, raw = str(uuid.uuid4()), PREFIX + secrets.token_urlsafe(32)
             expires = now + hours * 3600
             carried = {"roles": roles, "attributes": attributes} if roles or attributes else None
             await audit(actor, request, "agent_credential_issue", name, " ".join(filter(None, [
-                token_id, roles and "roles=" + ",".join(roles),
+                token_id, person_id and "person=" + person_id, roles and "roles=" + ",".join(roles),
                 attributes and "attributes=" + ",".join(sorted(attributes))])), required=True)
             await app.state.store.create_token(token_id, name, hash_token(raw), "agent", now, expires,
-                                               entitlements=carried and json.dumps(carried))
+                                               entitlements=carried and json.dumps(carried), person_id=person_id)
             return JSONResponse(dict(token=raw, token_id=token_id, agent=name, expires_at=expires, roles=roles,
-                                     attributes=attributes), status_code=201, headers=_PRIVATE)
+                                     attributes=attributes, person_id=person_id), status_code=201, headers=_PRIVATE)
 
         @app.get("/agents/me")
         async def me(request: Request):
@@ -733,9 +847,8 @@ class AgentGateway:
             await dispatch(request, actor, "handoff", recipient, self.inboxes[recipient], transfer, decision=decision)
             return {"id": envelope["id"], "recipient": recipient}
 
-        if self.a2a_url:
-            from . import a2a
-            a2a.install(app, self, identify, audit, deliver)
+        from . import a2a
+        a2a.install(app, self, identify, audit, deliver)
 
         @app.post("/agents/inbox/claim")
         async def claim(request: Request):

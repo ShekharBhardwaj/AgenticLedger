@@ -55,10 +55,11 @@ import secrets
 import sys
 import time
 import uuid
+from collections import Counter
 from contextlib import ExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import AsyncIterator, Optional
+from typing import AsyncIterator, Callable, Optional
 from urllib.parse import quote, urlparse
 
 import httpx2 as httpx
@@ -77,7 +78,16 @@ from ..config import (
     parse_upstream_timeout,
     upstream_timeout_text,
 )
-from . import bulk_replay, comparisons, optimization, providers, regression, reviews
+from . import (
+    bulk_replay,
+    comparisons,
+    joining,
+    optimization,
+    people,
+    providers,
+    regression,
+    reviews,
+)
 from .agents import PREFIX as AGENT_PREFIX
 from .agents import AgentGateway
 from .alerts import AlertConfig, check_and_fire
@@ -343,7 +353,7 @@ def _key_in_url(carrier) -> bool:
 
 def _token_is_valid(row: dict) -> bool:
     """A token row is usable if it is not revoked, not expired, and has a known role."""
-    if row.get("revoked_at"):
+    if row.get("revoked_at") or row.get("person_removed_at"):
         return False
     expires_at = row.get("expires_at")
     if expires_at is not None and expires_at <= time.time():
@@ -486,12 +496,17 @@ def create_app(
     digest_hour: Optional[int] = None,   # UTC hour (0-23) for the daily digest webhook
     replay_api_key: Optional[str] = None,   # enables POST /api/replay when set
     replay_targets: Optional[dict] = None,  # {"openai": {"url", "key"}, "anthropic": {...}}
+    account_config: Optional[dict] = None,   # {"google": (client id, secret), "github": (...)}
+    invites: Optional[bool] = None,   # may an administrator invite people; None: when no company sign-in exists
     oidc_config: Optional[OIDCConfig] = None,   # sign in with an identity provider (0.16)
+    personal_keys: bool = False,   # may a signed-in person make keys for their own agents
+    members_see_own: bool = False,   # everyone but administrators sees their own work and their projects
     gateway_config: Optional[dict | str] = None,
     managed_gateway: Optional[dict | str] = None,
     managed_transport=None,
     governance_config: Optional[dict | str] = None,
     agent_config: Optional[dict | str] = None,
+    agent_source: Optional[Callable] = None,   # reads the agent settings again, for a change without a restart
     guardrail_config: Optional[dict | str] = None,
     billing_config: Optional[dict | str] = None,
     leader=None,
@@ -1175,8 +1190,15 @@ def create_app(
     if _oidc is not None:
         for problem in oidc_config.problems():
             logger.warning("Sign-in: %s", problem)
+    _signin_rules = oidc_config or OIDCConfig()      # how long a sign-in lasts, whoever vouched for it
+    _ways = joining.accounts(account_config or {})
+    # A company sign-in service decides by itself who comes in, unless told that invites may too.
+    _invites = invites if invites is not None else bool(_ways or (_api_key and _oidc is None))
+    if (_ways or invites) and not _api_key and _oidc is None:
+        raise ValueError("Set AGENTICLEDGER_API_KEY too. It is what the first administrator uses to invite people.")
+    _people_sign_in = bool(_oidc is not None or _ways or _invites)
     _auth_enabled = bool(_api_key) or _oidc is not None
-    app.state.oidc = _oidc   # tests route it at an in-process provider
+    app.state.oidc, app.state.ways = _oidc, _ways   # tests route them at in-process providers
     _SIGNIN_COOKIE = "agenticledger_signin"
     _auth_states: dict[str, dict] = {}     # state -> {verifier, nonce, created, next}
     _signin_cache: dict[str, tuple[dict, float]] = {}   # signin id -> (row, cached at)
@@ -1328,7 +1350,7 @@ def create_app(
         """The person behind the sign-in cookie, if the sign-in is alive:
         not revoked, inside its absolute lifetime, and used within the idle
         window. Looked up once a minute per sign-in, not per request."""
-        if _oidc is None:
+        if not _people_sign_in:
             return None
         signin_id = carrier.cookies.get(_SIGNIN_COOKIE)
         if not signin_id:
@@ -1342,7 +1364,7 @@ def create_app(
                 _signin_cache.pop(signin_id, None)
                 return None
             _signin_cache[signin_id] = (row, now)
-        if now >= row["expires_at"] or now - row["last_seen_at"] > oidc_config.idle_seconds:
+        if now >= row["expires_at"] or now - row["last_seen_at"] > joining.lasts(row, _signin_rules)[0]:
             _signin_cache.pop(signin_id, None)
             with suppress(Exception):
                 await carrier.app.state.store.revoke_signin(signin_id, now)
@@ -1351,10 +1373,9 @@ def create_app(
             row["last_seen_at"] = now
             with suppress(Exception):
                 await carrier.app.state.store.touch_signin(signin_id, now)
-        projects = row.get("projects")
         return Principal(row["role"], "sso", None, row.get("email") or row.get("name"),
                          person_id=row["person_id"], signin_id=signin_id,
-                         projects=None if projects is None else frozenset(projects))
+                         projects=people.sees(row, members_see_own))
 
     def _same_origin(request: Request) -> bool:
         """A cookie is an ambient credential, so a mutating request must
@@ -1685,9 +1706,33 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         the key panel needs it before anyone is signed in."""
         return JSONResponse({
             "enabled": _oidc is not None,
+            "people": _people_sign_in, "invites": _invites,
+            "accounts": [{"id": w.id, "name": w.name, "login": f"/auth/{w.id}/login"} for w in _ways.values()],
             "provider": display_name(oidc_config) if _oidc is not None else None,
             "login": "/auth/login" if _oidc is not None else None,
         })
+
+    def _own_page(path: str) -> bool:
+        """A page of this ledger, never another site (browsers read a backslash as a slash)."""
+        return path.startswith("/") and not path.startswith("//") and "\\" not in path and path.isprintable()
+
+    async def _open_signin(request: Request, person: dict, response: Response, via: str) -> Response:
+        """The person is known: start their sign-in and hand the browser its cookie."""
+        now, signin_id = time.time(), secrets.token_urlsafe(32)
+        lifetime = joining.lasts(person, _signin_rules)[1]
+        await request.app.state.store.create_signin(
+            signin_id, person["id"], now=now, expires_at=now + lifetime,
+            client=_effective_client_host(request))
+        scoped = person.get("projects")
+        principal = Principal(person["role"], "sso", None, person.get("email") or person.get("name") or person["subject"],
+                              person_id=person["id"], signin_id=signin_id,
+                              projects=people.sees({**person, "person_id": person["id"]}, members_see_own))
+        await _audit(principal, request, "login", person["id"], f"role={person['role']} via {via}"
+                     + (f" scope={','.join(scoped)}" if scoped is not None else ""))
+        response.set_cookie(
+            _SIGNIN_COOKIE, signin_id, max_age=int(lifetime), path="/",
+            httponly=True, samesite="lax", secure=_public_base(request).startswith("https"))
+        return response
 
     @app.get("/auth/login")
     async def auth_login(request: Request) -> Response:
@@ -1701,7 +1746,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         state, nonce = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
         verifier, challenge = pkce_pair()
         after = request.query_params.get("next") or "/app"
-        if not after.startswith("/") or after.startswith("//"):
+        if not _own_page(after):
             after = "/app"
         _auth_states[state] = {"verifier": verifier, "nonce": nonce, "created": now, "next": after}
         try:
@@ -1760,22 +1805,13 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         person = await request.app.state.store.upsert_person(
             oidc_config.issuer, who["subject"], email=who.get("email"), name=who.get("name"),
             role=who["role"], groups=who["groups"], projects=who.get("projects"), now=now)
-        signin_id = secrets.token_urlsafe(32)
-        await request.app.state.store.create_signin(
-            signin_id, person["id"], now=now, expires_at=now + oidc_config.max_seconds,
-            client=_effective_client_host(request))
-        scoped = who.get("projects")
-        principal = Principal(who["role"], "sso", None, label,
-                              person_id=person["id"], signin_id=signin_id,
-                              projects=None if scoped is None else frozenset(scoped))
-        await _audit(principal, request, "login", person["id"],
-                     f"role={who['role']} via {display_name(oidc_config)}"
-                     + (f" scope={','.join(scoped)}" if scoped is not None else ""))
-        response = RedirectResponse(pending["next"], status_code=302)
-        response.set_cookie(
-            _SIGNIN_COOKIE, signin_id, max_age=int(oidc_config.max_seconds), path="/",
-            httponly=True, samesite="lax", secure=_public_base(request).startswith("https"))
-        return response
+        if person.get("removed_at"):
+            await _audit(None, request, "auth_refused", label, "removed from this ledger",
+                         actor_source="rejected")
+            return _html(f"<h2>Signed in, but not let in</h2><p>{_htmllib.escape(label)} was removed from "
+                         "this ledger. An administrator can let you back in.</p>", 403)
+        return await _open_signin(request, person, RedirectResponse(pending["next"], status_code=302),
+                                  display_name(oidc_config))
 
     @app.post("/auth/logout")
     async def auth_logout(request: Request) -> Response:
@@ -1795,7 +1831,11 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         groups grant and how many sign-ins are alive (admin)."""
         await _require_fleet(request, ROLE_ADMIN)
         rows = await request.app.state.store.list_people()
-        return JSONResponse([{**signin_row(r), "active_signins": r.get("active_signins", 0)}
+        keys = Counter(t["person_id"] for t in await request.app.state.store.list_tokens()
+                       if t.get("person_id") and not t.get("revoked_at")
+                       and (t.get("expires_at") is None or t["expires_at"] > time.time()))
+        return JSONResponse([{**signin_row(r), "active_signins": r.get("active_signins", 0), "active_keys": keys[r["id"]],
+                              "joined_by": joining.joined_by(r)}
                              for r in rows])
 
     @app.post("/api/people/{person_id}/signout")
@@ -1809,9 +1849,17 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         await _audit(principal, request, "signout_all", person_id,
                      f"{person.get('email') or person.get('name')} signed out everywhere")
         ended = await request.app.state.store.revoke_signins_for(person_id, time.time())
+        _forget_signins(person_id)
+        return JSONResponse({"person_id": person_id, "signins_ended": ended})
+
+    def _forget_signins(person_id: str) -> None:
         for key in [k for k, (row, _) in _signin_cache.items() if row.get("person_id") == person_id]:
             _signin_cache.pop(key, None)
-        return JSONResponse({"person_id": person_id, "signins_ended": ended})
+
+    people.install(app, _require, _require_fleet, _audit, _forget_signins, personal_keys)
+    joining.install(app, ways=_ways, invites=_invites, require_fleet=_require_fleet, audit=_audit,
+                    same_origin=_same_origin, public_base=_public_base, open_signin=_open_signin, page=_html,
+                    forget=_forget_signins, state_ok=_own_page)
 
     @app.post("/api/ws/ticket")
     async def api_ws_ticket(request: Request) -> JSONResponse:
@@ -1849,7 +1897,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         # updates. Everywhere else the browser sends its credential by
         # itself (loopback trust, the sign-in cookie), so the page must be
         # the ledger's own.
-        key_ticket = ticketed and bool(_api_key) and _oidc is None
+        key_ticket = (ticketed and bool(_api_key) and _oidc is None
+                      and not (ticket_principal and ticket_principal.source == "sso"))
         if not key_ticket and not _same_site_browser(websocket):
             seen = (websocket.headers.get("origin"), websocket.headers.get("host"))
             if seen not in _ws_refusals_logged and len(_ws_refusals_logged) < 32:
@@ -2001,10 +2050,26 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             return None
 
         def allows_project(self, project: Optional[str]) -> bool:
-            return self.unscoped or (project is not None and project in self.projects)
+            return self.unscoped or (project is not None and project in self.projects
+                                     and not project.startswith(people.OWN))
+
+        def mine(self, row: dict) -> bool:
+            """Made with this person's own key, and this person sees their own work."""
+            person = row.get("person_id")
+            return bool(person) and not self.unscoped and people.OWN + person in self.projects
 
         def allows_row(self, row: dict) -> bool:
-            return self.unscoped or self.allows_project(self.project_of(row))
+            return self.unscoped or self.mine(row) or self.allows_project(self.project_of(row))
+
+        def filed(self, calls: list) -> bool:
+            return self.unscoped or all(self.allows_project(self.project_of(c)) for c in calls)
+
+        def part(self, calls: list, rows: list) -> list:
+            """Of what other sources recorded under a session, the rows this
+            person may see. Anyone can write any session's name, so in a
+            session seen only because its calls are one's own, only one's
+            own rows are shown."""
+            return rows if self.unscoped or (calls and self.filed(calls)) else self.keep(rows)
 
         def keep(self, rows: list) -> list:
             return rows if self.unscoped else [r for r in rows if self.allows_row(r)]
@@ -2027,7 +2092,9 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                 return True
             if kind == "session":
                 calls = await store.get_session(ref)
-                return self.allows_calls(calls) if calls else self.allows_row({"session_id": ref})
+                if calls or self.allows_row({"session_id": ref}):
+                    return self.allows_calls(calls)
+                return bool(self.keep([*await store.get_agent_events(ref), *await store.get_gateway_calls(ref)]))
             run = await store.get_run(ref)
             return run is not None and bool(await self.keep_groups(store, "run", [run]))
 
@@ -2065,9 +2132,11 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         scope = _Scope(principal.projects, assigned["session"], assigned["run"], rules)
         run_id = project[4:] if project.startswith("run:") else None
         candidates = None
-        if run_id is None and not (rules or assigned["run"]):
+        own = any(p.startswith(people.OWN) for p in principal.projects or ())
+        if run_id is None and not (rules or assigned["run"] or own):
             # Without inheritance the labels alone determine membership.
             # Don't group every call just to find a handful of filed traces.
+            # A person's own work needs no label, so it is looked up below.
             candidates = [sid for sid, name in assigned["session"].items()
                           if scope.allows_project(name) and (not project or name == project)]
             if not candidates or models_only:
@@ -2080,7 +2149,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                                                    session_ids=candidates,
                                                    projects=principal.projects if candidates is None else None):
             resolved = scope.project_of(st)
-            if not scope.allows_project(resolved):
+            if not scope.allows_row(st):
                 continue
             if run_id is not None:
                 if st.get("run_id") != run_id:
@@ -2363,6 +2432,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             if val is not None and (not isinstance(val, str) or len(val) > limit):
                 raise HTTPException(status_code=400,
                                     detail=f"{field} must be a string ≤ {limit} chars")
+        people.not_reserved(payload.get("project") or "")
         if payload.get("project") and not visible.allows_project(payload["project"]):
             raise HTTPException(status_code=403,
                                 detail="You can file work only under a project in your scope.")
@@ -2443,6 +2513,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         app_id = payload.get("app_id")
         if app_id is not None and (not isinstance(app_id, str) or len(app_id) > 120):
             raise HTTPException(status_code=400, detail="app_id must be a short string")
+        people.not_reserved(name)
         if principal.projects is not None:
             if name not in principal.projects:
                 raise HTTPException(status_code=403, detail="Project outside your scope")
@@ -2468,6 +2539,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         new = str(payload.get("name") or "").strip()
         if not new or len(new) > 60:
             raise HTTPException(status_code=400, detail="name must be 1-60 characters")
+        people.not_reserved(new)
         store = request.app.state.store
         if ((principal.projects is not None and name not in principal.projects)
                 or name not in await store.list_projects()):
@@ -2844,6 +2916,15 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                       "Groups map to roles; a person whose groups map to nothing is "
                       "refused. Keys keep working for scripts and agents.",
                 key="[auth] oidc_issuer / oidc_client_id"),
+            row("Access", "sign-in accounts", ", ".join(w.name for w in _ways.values()) or "off",
+                "AGENTICLEDGER_GITHUB_CLIENT_ID" if "github" in _ways else "AGENTICLEDGER_GOOGLE_CLIENT_ID",
+                means="People sign in with their own Google or GitHub account. An invite "
+                      "from an administrator decides what each may do.",
+                key="[auth] google_client_id / github_client_id"),
+            row("Access", "invites", "on" if _invites else "off", "AGENTICLEDGER_INVITES",
+                means="Whether an administrator can invite a person with a link that "
+                      "works once. On by default where no company sign-in is set up.",
+                key="[auth] invites"),
             row("Access", "group to role map",
                 (", ".join(f"{g}={r}" for g, r in oidc_config.role_map.items()) or None)
                 if _oidc is not None else None,
@@ -3177,6 +3258,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                 session_id=replay_session_id,
                 agent_name=original.get("agent_name"),
                 user_id=original.get("user_id"),
+                person_id=original.get("person_id"),
+                user_label=original.get("user_label"),
                 framework="replay",
                 parent_action_id=original["action_id"],
                 environment=original.get("environment") or "development",
@@ -3856,7 +3939,10 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         scope = await _scope_for(request, principal)
         if not await scope.allows_group(request.app.state.store, "session", session_id):
             raise HTTPException(status_code=404, detail="session_id not found")
-        events = await request.app.state.store.get_agent_events(session_id)
+        store = request.app.state.store
+        events = await store.get_agent_events(session_id)
+        if not scope.unscoped:
+            events = scope.part(await store.get_session(session_id), events)
         return JSONResponse(events)
 
     @app.get("/api/traces/{session_id}/steps")
@@ -3872,11 +3958,9 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         scope = await _scope_for(request, principal)
         if not scope.allows_calls(calls):
             raise HTTPException(status_code=404, detail="session_id not found")
-        events = await store.get_agent_events(session_id)
-        gateway_calls = await store.get_gateway_calls(session_id)
+        events = scope.part(calls, await store.get_agent_events(session_id))
+        gateway_calls = scope.part(calls, await store.get_gateway_calls(session_id))
         if not calls and not events and not gateway_calls:
-            raise HTTPException(status_code=404, detail="session_id not found")
-        if not calls and not scope.allows_row({"session_id": session_id}):
             raise HTTPException(status_code=404, detail="session_id not found")
         tools = await store.get_tool_executions(session_id)
         return JSONResponse(build_steps(calls, events, tools, gateway_calls))
@@ -3887,11 +3971,9 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         store = request.app.state.store
         calls = await store.get_session(session_id)
         scope = await _scope_for(request, principal)
-        gateway_calls = await store.get_gateway_calls(session_id) if scope.allows_calls(calls) else []
-        if not calls and not (gateway_calls and scope.allows_row(
-                {"session_id": session_id, "run_id": gateway_calls[0]["run_id"]})):
-            raise HTTPException(status_code=404, detail="session_id not found")
-        if not scope.allows_calls(calls):
+        gateway_calls = (scope.part(calls, await store.get_gateway_calls(session_id))
+                         if scope.allows_calls(calls) else [])
+        if not calls and not gateway_calls or not scope.allows_calls(calls):
             raise HTTPException(status_code=404, detail="session_id not found")
         return calls, gateway_calls
 
@@ -4178,9 +4260,12 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             "source": principal.source,
             "name": principal.name,
             "team": principal.name if is_card else None,
+            "personal_keys": personal_keys and principal.source == "sso",
             "dashboard": role_satisfies(principal.role, ROLE_VIEWER),
             "person_id": principal.person_id,
-            "projects": sorted(principal.projects) if principal.projects is not None else None,
+            "projects": (sorted(p for p in principal.projects if not p.startswith(people.OWN))
+                         if principal.projects is not None else None),
+            "own_only": any(p.startswith(people.OWN) for p in principal.projects or ()),
         })
 
     async def _token_admin(request):
@@ -4237,15 +4322,20 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         expires_at = created_at + float(expires_in_days) * 86400 if expires_in_days else None
         raw, token_hash = generate_token()
         token_id = str(uuid.uuid4())
-        await _audit(principal, request, "create_token", token_id, f"role={role} name={name}")
+        person_id = body.get("person_id")
+        if person_id is not None and role != ROLE_INGEST:
+            raise HTTPException(status_code=400, detail="person_id applies to ingest tokens (team cards)")
+        person_id = await people.owner(request.app.state.store, person_id)
+        await _audit(principal, request, "create_token", token_id, f"role={role} name={name}"
+                     + (f" person={person_id}" if person_id else ""))
         await request.app.state.store.create_token(
             token_id, name, token_hash, role, created_at, expires_at, budget_daily,
-            policy=card_lists or None,
+            policy=card_lists or None, person_id=person_id,
         )
         # The raw token is returned exactly once; only its hash is stored.
         return JSONResponse({
             "token_id": token_id, "name": name, "role": role,
-            "token": raw, "expires_at": expires_at, "budget_daily": budget_daily,
+            "token": raw, "expires_at": expires_at, "budget_daily": budget_daily, "person_id": person_id,
             **{f: parse_list(card_lists.get(f)) for f in LIST_FIELDS},
             "note": "Store this token now — it is shown only once.",
         }, status_code=201, headers={"Cache-Control": "no-store"})
@@ -4337,15 +4427,17 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         await _require(request, ROLE_VIEWER)
         return JSONResponse(shield.summary(), headers={"Cache-Control": "no-store"})
 
-    agents = AgentGateway(agent_config, _auth_enabled, audit_enabled)
-    if agents.inbox and agents.inbox.key.decode() in (_api_key, _ingest_key, _audit_hmac_key, platform.key):
-        raise ValueError("Use a dedicated handoff encryption key.")
+    agents = AgentGateway(agent_config, _auth_enabled, audit_enabled, agent_source)
     async def _run_is_stopped(run_id: str) -> bool:
         if distributed:
             app.state.stopped_runs = set(await app.state.store.get_labels("stopped"))
         return run_id in app.state.stopped_runs
 
-    agents.install(app, _require, _audit, leader, ToolRecorder(app, _capture_level, _redactor), _run_is_stopped, shield)
+    agents.install(app, _require, _audit, leader, ToolRecorder(app, _capture_level, _redactor), _run_is_stopped, shield,
+                   (_api_key, _ingest_key, _audit_hmac_key, platform.key),
+                   signin={"signed_in_person": _signin_principal, "same_origin": _same_origin, "public_base": _public_base,
+                           "ways": ([(display_name(oidc_config), "/auth/login")] if _oidc is not None else [])
+                           + [(w.name, f"/auth/{w.id}/login") for w in _ways.values()]} if _people_sign_in else None)
     app.state.agents = agents
 
     @app.post("/mcp")
@@ -4369,6 +4461,9 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
     # upstream. GenAI spans become ledger calls; logs/metrics are acked so
     # exporters don't buffer and retry forever.
 
+    def _key_owner(request: Request) -> Optional[str]:
+        return (getattr(request.state, "card", None) or {}).get("person_id")
+
     async def _check_ingest_gate(request: Request) -> Optional[JSONResponse]:
         supplied = request.headers.get("x-agenticledger-ingest-key")
         if supplied:
@@ -4376,6 +4471,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                 return None
             card = await request.app.state.store.get_token_by_hash(hash_token(supplied))
             if card and _token_is_valid(card) and card.get("role") == ROLE_INGEST:
+                request.state.card = card
                 return None
             # Same rule as the relay: a presented-but-dead credential gets a
             # final 403 (401 invites credential-refresh retry bursts).
@@ -4446,7 +4542,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         store = request.app.state.store
         saved = 0
         for call in extract_otlp_calls(payload):
-            meta = call["meta"]
+            meta = people.owned(getattr(request.state, "card", None), call["meta"])
             status_code = meta.pop("status_code", 200)
             error_detail = captured_error(meta.pop("error_detail", None), _capture_level, _redactor)
             try:
@@ -4473,6 +4569,8 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         spans = extract_otlp_spans(payload)
         if spans:
             apply_event_policy(spans, _capture_level, _redactor)
+            for span in spans:
+                span["person_id"] = _key_owner(request)
             with suppress(Exception):
                 await store.save_agent_events(spans)
         return _otlp_ack(request)
@@ -4500,7 +4598,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
                     # the request path. Metadata level, no refusals.
                     store = request.app.state.store
                     for call in extract_otlp_api_requests(payload):
-                        meta = call["meta"]
+                        meta = people.owned(getattr(request.state, "card", None), call["meta"])
                         status_code = meta.pop("status_code", 200)
                         error_detail = captured_error(meta.pop("error_detail", None),
                                                       _capture_level, _redactor)
@@ -4540,6 +4638,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
             return Response(status_code=200)
         try:
             apply_event_policy([event], _capture_level, _redactor)
+            event["person_id"] = _key_owner(request)
             await request.app.state.store.save_agent_events([event])
         except Exception as exc:  # recording must never fail the agent
             logger.warning("agent event not recorded: %s", exc)
@@ -4588,6 +4687,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         # attributes every call to its team and can carry its own daily
         # budget — the allowance-card model.
         team_name: Optional[str] = None
+        card: Optional[dict] = None
         team_budget: Optional[float] = None
         card_policy: Optional[Policy] = None
         supplied_ingest = request.headers.get("x-agenticledger-ingest-key")
@@ -4610,7 +4710,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         if supplied_ingest and (managed or not (_ingest_key and hmac.compare_digest(supplied_ingest, _ingest_key))):
             card = await request.app.state.store.get_token_by_hash(hash_token(supplied_ingest))
             if card and _token_is_valid(card) and card.get("role") == ROLE_INGEST:
-                team_name = card.get("name")
+                team_name = None if people.personal(card) else card.get("name")
                 team_budget = card.get("budget_daily")
                 card_policy = Policy.from_card(card)
             else:
@@ -4757,7 +4857,7 @@ a{{color:#2f6fd0}}</style>{body}""", status_code=status)
         is_llm_call = is_llm_path and not is_streaming
 
         action_id = str(uuid.uuid4()) if is_llm_path else None
-        meta = _extract_meta(request, body_json)
+        meta = people.owned(card, _extract_meta(request, body_json))
         meta["team"] = team_name
         if path_run_id and not meta.get("run_id"):
             meta["run_id"] = path_run_id

@@ -30,3 +30,14 @@
 
 .tool-change-sides { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; margin: 8px 0; }
 .tool-change-sides pre { max-height: 260px; overflow: auto; }
+
+.people-panel .new-key { margin: 10px 0; }
+.people-panel pre { overflow: auto; }
+.people-panel form.governance-actions { align-items: end; }
+.people-panel form.governance-actions input { margin-bottom: 0; }
+
+.join-page { max-width: 440px; margin: 12vh auto; padding: 0 20px; display: flex; flex-direction: column; align-items: flex-start; gap: 14px; line-height: 1.5; }
+.join-page h1 { font-size: 22px; margin: 0; }
+.join-page p { margin: 0; }
+.join-page .link-btn { background: var(--accent); color: var(--bg); border-color: var(--accent); font-size: 14px; padding: 9px 16px; }
+.join-page [role=alert] { color: var(--red); }

@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { del, get, post } from "../api";
 import "./governance.css";
 
-interface Agent { id: string; tools: string[]; resources?: string[]; prompts?: string[]; handoffs: string[]; receives: boolean }
+interface Agent { id: string; tools: string[]; resources?: string[]; prompts?: string[]; handoffs: string[]; receives: boolean; people?: string[] }
 interface Credential {
   agent: string; token_id: string; expires_at: number; roles?: string[]; attributes?: Record<string, unknown>;
 }
@@ -39,7 +39,7 @@ interface Policy {
 interface Registry {
   agents: Agent[]; servers?: Server[]; enabled: boolean; preview_only: boolean; credentials: Credential[];
   policy?: Policy; sessions?: OpenSession[]; sessions_per_agent?: number;
-  tool_changes?: ToolChange[]; pin_tools?: "off" | "warn" | "block"; limits?: Limit[];
+  can_reload?: boolean; tool_changes?: ToolChange[]; pin_tools?: "off" | "warn" | "block"; limits?: Limit[];
 }
 interface Verdict { allowed: boolean; reason: string | null; rules: string[]; errors: string[] }
 interface Decision extends Verdict { stopped: boolean; mode?: Policy["mode"]; rules_would?: Verdict }
@@ -274,6 +274,7 @@ function Permissions({ registry }: { registry: Registry }) {
         <div>Can send to · {agent.handoffs.join(", ") || "Nobody"}</div>
       </>}
       {enforced && agent.receives && <div>Receives handoffs</div>}
+      {!!agent.people?.length && <div>Can connect by signing in: {agent.people.map(p => p === "*" ? "everyone who can sign in" : p).join(", ")}</div>}
       {registry.enabled && <Credentials key={name} agent={name} cards={cards} setCards={setCards} policy={policy} />}
     </div>}
     {!!policy.rules.length && <div className="approval-review">
@@ -418,20 +419,64 @@ function OpenSessions({ first, limit }: { first: OpenSession[]; limit: number })
   </div>;
 }
 
+type Named = { added?: string[]; removed?: string[]; changed?: string[] };
+interface Reload { mark: string; applied: boolean; changes: { servers: Named; agents: Named; other: string[] } }
+
+// The settings file may have changed since the ledger read it. The difference is shown first, and only
+// exactly what was shown can be applied.
+function SettingsFile({ onApplied }: { onApplied: () => void }) {
+  const [seen, setSeen] = useState<Reload>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [done, setDone] = useState("");
+  async function ask(body: { apply?: string }) {
+    setBusy(true);
+    setError("");
+    setDone("");
+    try {
+      const answer = await post<Reload>("/api/agents/reload", body);
+      setSeen(answer.applied ? undefined : answer);
+      if (answer.applied) { setDone("Applied. Calls that were running finish under the earlier settings."); onApplied(); }
+    } catch (e) {
+      setSeen(undefined);
+      setError(e instanceof Error ? e.message : "Unable to read the settings file.");
+    } finally { setBusy(false); }
+  }
+  const lines = seen ? [
+    ...([["Tool servers", seen.changes.servers], ["Agents", seen.changes.agents]] as const).flatMap(([what, named]) =>
+      (["added", "changed", "removed"] as const).filter(word => named[word]?.length).map(word => `${what} ${word}: ${named[word]!.join(", ")}`)),
+    ...(seen.changes.other.length ? [`Other settings changed: ${seen.changes.other.join(", ")}`] : []),
+  ] : [];
+  return <div className="approval-review" role="group" aria-label="Settings file">
+    <b>Settings file</b>
+    <div className="muted">After you edit the agent settings or the rules file, apply them here without a restart.</div>
+    {error && <p role="alert">{error}</p>}
+    {done && <p role="status">{done}</p>}
+    {seen && !lines.length && <p>Nothing changed since the ledger last read them.</p>}
+    {lines.map(line => <div key={line}>{line}</div>)}
+    <div className="governance-actions">
+      <button className="link-btn" disabled={busy} onClick={() => ask({})}>Look for changes</button>
+      {seen && !!lines.length && <button className="link-btn" disabled={busy} onClick={() => ask({ apply: seen.mark })}>Apply these changes</button>}
+    </div>
+  </div>;
+}
+
 export default function AgentsPanel() {
   const [registry, setRegistry] = useState<Registry>();
   const [error, setError] = useState("");
+  const [version, setVersion] = useState(0);
   useEffect(() => {
     const controller = new AbortController();
     get<Registry>("/api/agents", controller.signal).then(setRegistry)
       .catch(e => { if (!controller.signal.aborted) setError(e.message); });
     return () => controller.abort();
-  }, []);
+  }, [version]);
   const callers = registry ? registry.agents.length + (registry.policy?.issuers.length ?? 0) : 0;
   return <section className="governance agent-permissions" aria-label="Agent permissions">
     {error && <p role="alert">{error}</p>}
-    {registry && (callers ? <Permissions registry={registry} /> :
+    {registry && (callers ? <Permissions key={version} registry={registry} /> :
       <p className="muted">Agent execution is off. Configure agents, MCP tools and handoffs in the ledger configuration file, or turn the MCP servers you already have into settings with <code>agenticledger agents import</code>.</p>)}
+    {registry?.can_reload && <SettingsFile onApplied={() => setVersion(v => v + 1)} />}
     {registry && <GuardrailSummary />}
   </section>;
 }

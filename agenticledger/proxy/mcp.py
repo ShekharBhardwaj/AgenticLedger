@@ -37,7 +37,7 @@ from typing import Any
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
-from .tool_record import visible, visible_search
+from .tool_record import visible_search
 
 try:
     from importlib.metadata import version as _pkg_version
@@ -345,8 +345,9 @@ async def _call_tool(id_: Any, params: dict, store, scope=None) -> dict:
             return (_err(id_, -32602, "Give a session_id or a query, not both"))
         if session_id:
             rows = await store.get_gateway_calls(session_id)
-            if rows and not await visible(store, scope, rows[0]):
-                rows = []
+            if rows and scope is not None:
+                calls = await store.get_session(session_id)
+                rows = scope.part(calls, rows) if scope.allows_calls(calls) else []
         else:
             rows = await visible_search(store, query, max(1, min(int(args.get("limit", 20)), 100)), scope)
         if not rows:

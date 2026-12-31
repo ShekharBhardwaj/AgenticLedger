@@ -25,6 +25,8 @@ def task(ref, state):
 def install(app, gateway, identify, audit, deliver):
     async def sender(request, recipient):
         actor = await identify(request)
+        if not gateway.a2a_url:
+            raise HTTPException(404, "This ledger has no agent-to-agent address. Set a2a_url.")
         if not gateway.decide(actor, "handoff", None, recipient)[0].allowed:
             await audit(actor, request, "a2a_denied", actor.ref())
             raise HTTPException(403, "No access to that recipient.")

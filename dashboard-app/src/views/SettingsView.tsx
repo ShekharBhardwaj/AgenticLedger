@@ -4,6 +4,7 @@ import { fmtAgo, get, health, listNotifications, NotificationList, post, reprice
 import GovernancePanel from "./GovernancePanel";
 import PlatformPanel from "./PlatformPanel";
 import AgentsPanel from "./AgentsPanel";
+import PeoplePanel from "./PeoplePanel";
 
 interface SettingRow {
   section: string; label: string; value: string; source: string;
@@ -91,7 +92,9 @@ export default function SettingsView({ route }: { route: string }) {
       .catch(() => setRestart("failed"));
   };
 
-  if (error) {
+  // Everyone may manage their own keys. The other sections need an administrator.
+  const own = topic.path === "/people";
+  if (error && !own) {
     return (
       <div className="reports">
         <div className="empty">
@@ -100,10 +103,10 @@ export default function SettingsView({ route }: { route: string }) {
       </div>
     );
   }
-  if (!rows) return <div className="reports"><div className="empty">Loading…</div></div>;
+  if (!rows && !own) return <div className="reports"><div className="empty">Loading…</div></div>;
 
   const query = filter.trim().toLowerCase();
-  const matches = rows.filter(row =>
+  const matches = (rows ?? []).filter(row =>
     [row.label, row.section, row.means, row.set_with, row.config_key, row.env].join(" ").toLowerCase().includes(query));
   const sections = [...new Set(matches.map(row => row.section))];
   return (
@@ -137,6 +140,7 @@ export default function SettingsView({ route }: { route: string }) {
         )}
         {!topic.path && <><AppearancePicker /><PlatformPanel /></>}
         {topic.path === "/agents" && <AgentsPanel />}
+        {own && <PeoplePanel />}
         {topic.path === "/governance" && <GovernancePanel />}
         {topic.path === "/notifications" && <Notifications />}
         {topic.path === "/maintenance" && <Maintenance />}
@@ -151,7 +155,7 @@ export default function SettingsView({ route }: { route: string }) {
               value={filter} onChange={e => setFilter(e.target.value)} />
             {filter && <button className="link-btn" onClick={() => setFilter("")}>Clear search</button>}
           </div>
-          <span role="status" className="muted">{matches.length ? `${matches.length} of ${rows.length} settings` : "No matching settings"}</span>
+          <span role="status" className="muted">{matches.length ? `${matches.length} of ${rows?.length ?? 0} settings` : "No matching settings"}</span>
           {sections.map((sec) => (
             <div key={sec}>
               <div className="section-title">{sec}</div>

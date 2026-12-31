@@ -85,9 +85,11 @@ def test_config_names_what_stops_sign_in():
 def test_status_says_where_sign_in_starts(sso, proxy):
     client, _, _ = sso
     assert client.get("/auth/status").json() == {
-        "enabled": True, "provider": "Test IdP", "login": "/auth/login"}
+        "enabled": True, "provider": "Test IdP", "login": "/auth/login",
+        "people": True, "invites": False, "accounts": []}
     plain = proxy(handler=lambda r: httpx.Response(200, json=openai_response()))
-    assert plain.get("/auth/status").json() == {"enabled": False, "provider": None, "login": None}
+    assert plain.get("/auth/status").json() == {
+        "enabled": False, "provider": None, "login": None, "people": False, "invites": False, "accounts": []}
     assert plain.get("/auth/login", follow_redirects=False).status_code == 404
 
 

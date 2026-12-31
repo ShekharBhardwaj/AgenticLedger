@@ -745,6 +745,20 @@ def main(argv: Optional[list] = None) -> int:
     import_p.add_argument("--agent", default="assistant", help="The ID of the agent that may use the servers.")
     import_p.add_argument("--discover", action="store_true",
                           help="Start or reach each server once to list its tools.")
+    backup_p = sub.add_parser(
+        "backup", help="Copy the ledger to one file, also while it runs, and prove that it restores.")
+    backup_p.add_argument("file", nargs="?", help="The file to write. Default: ledger-<date>.backup in this folder.")
+    backup_p.add_argument("--check", metavar="FILE", default=None,
+                          help="Prove that an earlier backup still restores. Changes nothing.")
+    backup_p.add_argument("--name", default=None, help="Back up a named instance.")
+    restore_p = sub.add_parser(
+        "restore", help="Put a backup in place, after checking every record in it.")
+    restore_p.add_argument("file", help="A file made by agenticledger backup.")
+    where = restore_p.add_mutually_exclusive_group()
+    where.add_argument("--replace", action="store_true",
+                       help="Take the place of the present ledger, which is kept beside it.")
+    where.add_argument("--to", metavar="FILE", default=None, help="Write a new database file instead.")
+    restore_p.add_argument("--name", default=None, help="Restore a named instance.")
     idp_p = sub.add_parser(
         "idp",
         help="Run a local TEST identity provider on loopback, for trying sign-in. "
@@ -819,6 +833,9 @@ def main(argv: Optional[list] = None) -> int:
         return 2
     if args.subcommand == "agents":
         return _agents_command(args)
+    if args.subcommand in ("backup", "restore"):
+        from agenticledger.backup import command
+        return command(args)
     if args.subcommand == "idp":
         from agenticledger.idp import main as idp_main
         argv_idp = ["--port", str(args.port)]

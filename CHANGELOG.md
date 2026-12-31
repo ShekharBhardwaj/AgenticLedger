@@ -7,6 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Joining without a company sign-in
+
+- An administrator invites a person with a link that works once, for a role
+  and, if wanted, some projects. **New by default** when
+  `AGENTICLEDGER_API_KEY` is set and no identity provider is. Turn it off
+  with `AGENTICLEDGER_INVITES=off`.
+- People can sign in with their own Google or GitHub account
+  (`AGENTICLEDGER_GOOGLE_CLIENT_ID`, `AGENTICLEDGER_GITHUB_CLIENT_ID`). An
+  account without an invite is refused.
+- `POST /api/people/{id}/access` changes what an invited person may do.
+
+### Tool clients that sign in
+
+- With `people` on an agent, a person connects Claude Code or another
+  program on their computer to `/agents/mcp` by signing in through the
+  browser. No credential to paste. It lasts 30 days and ends at once when
+  it is revoked, the person is removed, or `people` no longer names them.
+
+### Backups that prove themselves
+
+- `agenticledger backup` copies a SQLite ledger to one file, also while it
+  runs, and proves that it restores with every record before it says so.
+  `--check` repeats the proof later.
+- `agenticledger restore` checks a backup before it is put in place and keeps
+  the database it replaces. People removed, keys ended and records erased
+  since the backup stay that way.
+
+### Tool settings without a restart
+
+- Changes to `[agents]` and the rules file can be looked at and applied
+  from Settings, or with `POST /api/agents/reload`. Running calls finish
+  under the earlier settings.
+
+### People and their keys
+
+- A key can belong to a person: `person_id` on a team card or an agent
+  credential. Calls made with it are recorded under that person, whatever
+  user the caller writes. New fields `person_id` and `user_label` on model
+  calls and tool calls. Keys without an owner work as before.
+- `AGENTICLEDGER_PERSONAL_KEYS=on` lets signed-in people make keys for
+  their own agents (`/api/me/keys`). Off by default.
+- `POST /api/people/{id}/remove` ends a person's sign-ins and all their
+  keys at once and refuses a new sign-in. `/restore` lets them back in.
+- `AGENTICLEDGER_MEMBERS_SEE=own` shows members only the work done with
+  their own keys, plus their projects. The default is unchanged.
+- Two people whose agents share a system prompt no longer end up in one
+  inferred run, when each uses their own key.
+- Settings has a People and keys page for all of this. Members without
+  admin rights can open it and see only their own keys.
+
 ### Tool gateway
 
 - Runs tool servers that are programs (`command`, `env`, `cwd`), one

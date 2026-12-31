@@ -154,6 +154,15 @@ _KEY_MAP: dict[str, dict[str, str]] = {
         "oidc_client_secret_file": "AGENTICLEDGER_OIDC_CLIENT_SECRET_FILE",
         "oidc_role_map": "AGENTICLEDGER_OIDC_ROLE_MAP",
         "oidc_scope_map": "AGENTICLEDGER_OIDC_SCOPE_MAP",
+        "personal_keys": "AGENTICLEDGER_PERSONAL_KEYS",
+        "members_see": "AGENTICLEDGER_MEMBERS_SEE",
+        "invites": "AGENTICLEDGER_INVITES",
+        "google_client_id": "AGENTICLEDGER_GOOGLE_CLIENT_ID",
+        "google_client_secret": "AGENTICLEDGER_GOOGLE_CLIENT_SECRET",
+        "google_client_secret_file": "AGENTICLEDGER_GOOGLE_CLIENT_SECRET_FILE",
+        "github_client_id": "AGENTICLEDGER_GITHUB_CLIENT_ID",
+        "github_client_secret": "AGENTICLEDGER_GITHUB_CLIENT_SECRET",
+        "github_client_secret_file": "AGENTICLEDGER_GITHUB_CLIENT_SECRET_FILE",
         "oidc_groups_claim": "AGENTICLEDGER_OIDC_GROUPS_CLAIM",
         "oidc_scopes": "AGENTICLEDGER_OIDC_SCOPES",
         "oidc_provider_name": "AGENTICLEDGER_OIDC_PROVIDER_NAME",
@@ -263,6 +272,12 @@ TEMPLATE = '''\
 # oidc_scope_map = "team-alpha=alpha,team-alpha=alpha-infra"   # a group sees only these projects
 # oidc_groups_claim = "groups"
 # oidc_provider_name = "Okta"          # what the sign-in button says
+# No company sign-in? Invite people from Settings, and let them use their own account.
+# github_client_id = "Ov23..."
+# github_client_secret_file = "~/.agenticledger/github.secret"
+# google_client_id = "....apps.googleusercontent.com"
+# google_client_secret_file = "~/.agenticledger/google.secret"
+# invites = "on"                       # the default when no oidc_issuer is set
 # session_idle_hours = 12
 # session_max_hours = 168
 # The redirect back from the provider uses alerts.public_url.
@@ -697,6 +712,21 @@ def apply_config(explicit: Optional[str] = None) -> Optional[Path]:
     if pricing is not None and fresh & {"AGENTICLEDGER_PRICING", "AGENTICLEDGER_PRICING_FILE"}:
         pricing._load_overrides()
     return path
+
+
+def agent_settings() -> Optional[str]:
+    """The [agents] settings as the file has them now. A value set in the environment still wins."""
+    name = "AGENTICLEDGER_AGENTS"
+    if name in os.environ and name not in applied_from_file:
+        return os.environ[name] or None
+    path = loaded_path or find_config()
+    if path is None:
+        return None
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Could not read {path}: {exc}") from None
+    return json.dumps(data["agents"]) if "agents" in data else None
 
 
 def restart_environment() -> dict[str, str]:

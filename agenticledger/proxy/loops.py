@@ -237,7 +237,10 @@ class LoopTracker:
         digest = _system_digest(req)
         if digest is None:
             return None
-        return (meta.get("app_id") or meta.get("framework") or "-", digest)
+        source = meta.get("app_id") or meta.get("framework") or "-"
+        if meta.get("person_id"):       # two people with the same tool are not one loop
+            source += " person:" + meta["person_id"]
+        return (source, digest)
 
     def _live_signature(self, key: tuple, now: float) -> Optional[dict]:
         """The signature's run, if its loop knocked within the run gap."""

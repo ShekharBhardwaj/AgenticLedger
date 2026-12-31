@@ -66,7 +66,7 @@ async def visible_search(store, query, limit, scope=None):
     while len(found) < limit:
         page = await store.search_gateway_calls(query, size, before=before)
         for row in page:
-            key = (row.get("session_id"), row.get("run_id"))
+            key = (row.get("session_id"), row.get("run_id"), row.get("person_id"))
             if key not in verdicts:
                 verdicts[key] = await visible(store, scope, row)
             if verdicts[key] and len(found) < limit:
@@ -105,12 +105,13 @@ async def recorded(store, source, own_session, agent, issuer, server, tool, argu
 
 
 async def visible(store, scope, row):
-    """A record is filed with its session, or with its run when it names no session."""
-    if scope is None or scope.unscoped:
+    """A record is filed with its session, or with its run when it names no session.
+    A person's own record is always theirs to see."""
+    if scope is None or scope.unscoped or scope.mine(row):
         return True
     if row.get("session_id"):
         calls = await store.get_session(row["session_id"])
-        return scope.allows_calls(calls) if calls else scope.allows_row(row)
+        return scope.filed(calls) if calls else scope.allows_row(row)
     return bool(row.get("run_id")) and scope.allows_row(row)
 
 
@@ -158,6 +159,15 @@ def carried(actor):
     return {"roles": list(roles), "attributes": dict(attributes)} if roles or attributes else None
 
 
+def owned_marks(actor, marks):
+    """The person a credential belongs to is the user. What the caller wrote stays beside the name."""
+    person = getattr(actor, "person", "")
+    if not person:
+        return marks
+    said = marks.get("user_id")
+    return {**marks, "person_id": actor.person_id, "user_id": person, "user_label": said if said != person else None}
+
+
 class Recorder:
     def __init__(self, app, level, redactor):
         self.app, self.level, self.redactor = app, level, redactor
@@ -181,7 +191,7 @@ class Record:
             # A caller from an identity service is written as the rules see it: "issuer:subject".
             "agent": getattr(actor, "entity", "") or actor.name, "token_id": actor.token_id, "issuer": getattr(actor, "issuer", ISSUER),
             "attributes": carried(actor),
-            "server": server, "tool": tool, "kind": kind, **marks,
+            "server": server, "tool": tool, "kind": kind, **owned_marks(actor, marks),
             "arguments": kept, "result": None, "outcome": "sent", "reason": None,
             "decided_by": ["grants"], "truncated": cut, "tool_session": None,
         }

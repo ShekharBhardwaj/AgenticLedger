@@ -379,6 +379,27 @@ python examples/tool-gateway/try_it.py
 starts a ledger of its own with a small tool program and a small web API,
 and checks each claim above that it can. It needs no provider key.
 
+## Change settings without a restart
+
+Edit the `[agents]` section or the rules file, then open **Settings → Agent
+permissions → Settings file**. **Look for changes** names what is different.
+**Apply these changes** puts exactly that in force. If the file changed again
+in between, nothing is applied and you look once more. A file with a mistake
+changes nothing, and the page says what is wrong.
+
+- Calls that are running finish under the earlier settings. The next call uses
+  the new ones. A permission you removed is gone at once.
+- Tool servers that did not change keep their programs and open sessions.
+  A session with a changed or removed server ends, and the agent starts a new one.
+- A key for a new tool server is read from the environment, so a new variable
+  still needs a restart. The page says when one is missing.
+- With several copies of the ledger, apply the change on each copy.
+
+The same through the API: `POST /api/agents/reload` with `{}` returns the
+changes and a `mark`. Send `{"apply": "<mark>"}` to apply them. Settings are
+never accepted in the request itself, because they can name programs to run.
+Only a person with access to the file can change what it says.
+
 ## Issue and revoke agent credentials
 
 Use **Settings → Agent permissions**, select an agent, expand **Manage
@@ -396,7 +417,7 @@ scope. This also applies to the existing token management API.
 | `GET /api/agents` | Read permissions and unexpired credential IDs |
 | `POST /api/agents/support/preview` | Test `{"kind":"tool","target":"orders/refund"}` or `{"kind":"handoff","target":"billing"}` |
 | `POST /api/agents/check` | The same test with the agent in the body, and optional `roles`, `attributes` and `arguments`. For a caller from an identity service, add `issuer` (the service's name) and give the token's subject as the agent. See "Entitlements by role and attribute" |
-| `POST /api/agents/support/credentials` | Issue one token with `{"hours":24}`. Range 1–720, default 24. Optional `roles` and `attributes` |
+| `POST /api/agents/support/credentials` | Issue one token with `{"hours":24}`. Range 1–720, default 24. Optional `roles` and `attributes`, and `person_id` for the person the agent works for. Their name is then on every call, and the credential ends when they are removed |
 | `DELETE /api/tokens/{token_id}` | Revoke a credential |
 | `DELETE /api/agents/sessions/{ref}` | Close one open session with a tool server, by the reference `GET /api/agents` lists |
 
@@ -714,6 +735,40 @@ A system that needs a person's yes arranges it with entitlements:
   record, under their own identities.
 
 ## Connect a tool client
+
+### By signing in
+
+Name the people who may connect as an agent, and nobody has to paste a credential:
+
+```toml
+[agents.identities.helper]
+tools = ["orders/lookup"]
+people = ["dana@example.com", "group:platform"]   # or ["*"] for everyone who can sign in
+```
+
+`people` holds the names shown under **Settings → People and keys**, or `group:` and a group
+from your identity provider. Then each person adds the address and signs in once:
+
+```bash
+claude mcp add --transport http ledger https://ledger.example.com/agents/mcp
+```
+
+```bash
+claude mcp login ledger
+```
+
+A browser opens. After signing in to the ledger they see which program is asking and as which
+agent, and allow it. The program gets a credential in their name for 30 days. Every call is
+recorded under that person, and the credential ends as soon as they or an administrator end it, they
+are removed, or `people` no longer names them. The program then asks for a new sign-in.
+
+- Set `AGENTICLEDGER_PUBLIC_URL` to the address people use, and give clients the same address.
+- Only programs on the person's own computer can connect this way. An online service cannot.
+- The agent has the same tools for everyone who connects as it. For different tools, use
+  different agents.
+- With several copies of the ledger, send a person's requests to one copy while they sign in.
+
+### With a credential
 
 Point the agent's MCP client at `/agents/mcp/orders` with its bearer token.
 The existing `/mcp` endpoint continues to serve ledger queries to readers.

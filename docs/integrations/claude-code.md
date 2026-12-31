@@ -106,8 +106,21 @@ call is counted twice.
 Claude Code can also reach its tool servers through the ledger. The
 ledger then decides each tool call by the agent's permissions and
 records it. Set the gateway up first with the
-[agent governance guide](../agent-governance.md), and issue the agent a
-credential.
+[agent governance guide](../agent-governance.md), and name yourself
+under the agent's `people` or issue the agent a credential.
+
+If the agent's settings name you under `people`, sign in and skip the credential:
+
+```bash
+claude mcp add --transport http ledger http://localhost:8000/agents/mcp
+```
+
+```bash
+claude mcp login ledger
+```
+
+See [Connect a tool client](../agent-governance.md#by-signing-in). For a script, or an agent
+without a person, use a credential.
 
 Point Claude Code at the gateway's address for the tool server, here
 one named `browser`, in an MCP configuration file:

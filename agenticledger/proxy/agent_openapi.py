@@ -7,6 +7,7 @@ key somewhere else. What cannot be offered faithfully is left out with a
 reason the operator can read.
 """
 import base64
+import hashlib
 import json
 import re
 from dataclasses import dataclass, field
@@ -55,6 +56,7 @@ class Operation:
 class Api:
     operations: dict
     skipped: list
+    described: str = ""     # a digest of the file it was read from
 
 
 def load(source):
@@ -78,7 +80,9 @@ def load(source):
             document = yaml.load(text, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
         except (yaml.YAMLError, RecursionError) as error:
             raise ValueError(f"{path} is neither JSON nor YAML: {error}") from None
-    return read(document)
+    api = read(document)
+    api.described = hashlib.sha256(text.encode()).hexdigest()
+    return api
 
 
 def read(document):

@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 from .auth import ROLE_EDITOR, ROLE_VIEWER, role_satisfies
 from .dataset_store import VersionConflict
 from .evaluation import positive_expectation, validate_rule
+from .people import OWN
 from .redact import CAPTURE_FULL, build_redactor
 from .replay import replayable_reason
 from .thresholds import validate_thresholds
@@ -137,7 +138,7 @@ def install_datasets(app, require, scope_for, audit, redactor, capture_level):
         return _response({
             "datasets": await visible_versions(request.app.state.store, scope),
             "can_edit": role_satisfies(principal.role, ROLE_EDITOR) and capture_level == CAPTURE_FULL,
-            "projects": sorted(principal.projects) if principal.projects is not None else None,
+            "projects": sorted(p for p in principal.projects if not p.startswith(OWN)) if principal.projects is not None else None,
         })
 
     @app.post("/api/datasets/matches")
