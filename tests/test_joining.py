@@ -2,7 +2,6 @@
 import base64
 import hashlib
 import json
-import re
 import time
 from urllib.parse import parse_qs, urlsplit
 
@@ -302,7 +301,7 @@ def test_what_a_refusal_page_can_do(ledger):
     page = with_account(browser(c), "google", outside)
     assert page.status_code == 403 and "<img src=x" not in page.text and "&lt;img src=x" in page.text
     rules = page.headers["content-security-policy"]
-    script = re.search(r"<script>(.*?)</script>", page.text, re.S)[1]
+    script = page.text.split("<script>")[1].split("</script>")[0]
     assert "default-src 'none'" in rules and "unsafe-inline" not in rules.split("script-src")[1]
     assert base64.b64encode(hashlib.sha256(script.encode()).digest()).decode() in rules
     assert page.headers["x-frame-options"] == "DENY" and page.headers["cache-control"] == "no-store"
